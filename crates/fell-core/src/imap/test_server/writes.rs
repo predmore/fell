@@ -20,9 +20,14 @@ pub(in crate::imap) struct WriteFixture {
     pub uidplus: bool,
     /// Answer every `UID MOVE` with this NO text.
     pub refuse: Option<String>,
+    /// Move only this many UIDs from the next set, then reply with NO.
+    pub partial_move: Option<usize>,
+    /// Leave the originals in place when a partial MOVE returns NO.
+    pub retain_partial_move_source: bool,
     /// Run the hook when the next `SELECT` arrives, then answer it with NO.
     pub before_refusing_select: Option<Box<dyn FnOnce() + Send>>,
     pub refuse_select_mailbox: Option<String>,
+    pub oversized_select_mailbox: Option<String>,
     /// Answer `UID SEARCH HEADER Message-ID` with NO.
     pub refuse_search: bool,
     /// Return this many tagged-OK empty HEADER searches before finding the copy.
@@ -81,13 +86,14 @@ pub(super) fn handle(
         "SELECT" => {
             *selection = None;
             let mailbox = mailbox_name(rest);
-            let (hook, nomodseq, read_only, refused) = {
+            let (hook, nomodseq, read_only, refused, oversized) = {
                 let mut writes = writes.lock().expect("writes");
                 (
                     writes.before_refusing_select.take(),
                     writes.nomodseq,
                     writes.read_only_mailbox.as_deref() == Some(mailbox.as_str()),
                     writes.refuse_select_mailbox.as_deref() == Some(mailbox.as_str()),
+                    writes.oversized_select_mailbox.as_deref() == Some(mailbox.as_str()),
                 )
             };
             let refused = refused || hook.is_some();
@@ -96,6 +102,8 @@ pub(super) fn handle(
             }
             if refused {
                 format!("{tag} NO SELECT refused\r\n")
+            } else if oversized {
+                format!("* OK {}\r\n{tag} OK SELECT\r\n", "x".repeat(1024 * 1024))
             } else {
                 let state = state.lock().expect("state");
                 if let Some(folder) = state.mailboxes.iter().find(|item| item.name == mailbox) {
@@ -185,7 +193,8 @@ pub(super) fn handle(
                         let _ = out.stream.shutdown(std::net::Shutdown::Both);
                         return true;
                     }
-                    let reply = place(tag, args, &mut state, selected, &writes, true);
+                    let partial = writes.partial_move.take();
+                    let reply = place(tag, args, &mut state, selected, &writes, true, partial);
                     if let Some(left) = writes.close_after_moves.as_mut() {
                         *left = left.saturating_sub(1);
                         if *left == 0 {
@@ -202,7 +211,7 @@ pub(super) fn handle(
                 if !writable {
                     format!("{tag} BAD COPY requires SELECT\r\n")
                 } else {
-                    place(tag, args, &mut state, selected, &writes, false)
+                    place(tag, args, &mut state, selected, &writes, false, None)
                 }
             } else if let Some(args) = strip_prefix_ignore(rest, "EXPUNGE ") {
                 if !writable || !writes.uidplus {
@@ -517,6 +526,7 @@ fn place(
     selected: Option<&str>,
     writes: &WriteFixture,
     moving: bool,
+    partial: Option<usize>,
 ) -> String {
     if let Some(text) = &writes.refuse {
         return format!("{tag} NO {text}\r\n");
@@ -538,9 +548,12 @@ fn place(
         .map(|m| m.uid)
         .max()
         .unwrap_or(0);
-    let picked: Vec<usize> = (0..state.mailboxes[from].messages.len())
+    let mut picked: Vec<usize> = (0..state.mailboxes[from].messages.len())
         .filter(|index| uid_in_range(state.mailboxes[from].messages[*index].uid, set, highest))
         .collect();
+    if let Some(count) = partial {
+        picked.truncate(count);
+    }
     let mut pairs = Vec::new();
     for index in &picked {
         let message = &state.mailboxes[from].messages[*index];
@@ -598,8 +611,15 @@ fn place(
         if !copyuid.is_empty() {
             reply.push_str(&format!("* OK {copyuid}moved\r\n"));
         }
-        reply.push_str(&take_out(state, from, &picked));
-        reply.push_str(&format!("{tag} OK MOVE completed\r\n"));
+        if partial.is_none() || !writes.retain_partial_move_source {
+            reply.push_str(&take_out(state, from, &picked));
+        }
+        let status = if partial.is_some() {
+            "NO MOVE partially completed"
+        } else {
+            "OK MOVE completed"
+        };
+        reply.push_str(&format!("{tag} {status}\r\n"));
     } else {
         reply.push_str(&format!("{tag} OK {copyuid}COPY completed\r\n"));
     }

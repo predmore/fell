@@ -3,8 +3,21 @@ use rusqlite::params;
 use crate::{AccountConfig, AccountId, Result, Store};
 
 use super::{
-    ENTRY_COLS, OutboxEntry, UNIDENTIFIED_SPLIT_MOVE, enabled, generation, select_entries,
+    ENTRY_COLS, OutboxEntry, UNCONFIRMED_FOLLOW_ON, UNCONFIRMED_SERVER_UNDO,
+    UNIDENTIFIED_SPLIT_MOVE, enabled, generation, now_unix, select_entries,
 };
+
+#[derive(Debug, Default)]
+pub struct HeldResend {
+    pub queued: Vec<i64>,
+    pub unconfirmed: usize,
+}
+
+pub(crate) enum DependentMove {
+    Queued,
+    Unconfirmed,
+    Unchanged,
+}
 
 impl Store {
     pub fn held_write_count(&self, account: &AccountId) -> Result<usize> {
@@ -153,6 +166,105 @@ pub(crate) fn resume_verified(
     Ok(())
 }
 
+/// An unsent, unbound follow-on can use a placement produced by a replayed
+/// parent. Keep it held while the parent or destination can still become
+/// available. A held undo must never use a previous server's COPYUID.
+pub(crate) fn requeue_dependent_move(
+    store: &Store,
+    config: &AccountConfig,
+    row: &OutboxEntry,
+    target: Option<&str>,
+) -> Result<DependentMove> {
+    let account = AccountId(config.id.clone());
+    let tx = crate::store::immediate_transaction(store.connection())?;
+    if !crate::store::matches_imap_connection(&tx, config)? || !enabled(&tx, &account)? {
+        return Ok(DependentMove::Unchanged);
+    }
+    let generation = generation(&tx, &account)?;
+    let changed = tx.execute(
+        "UPDATE server_outbox AS child
+         SET state = 'pending', generation = ?3, target_mailbox = ?4,
+             source_mailbox = NULL, uidvalidity = NULL,
+             held_endpoint = NULL, held_server = NULL, held_from = NULL,
+             held_source_epoch = NULL, held_target_epoch = NULL,
+             attempts = 0, retry_unix = 0, error = '', settled_unix = NULL,
+             trash_purge_action_id = NULL
+         WHERE child.id = ?1 AND child.account_id = ?2 AND child.state = 'held'
+           AND child.kind = 'move' AND NOT child.sent AND child.uid IS NULL
+           AND child.action_id IS NOT NULL AND child.reverses = 0 AND child.error != ?5
+           AND NOT EXISTS (
+               SELECT 1 FROM server_outbox AS undo
+               WHERE undo.account_id = child.account_id AND undo.kind = 'move' AND undo.reverses = child.id
+           )
+           AND EXISTS (
+               SELECT 1 FROM server_outbox AS parent
+               WHERE parent.id = child.follows_move AND parent.id < child.id
+                 AND parent.account_id = child.account_id AND parent.message_id = child.message_id
+                 AND parent.kind = 'move' AND parent.generation = ?3 AND parent.error != ?5
+                 AND (parent.state = 'pending' OR (parent.state = 'done' AND parent.move_placement_verified))
+                 AND parent.target_folder = child.source_folder AND parent.target_mailbox != ?4
+           )",
+        params![
+            row.id,
+            config.id,
+            generation,
+            target,
+            UNIDENTIFIED_SPLIT_MOVE
+        ],
+    )?;
+    let notice = if row.reverses.is_some() {
+        UNCONFIRMED_SERVER_UNDO
+    } else {
+        UNCONFIRMED_FOLLOW_ON
+    };
+    let outcome = if changed != 0 {
+        DependentMove::Queued
+    } else if tx.execute(
+        "UPDATE server_outbox AS child SET state = 'dropped', error = ?3, settled_unix = ?4
+         WHERE child.id = ?1 AND child.account_id = ?2 AND child.state = 'held' AND child.kind = 'move'
+           AND (child.follows_move IS NOT NULL OR child.reverses != 0) AND child.error != ?5
+           AND NOT (
+             NOT child.sent AND child.uid IS NULL AND child.action_id IS NOT NULL AND child.reverses = 0
+             AND EXISTS (
+                SELECT 1 FROM server_outbox AS parent
+                WHERE parent.id = child.follows_move AND parent.id < child.id
+                  AND parent.account_id = child.account_id AND parent.message_id = child.message_id
+                  AND parent.kind = 'move' AND parent.target_folder = child.source_folder
+                  AND parent.error != ?5
+                  AND (parent.state = 'held' OR (parent.generation = ?6 AND (
+                      parent.state = 'pending' OR (parent.state = 'done' AND parent.move_placement_verified)
+                  )))
+             )
+           )",
+        params![
+            row.id,
+            config.id,
+            notice,
+            now_unix(),
+            UNIDENTIFIED_SPLIT_MOVE,
+            generation
+        ],
+    )? != 0
+    {
+        if let Some(forward) = row.reverses {
+            // The original MOVE may have reached the old server. Retiring
+            // its undo must also retire any held forward write.
+            tx.execute(
+                "UPDATE server_outbox SET state = 'dropped', settled_unix = ?3,
+                     error = 'move undone before resend'
+                 WHERE account_id = ?1 AND id = ?2 AND kind = 'move' AND state = 'held'",
+                params![config.id, forward, now_unix()],
+            )?;
+        }
+        super::keep_notice_subject(&tx, row.id)?;
+        DependentMove::Unconfirmed
+    } else {
+        DependentMove::Unchanged
+    };
+    tx.commit()?;
+    Ok(outcome)
+}
+
 pub(crate) fn requeue(
     store: &Store,
     config: &AccountConfig,
@@ -178,6 +290,10 @@ pub(crate) fn requeue(
              source_message_id = CASE WHEN kind = 'move' THEN ?8 ELSE source_message_id END
          WHERE account_id = ?1 AND id = ?2 AND state = 'held' AND error != ?9
            AND CASE WHEN kind = 'move' THEN coalesce(source_message_id, message_id) ELSE message_id END = ?8
+           AND NOT (kind = 'move' AND EXISTS (
+               SELECT 1 FROM server_outbox AS undo
+               WHERE undo.account_id = ?1 AND undo.kind = 'move' AND undo.reverses = server_outbox.id
+           ))
            AND NOT EXISTS (SELECT 1 FROM server_outbox o WHERE o.account_id = ?1 AND o.state = 'pending'
              AND o.source_mailbox = ?3 AND o.uidvalidity = ?4 AND o.uid = ?5 AND o.kind = server_outbox.kind
              AND (o.kind != 'keyword' OR o.target_folder = server_outbox.target_folder))",

@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS server_outbox (
     source_folder TEXT NOT NULL,
     -- Raw (modified UTF-7) mailbox name. NULL: found at replay.
     source_mailbox TEXT,
-    -- Both NULL: the copy is found at replay, once it is on the server.
+    -- Both NULL: a dependent move resolves them from its verified predecessor.
     uidvalidity INTEGER,
     uid INTEGER,
     target_folder TEXT NOT NULL,
@@ -103,14 +103,14 @@ CREATE TABLE IF NOT EXISTS server_outbox (
     generation INTEGER NOT NULL DEFAULT 0,
     -- 1 once the write for this row may have reached the server.
     sent INTEGER NOT NULL DEFAULT 0,
-    -- The target's UIDVALIDITY and UIDNEXT just before the first MOVE was
-    -- sent: a copy found there later counts only at or above this UIDNEXT.
+    -- The target's UIDVALIDITY and UIDNEXT just before the write.
     -- 0 when unknown.
     target_uidvalidity INTEGER NOT NULL DEFAULT 0,
     target_uidnext INTEGER NOT NULL DEFAULT 0,
-    -- Exclusive upper UID bound from the most recent MOVE recovery check.
-    -- NULL before a usable UIDNEXT is observed, including on older rows.
+    -- Recovery bound used by older versions. Only the migration reads it.
     move_recovery_end INTEGER,
+    -- This placement came from a server response for this exact MOVE.
+    move_placement_verified INTEGER NOT NULL DEFAULT 0,
     -- Purge requested while this move into Trash was still pending.
     trash_purge_action_id INTEGER,
     -- The purge permitted a later expunge when the move placed the copy.
@@ -143,6 +143,12 @@ CREATE INDEX IF NOT EXISTS idx_server_outbox_message ON server_outbox(account_id
 
 /// Columns added after the tables first shipped on a branch build.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("server_outbox", "notice_subject", "TEXT"),
+    (
+        "server_outbox",
+        "notice_dismissed",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
     ("server_outbox", "source_message_id", "TEXT"),
     (
         "server_outbox",
@@ -197,6 +203,11 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
         "INTEGER NOT NULL DEFAULT 0",
     ),
     ("server_outbox", "move_recovery_end", "INTEGER"),
+    (
+        "server_outbox",
+        "move_placement_verified",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
     ("server_outbox", "trash_purge_action_id", "INTEGER"),
     (
         "server_outbox",
@@ -365,8 +376,8 @@ pub struct OutboxEntry {
     pub sent: bool,
     /// The destination's UID state before sending the write.
     pub(crate) target_bound: Option<Bound>,
-    /// Exclusive end for synced undo. Equal to UIDNEXT at send if unusable.
-    pub(crate) move_recovery_end: Option<u32>,
+    pub(crate) move_placement_verified: bool,
+    pub(crate) follows_move: Option<i64>,
     /// Undo's reverse of the row with this id, which was sent but not yet
     /// settled: this row moves the copy that one places.
     pub reverses: Option<i64>,
@@ -416,6 +427,18 @@ pub struct ReplayReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DroppedWrite {
     pub kind: OutboxKind,
+    pub source_folder: String,
+    pub target_folder: String,
+    pub reason: DropReason,
+}
+
+pub use endpoint::HeldResend;
+
+/// A server MOVE outcome that still needs to be shown to the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnconfirmedServerMove {
+    pub id: i64,
+    pub subject: Option<String>,
     pub source_folder: String,
     pub target_folder: String,
     pub reason: DropReason,
@@ -520,8 +543,8 @@ pub struct WriteBackStatus {
 const ENTRY_COLS: &str = "id, kind, state, action_id, message_id, source_folder, source_mailbox,
     uidvalidity, uid, target_folder, target_mailbox, placed_uidvalidity, placed_uid,
     attempts, retry_unix, error, generation, sent, reverses,
-    flag_value, flag_modseq, flag_base, target_uidvalidity, target_uidnext, move_recovery_end,
-    trash_purge_action_id, target_role, source_message_id";
+    flag_value, flag_modseq, flag_base, target_uidvalidity, target_uidnext, move_placement_verified,
+    trash_purge_action_id, target_role, source_message_id, follows_move";
 
 impl Store {
     /// Turn write-back on or off for the account (`write_back` in
@@ -628,6 +651,57 @@ impl Store {
         tx.commit()
     }
 
+    /// Unacknowledged MOVE outcomes, oldest first.
+    pub fn unconfirmed_server_moves(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<UnconfirmedServerMove>> {
+        let mut query = self.connection().prepare_cached(
+            "SELECT o.id, COALESCE(o.notice_subject, m.subject), o.source_folder, o.target_folder,
+                    o.error = ?2
+             FROM server_outbox o LEFT JOIN messages m USING (account_id, message_id)
+             WHERE o.account_id = ?1 AND o.state = 'dropped' AND o.kind = 'move'
+               AND o.error IN (?2, ?3) AND NOT o.notice_dismissed
+             ORDER BY o.id",
+        )?;
+        let rows = query.query_map(
+            params![
+                account.as_str(),
+                UNCONFIRMED_SERVER_UNDO,
+                UNCONFIRMED_FOLLOW_ON
+            ],
+            |row| {
+                Ok(UnconfirmedServerMove {
+                    id: row.get(0)?,
+                    subject: row.get(1)?,
+                    source_folder: row.get(2)?,
+                    target_folder: row.get(3)?,
+                    reason: if row.get::<_, bool>(4)? {
+                        DropReason::UnconfirmedReverse
+                    } else {
+                        DropReason::UnconfirmedMove
+                    },
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn dismiss_unconfirmed_server_move(&self, account: &AccountId, id: i64) -> Result<()> {
+        self.connection().execute(
+            "UPDATE server_outbox SET notice_dismissed = 1
+             WHERE account_id = ?1 AND id = ?2 AND state = 'dropped' AND kind = 'move'
+               AND error IN (?3, ?4)",
+            params![
+                account.as_str(),
+                id,
+                UNCONFIRMED_SERVER_UNDO,
+                UNCONFIRMED_FOLLOW_ON
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn outbox_state(&self, account_id: &AccountId, id: i64) -> Result<Option<OutboxState>> {
         self.connection()
             .prepare_cached("SELECT state FROM server_outbox WHERE account_id = ?1 AND id = ?2")?
@@ -727,6 +801,7 @@ pub(crate) fn hold_for_endpoint_change(
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(OUTBOX_SCHEMA)?;
     drafts::ensure_schema(conn)?;
+    let mut migrate_placements = false;
     for (table, column, definition) in ADDED_COLUMNS {
         let present: Option<i64> = conn
             .query_row(
@@ -739,6 +814,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
             conn.execute_batch(&format!(
                 "ALTER TABLE {table} ADD COLUMN {column} {definition}"
             ))?;
+            migrate_placements |= column == &"move_placement_verified";
             if column == &"target_role"
                 && crate::store::copies::table_exists(conn, "local_actions")?
             {
@@ -762,12 +838,61 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         "UPDATE server_outbox SET kind = 'move'
          WHERE kind = 'expunge' AND trash_purge_action_id IS NOT NULL;",
     )?;
+    if migrate_placements {
+        migrate_move_placements(conn)?;
+    }
     // Earlier write-back builds left half-done copies when MOVE was absent.
     conn.execute(
         "UPDATE server_outbox
          SET state = 'abandoned', error = 'half-done copy from an earlier build',
              settled_unix = ?1
          WHERE state = 'copied'",
+        params![now_unix()],
+    )?;
+    Ok(())
+}
+
+/// Versions that stored the recovery end left it equal to the original
+/// UIDNEXT when COPYUID settled a MOVE. A recovery that guessed a placement
+/// first had to record a nonempty range. Older rows with no end are unknown.
+fn migrate_move_placements(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "UPDATE server_outbox SET move_placement_verified = 1
+         WHERE kind = 'move' AND state = 'done' AND placed_uid IS NOT NULL
+           AND placed_uidvalidity > 0 AND target_uidnext > 0
+           AND move_recovery_end = target_uidnext;
+         UPDATE server_outbox AS undo
+         SET reverses = coalesce((
+             SELECT CASE WHEN count(*) = 1 THEN min(forward.id) END
+             FROM server_outbox AS forward
+             WHERE forward.id < undo.id AND forward.account_id = undo.account_id
+               AND forward.generation = undo.generation AND forward.message_id = undo.message_id
+               AND forward.kind = 'move' AND forward.move_placement_verified
+               AND forward.target_mailbox = undo.source_mailbox
+               AND forward.source_mailbox = undo.target_mailbox
+               AND forward.placed_uidvalidity = undo.uidvalidity AND forward.placed_uid = undo.uid
+         ), 0)
+         WHERE undo.kind = 'move' AND undo.state IN ('pending', 'held')
+           AND undo.action_id IS NULL AND undo.reverses = 0 AND undo.follows_move IS NULL
+           AND undo.uid IS NOT NULL;",
+    )?;
+    // A previous build may have queued a purge of a guessed placement.
+    // Keep any possible delete-mark cleanup on its old UID and epoch.
+    conn.execute(
+        "UPDATE server_outbox AS purge
+         SET kind = CASE WHEN purge.sent THEN 'unflag_trash' ELSE 'expunge' END,
+             -- A held cleanup must still wait for its original endpoint.
+             state = CASE WHEN purge.sent THEN purge.state ELSE 'abandoned' END,
+             retry_unix = 0, settled_unix = CASE WHEN purge.sent THEN NULL ELSE ?1 END,
+             error = 'Trash placement unconfirmed'
+         WHERE purge.kind = 'expunge' AND purge.state IN ('pending', 'held')
+           AND EXISTS (
+               SELECT 1 FROM server_outbox m
+               WHERE m.account_id = purge.account_id AND m.kind = 'move'
+                 AND m.trash_purge_action_id = purge.action_id AND NOT m.move_placement_verified
+                 AND m.target_mailbox = purge.source_mailbox
+                 AND m.placed_uidvalidity = purge.uidvalidity AND m.placed_uid = purge.uid
+           )",
         params![now_unix()],
     )?;
     Ok(())
@@ -1137,20 +1262,13 @@ pub(crate) fn undo_action(conn: &Connection, account_id: &AccountId, action_id: 
     )?;
     let now = now_unix();
     for entry in applied {
-        if entry.state == OutboxState::Done {
-            queue_reverse(conn, account_id, &entry, now)?;
-        } else {
-            queue_reverse_of_unsettled(conn, account_id, &entry, now)?;
-        }
+        queue_reverse(conn, account_id, &entry, now)?;
     }
     Ok(())
 }
 
-/// Undo of a row sent but not settled. The copy it places is not known
-/// yet, so the reverse has no UID: replay takes it from `entry` once that
-/// is done (rows for one message go in order), and retires the reverse if
-/// `entry` never moved the message.
-fn queue_reverse_of_unsettled(
+/// Undo uses only the server-reported placement of this exact forward row.
+fn queue_reverse(
     conn: &Connection,
     account_id: &AccountId,
     entry: &OutboxEntry,
@@ -1164,40 +1282,16 @@ fn queue_reverse_of_unsettled(
             message_id: &entry.message_id,
             source_folder: &entry.target_folder,
             source_mailbox: entry.target_mailbox.as_deref(),
-            copy: None,
+            copy: if entry.move_placement_verified {
+                entry.placed_uidvalidity.zip(entry.placed_uid)
+            } else {
+                None
+            },
             target_folder: &entry.source_folder,
             target_mailbox: entry.source_mailbox.as_deref(),
             target_role: None,
             reverses: Some(entry.id),
             follows_move: None,
-            source_message_id: entry.source_message_id.as_deref(),
-        },
-        now,
-    )
-}
-
-/// The move that puts `entry`'s message back where it was.
-pub(crate) fn queue_reverse(
-    conn: &Connection,
-    account_id: &AccountId,
-    entry: &OutboxEntry,
-    now: i64,
-) -> Result<()> {
-    let copy = entry.placed_uidvalidity.zip(entry.placed_uid);
-    insert(
-        conn,
-        account_id,
-        &NewRow {
-            action_id: None,
-            message_id: &entry.message_id,
-            source_folder: &entry.target_folder,
-            source_mailbox: entry.target_mailbox.as_deref(),
-            copy,
-            target_folder: &entry.source_folder,
-            target_mailbox: entry.source_mailbox.as_deref(),
-            target_role: None,
-            reverses: None,
-            follows_move: copy.is_none().then_some(entry.id),
             source_message_id: entry.source_message_id.as_deref(),
         },
         now,
@@ -1390,6 +1484,20 @@ fn inbound(
         .transpose()
 }
 
+pub(crate) const UNCONFIRMED_SERVER_UNDO: &str = "server undo unconfirmed";
+pub(crate) const UNCONFIRMED_FOLLOW_ON: &str = "server follow-on move unconfirmed";
+
+fn keep_notice_subject(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE server_outbox AS o SET notice_subject = (
+             SELECT m.subject FROM messages m
+             WHERE m.account_id = o.account_id AND m.message_id = o.message_id
+         ) WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
 pub(crate) const UNIDENTIFIED_SPLIT_MOVE: &str =
     "The original copy could not be identified after the message split";
 
@@ -1551,10 +1659,11 @@ fn select_entries(
                 row.get::<_, Option<[u8; 8]>>(20)?.map(u64::from_be_bytes),
                 row.get::<_, Option<bool>>(21)?,
                 (row.get::<_, u32>(22)?, row.get::<_, u32>(23)?),
-                row.get::<_, Option<u32>>(24)?,
+                row.get::<_, bool>(24)?,
                 row.get::<_, Option<i64>>(25)?,
                 row.get::<_, Option<String>>(26)?,
                 row.get::<_, Option<String>>(27)?,
+                row.get::<_, Option<i64>>(28)?,
             ),
         ))
     })?;
@@ -1585,10 +1694,11 @@ fn select_entries(
                 flag_modseq,
                 flag_base,
                 target_bound,
-                move_recovery_end,
+                move_placement_verified,
                 trash_purge_action_id,
                 target_role,
                 source_message_id,
+                follows_move,
             ),
         ) = row?;
         out.push(OutboxEntry {
@@ -1613,7 +1723,8 @@ fn select_entries(
             generation,
             sent,
             target_bound: (target_bound.1 > 0).then_some(target_bound),
-            move_recovery_end,
+            move_placement_verified,
+            follows_move,
             reverses: (reverses != 0).then_some(reverses),
             flag_value,
             flag_modseq,
@@ -1651,8 +1762,10 @@ pub(crate) fn unfinished(
                            WHERE pending.reverses = settled.id AND pending.state IN ('pending', 'held'))
            AND NOT EXISTS (SELECT 1 FROM server_outbox pending
                            WHERE pending.follows_move = settled.id AND pending.state IN ('pending', 'held'))
-           AND NOT (kind = 'append_draft' AND state = 'dropped' AND append_checks > 0 AND generation = ?3)",
-        params![account_id.as_str(), now_unix() - KEEP_SETTLED_SECS, generation(&tx, account_id)?],
+           AND NOT (kind = 'append_draft' AND state = 'dropped' AND append_checks > 0 AND generation = ?3)
+           AND NOT (kind = 'move' AND error IN (?4, ?5) AND NOT notice_dismissed)",
+        params![account_id.as_str(), now_unix() - KEEP_SETTLED_SECS, generation(&tx, account_id)?,
+            UNCONFIRMED_SERVER_UNDO, UNCONFIRMED_FOLLOW_ON],
     )?;
     let generation = generation(&tx, account_id)?;
     if allow_writes != 0 {
@@ -1699,61 +1812,7 @@ pub(crate) fn due_through(
     Ok(due)
 }
 
-/// The newest copy of the message in `mailbox` (raw name) under
-/// `uidvalidity` that no unfinished row moves already, for a row queued
-/// before its copy reached the server. Another copy that was there before
-/// has its own row, so it is not taken twice.
-pub(crate) fn find_copy(
-    store: &Store,
-    account_id: &AccountId,
-    move_id: i64,
-    mailbox: &str,
-    uidvalidity: u32,
-) -> Result<Option<u32>> {
-    store
-        .connection()
-        .query_row(
-            "SELECT MAX(c.uid) FROM server_outbox m JOIN message_copies c
-               ON c.account_id = m.account_id AND c.message_id = m.message_id
-             WHERE m.account_id = ?1 AND m.id = ?2 AND c.mailbox = ?3
-               AND c.uidvalidity = ?4 AND m.state = 'pending' AND m.error != ?6
-               AND (m.source_message_id IS NULL
-                    OR coalesce(c.source_message_id, c.message_id) = m.source_message_id)
-               AND NOT EXISTS (
-                   SELECT 1 FROM server_outbox o
-                   WHERE o.account_id = ?1 AND o.state = 'pending'
-                     AND o.source_mailbox = ?5 AND o.uidvalidity = c.uidvalidity
-                     AND o.uid = c.uid)",
-            params![
-                account_id.as_str(),
-                move_id,
-                crate::imap::escape_mailbox(mailbox),
-                uidvalidity,
-                mailbox,
-                UNIDENTIFIED_SPLIT_MOVE,
-            ],
-            |row| row.get(0),
-        )
-        .map_err(Into::into)
-}
-
-/// An unfinished row moves the copy at `uid` in `mailbox` (raw name), so
-/// it is not the one a move just placed there.
-pub(crate) fn is_claimed(
-    store: &Store,
-    account_id: &AccountId,
-    mailbox: &str,
-    uidvalidity: u32,
-    uid: u32,
-) -> Result<bool> {
-    claimed(
-        store.connection(),
-        account_id,
-        &(mailbox.to_string(), uidvalidity, uid),
-    )
-}
-
-/// A target's `(UIDVALIDITY, UIDNEXT)` before a move into it.
+/// A target's `(UIDVALIDITY, UIDNEXT)` bound for replay.
 pub(crate) type Bound = (u32, u32);
 
 /// Claim unsent moves and record the exact source copies and destination
@@ -1778,7 +1837,6 @@ pub(crate) fn mark_moves_sent(
                 "UPDATE server_outbox
                  SET sent = 1, source_mailbox = ?2, uidvalidity = ?3, uid = ?4,
                      target_mailbox = ?5, target_uidvalidity = ?6, target_uidnext = ?7,
-                     move_recovery_end = ?7,
                      source_message_id = coalesce(source_message_id, (
                          SELECT coalesce(c.source_message_id, c.message_id) FROM message_copies c
                          WHERE c.account_id = ?8 AND c.mailbox = ?10 AND c.uidvalidity = ?3 AND c.uid = ?4
@@ -1821,43 +1879,39 @@ pub(crate) fn mark_moves_sent(
     Ok(marked)
 }
 
-/// Save the exclusive UID bound before further recovery commands can fail.
-/// Record what one recovery check learned about where a sent move could
-/// have landed. `first` is the target's UIDNEXT before the move.
-///
-/// Every UIDNEXT seen after the move was sent bounds where it landed, so a
-/// usable bound (`observed`, a span recovery could search in full) only ever
-/// narrows the window. A check whose span was too wide leaves an earlier
-/// usable bound in place and otherwise records the empty window `first`.
-/// A failed SELECT records nothing; [`clear_move_recovery_end`] handles a
-/// target whose UIDVALIDITY changed.
-pub(crate) fn record_move_recovery_end(
+/// Keep the contiguous allocations proven by a partial MOVE's COPYUID.
+/// Replay still needs to check the live destination and the source UID.
+pub(crate) fn record_partial_move_bound(
     store: &Store,
-    id: i64,
-    first: u32,
-    observed: Option<u32>,
+    account_id: &AccountId,
+    remaining: impl IntoIterator<Item = i64>,
+    target: &str,
+    (validity, before): Bound,
+    after: u32,
 ) -> Result<()> {
-    store.connection().execute(
-        "UPDATE server_outbox SET move_recovery_end = CASE
-             WHEN move_recovery_end > ?2 AND ?3 IS NOT NULL THEN MIN(move_recovery_end, ?3)
-             WHEN move_recovery_end > ?2 THEN move_recovery_end
-             ELSE COALESCE(?3, ?2)
-         END
-         WHERE id = ?1 AND state = 'pending' AND sent = 1",
-        params![id, first, observed],
-    )?;
-    Ok(())
-}
-
-/// The target's UIDVALIDITY changed, so no UID bound for this move means
-/// anything any more: record the empty window `first`.
-pub(crate) fn clear_move_recovery_end(store: &Store, id: i64, first: u32) -> Result<()> {
-    store.connection().execute(
-        "UPDATE server_outbox SET move_recovery_end = ?2
-         WHERE id = ?1 AND state = 'pending' AND sent = 1 AND move_recovery_end IS NOT ?2",
-        params![id, first],
-    )?;
-    Ok(())
+    let tx = crate::store::immediate_transaction(store.connection())?;
+    {
+        let mut update = tx.prepare_cached(
+            "UPDATE server_outbox SET target_uidnext = ?6
+             WHERE id = ?1 AND account_id = ?2 AND kind = 'move' AND state = 'pending' AND sent
+               AND target_mailbox = ?3 AND target_uidvalidity = ?4 AND target_uidnext = ?5
+               AND generation IN (SELECT generation FROM write_back_accounts
+                                  WHERE account_id = ?2 AND enabled)
+               AND error != ?7",
+        )?;
+        for id in remaining {
+            update.execute(params![
+                id,
+                account_id.as_str(),
+                target,
+                validity,
+                before,
+                after,
+                UNIDENTIFIED_SPLIT_MOVE,
+            ])?;
+        }
+    }
+    tx.commit()
 }
 
 /// Record that a label write for these rows is about to go out. `target` is the
@@ -2139,14 +2193,11 @@ pub(crate) fn take_abandoned(store: &Store, account_id: &AccountId) -> Result<Ve
 
 /// What replay learned about one row.
 pub(crate) enum Outcome<'a> {
-    /// The server applied it, and `placed` is the new copy: from COPYUID,
-    /// or found in the target. A move whose new copy is not known is not
-    /// done: it stays [`Outcome::Retry`] until it is dropped, so the source
-    /// copy stays in `message_copies` until a new one replaces it.
+    /// The server reported the new copy in COPYUID.
     Done { placed: (u32, u32), uidplus: bool },
     /// Try again at `retry_unix`. `counts` is false for a dropped connection,
-    /// which says nothing about the row. `refused`: a NO or BAD reply or
-    /// recovery confirmed the MOVE did not land. The next try can send again.
+    /// which says nothing about the row. `refused` means a tagged refusal
+    /// or recovery established that the next try can safely send again.
     Retry {
         error: &'a str,
         retry_unix: i64,
@@ -2308,6 +2359,9 @@ pub(crate) fn settle(
                         .and_then(DropReason::notice_code)
                 ],
             )?;
+            if matches!(error, UNCONFIRMED_SERVER_UNDO | UNCONFIRMED_FOLLOW_ON) {
+                keep_notice_subject(&tx, entry.id)?;
+            }
             tx.commit()?;
             return Ok(settled.unwrap_or(Settled::Recorded));
         }
@@ -2353,11 +2407,12 @@ pub(crate) fn settle(
     sent.target_mailbox = target_mailbox.map(str::to_string);
     sent.placed_uidvalidity = Some(placed.0);
     sent.placed_uid = Some(placed.1);
+    sent.move_placement_verified = true;
     tx.execute(
         "UPDATE server_outbox
          SET state = ?2, source_mailbox = ?3, uidvalidity = ?4, uid = ?5, target_mailbox = ?6,
              placed_uidvalidity = ?7, placed_uid = ?8, error = '', settled_unix = ?9,
-             source_message_id = ?10, source_restored = 0
+             source_message_id = ?10, source_restored = 0, move_placement_verified = 1
          WHERE id = ?1",
         params![
             entry.id,
@@ -2455,6 +2510,28 @@ pub(crate) enum MoveSource {
 
 const UNCONFIRMED_SOURCE_GONE: &str = "Destination UID unconfirmed. The source copy is gone";
 
+/// Record a tagged OK on a server with MOVE but without UIDPLUS. Sync
+/// observes where the copy went. Dependent writes still need an explicit
+/// placement. The return value identifies a pending purge left local.
+pub(crate) fn accept_move_without_placement(
+    store: &Store,
+    entry: &OutboxEntry,
+) -> Result<Option<bool>> {
+    Ok(store
+        .connection()
+        .query_row(
+            "UPDATE server_outbox
+             SET state = 'done', error = '', settled_unix = ?2
+             WHERE id = ?1 AND state = 'pending' AND sent = 1
+               AND generation IN (SELECT generation FROM write_back_accounts
+                                   WHERE account_id = server_outbox.account_id AND enabled)
+             RETURNING trash_purge_action_id IS NOT NULL",
+            params![entry.id, now_unix()],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// Settle the uncertain write and its local filing in one transaction.
 pub(crate) fn give_up_move(
     store: &Store,
@@ -2462,6 +2539,7 @@ pub(crate) fn give_up_move(
     entry: &OutboxEntry,
     observed: MoveSource,
     source: Option<(&str, (u32, u32))>,
+    proved_absent: bool,
 ) -> Result<Option<DropReason>> {
     let tx = crate::store::immediate_transaction(store.connection())?;
     let now = now_unix();
@@ -2472,18 +2550,18 @@ pub(crate) fn give_up_move(
     };
     let changed = tx.execute(
         "UPDATE server_outbox
-         SET state = 'dropped', error = ?2, settled_unix = ?3, sent = ?4
+         SET state = 'dropped', error = ?2, settled_unix = ?3,
+             sent = NOT ?4
          WHERE id = ?1 AND state = 'pending' AND sent = 1
            AND generation IN (SELECT generation FROM write_back_accounts
                               WHERE account_id = server_outbox.account_id AND enabled)",
-        params![entry.id, error, now, observed != MoveSource::Present],
+        params![entry.id, error, now, proved_absent],
     )?;
-    let reason = if changed == 0 {
+    let retired = changed != 0 && proved_absent && retire_reversed(&tx, account, entry.id, now)?;
+    let reason = if changed == 0 || retired {
         None
     } else if observed == MoveSource::Present {
-        if retire_reversed(&tx, account, entry.id, now)? {
-            None
-        } else if let Some((mailbox, (validity, uid))) = source
+        if let Some((mailbox, (validity, uid))) = source
             && crate::store::copies::restore_move_source(
                 &tx, account, entry, mailbox, validity, uid,
             )?
@@ -2514,89 +2592,55 @@ pub(crate) fn give_up_move(
     Ok(reason)
 }
 
-/// Where the row a reverse follows stands now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reversed {
-    /// Still unsettled: the reverse waits behind it.
+/// What the server reported about a move on which another write depends.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MoveDependency {
     Waiting,
-    /// The server applied it and placed the copy at `(UIDVALIDITY, UID)`
-    /// in the reverse's source mailbox.
-    Placed(u32, u32),
-    /// A dropped sent move may have landed. Only sync can supply the copy.
-    Unconfirmed {
-        /// Check this original UID first if it wasn't confirmed gone.
-        source: Option<(u32, u32)>,
-        placed: Option<(u32, u32)>,
+    Placed {
+        mailbox: String,
+        validity: u32,
+        uid: u32,
     },
-    /// The source copy stayed on the server: nothing to move back.
-    Gone,
+    Unconfirmed,
+    NeverApplied,
 }
 
-/// The state of row `id`, which undo's reverse row follows.
-pub(crate) fn reversed(store: &Store, account: &AccountId, id: i64) -> Result<Reversed> {
-    let entries = select_entries(
-        store.connection(),
-        &format!("SELECT {ENTRY_COLS} FROM server_outbox WHERE account_id = ?1 AND id = {id}"),
-        account,
-    )?;
-    let Some(entry) = entries.first() else {
-        return Ok(Reversed::Gone);
-    };
-    Ok(
-        match (entry.state, entry.placed_uidvalidity.zip(entry.placed_uid)) {
-            (OutboxState::Pending, _) => Reversed::Waiting,
-            (OutboxState::Done, Some((uidvalidity, uid))) => Reversed::Placed(uidvalidity, uid),
-            (OutboxState::Dropped, _)
-                if entry.sent && entry.error != "half-done copy from an earlier build" =>
-            {
-                synced_reversal(store, account, entry)?
-            }
-            _ => Reversed::Gone,
-        },
-    )
-}
-
-fn synced_reversal(store: &Store, account: &AccountId, entry: &OutboxEntry) -> Result<Reversed> {
-    let source = if entry.error == UNCONFIRMED_SOURCE_GONE {
-        None
-    } else {
-        entry.uidvalidity.zip(entry.uid)
-    };
-    let placed = if let Some((mailbox, (validity, first))) =
-        entry.target_mailbox.as_deref().zip(entry.target_bound)
-    {
-        // No recorded end means recovery never observed a usable range (or
-        // the row predates the column): treat it as empty, so sync cannot
-        // supply a UID that might be a different copy of the message.
-        let end = entry.move_recovery_end.map_or(i64::from(first), i64::from);
-        let uid: Option<u32> = store.connection().query_row(
-            "SELECT CASE WHEN COUNT(*) = 1 THEN MAX(c.uid) END FROM message_copies c
-             WHERE c.account_id = ?1 AND c.message_id = ?2 AND c.mailbox = ?3
-               AND c.uidvalidity = ?4 AND c.uid >= ?5 AND c.uid < ?6
-               AND (?8 IS NULL OR coalesce(c.source_message_id, c.message_id) = ?8)
-               AND NOT EXISTS (SELECT 1 FROM server_outbox o
-                               WHERE o.account_id = c.account_id AND o.kind = 'move'
-                                 AND ((o.state = 'pending' AND o.source_mailbox = ?7
-                                       AND o.uidvalidity = c.uidvalidity AND o.uid = c.uid)
-                                   OR (o.target_mailbox = ?7 AND o.placed_uidvalidity = c.uidvalidity
-                                       AND o.placed_uid = c.uid)))",
-            params![
-                account.as_str(),
-                entry.message_id,
-                crate::imap::escape_mailbox(mailbox),
-                validity,
-                first,
-                end,
+pub(crate) fn move_dependency(
+    store: &Store,
+    account: &AccountId,
+    id: i64,
+) -> Result<MoveDependency> {
+    let row = store
+        .connection()
+        .query_row(
+            "SELECT state, sent, move_placement_verified, target_mailbox,
+                placed_uidvalidity, placed_uid FROM server_outbox
+         WHERE account_id = ?1 AND id = ?2 AND kind = 'move'",
+            params![account.as_str(), id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<u32>>(4)?,
+                    row.get::<_, Option<u32>>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(match row {
+        Some((state, _, _, _, _, _)) if state == "pending" => MoveDependency::Waiting,
+        Some((state, _, true, Some(mailbox), Some(validity), Some(uid))) if state == "done" => {
+            MoveDependency::Placed {
                 mailbox,
-                entry.source_message_id,
-            ],
-            |row| row.get(0),
-        )?;
-        uid.map(|uid| (validity, uid))
-    } else {
-        None
-    };
-    Ok(Reversed::Unconfirmed { source, placed })
+                validity,
+                uid,
+            }
+        }
+        Some((state, false, _, _, _, _)) if state == "dropped" => MoveDependency::NeverApplied,
+        _ => MoveDependency::Unconfirmed,
+    })
 }
 
 /// The server moved `sent`'s copy: record it where it went. The source copy

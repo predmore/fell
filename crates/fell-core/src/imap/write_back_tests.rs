@@ -574,7 +574,11 @@ fn endpoint_change_releases_resends_or_discards_held_moves() {
             mailbox("Archive", "\\Archive", 30, &[]),
         ]));
         next_server.use_patient_reads();
-        next_server.writes.lock().unwrap().moves = true;
+        {
+            let mut writes = next_server.writes.lock().unwrap();
+            writes.moves = true;
+            writes.uidplus = true;
+        }
         let next = crate::AccountConfig {
             port: next_server.addr.port(),
             ..original.clone()
@@ -728,7 +732,11 @@ fn resending_verifies_the_original_move_and_skips_an_unidentified_reverse() {
         mailbox("Archive", "\\Archive", 30, &[]),
     ]));
     next_server.use_patient_reads();
-    next_server.writes.lock().unwrap().moves = true;
+    {
+        let mut writes = next_server.writes.lock().unwrap();
+        writes.moves = true;
+        writes.uidplus = true;
+    }
     let next = crate::AccountConfig {
         port: next_server.addr.port(),
         ..fx.account_config()
@@ -779,7 +787,11 @@ fn resending_uses_the_listed_folder_and_the_current_archive_destination() {
         mailbox("Spam", "", 43, &[]),
     ]));
     next_server.use_patient_reads();
-    next_server.writes.lock().unwrap().moves = true;
+    {
+        let mut writes = next_server.writes.lock().unwrap();
+        writes.moves = true;
+        writes.uidplus = true;
+    }
     let (alpha, bravo) = {
         let state = next_server.state.lock().unwrap();
         let inbox = &state.mailboxes[0].messages;
@@ -811,6 +823,375 @@ fn resending_uses_the_listed_folder_and_the_current_archive_destination() {
     assert_eq!(state.mailboxes[1].messages[0].raw, bravo);
     assert!(state.mailboxes[2].messages.is_empty());
     assert_eq!(state.mailboxes[3].messages[0].raw, alpha);
+}
+
+#[test]
+fn resending_a_held_follow_on_uses_only_its_parents_placement() {
+    for uidplus in [true, false] {
+        let fx = Fixture::new();
+        let account = &fx.account.id;
+        let alpha = fx.thread("INBOX", "Alpha");
+        fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+        fx.store
+            .move_thread(account, &alpha, "Archive", "Work")
+            .unwrap();
+        let rows = fx.store.outbox(account).unwrap();
+        assert_eq!(rows[1].follows_move, Some(rows[0].id));
+
+        let next_server = TestServer::spawn(state_with(vec![
+            mailbox("INBOX", "", 41, &[(91, "Alpha")]),
+            mailbox("New Archive", "\\Archive", 42, &[(70, "Alpha")]),
+            mailbox("Work", "", 43, &[]),
+        ]));
+        next_server.use_patient_reads();
+        {
+            let mut writes = next_server.writes.lock().unwrap();
+            writes.moves = true;
+            writes.uidplus = uidplus;
+        }
+        let next = crate::AccountConfig {
+            port: next_server.addr.port(),
+            ..fx.account_config()
+        };
+        fx.store.configure_connection(&next).unwrap();
+        assert_eq!(fx.store.held_write_count(account).unwrap(), 2);
+        assert_eq!(
+            next.requeue_held_writes(&fx.store).unwrap(),
+            [rows[0].id, rows[1].id]
+        );
+        assert_eq!(fx.store.held_write_count(account).unwrap(), 0);
+
+        let report = next.replay_outbox(&fx.store).unwrap();
+        assert_eq!(report.sent, if uidplus { 2 } else { 1 });
+        assert!(report.dropped.is_empty());
+        if !uidplus {
+            let notice = fx.store.unconfirmed_server_moves(account).unwrap();
+            assert_eq!(notice.len(), 1);
+            assert_eq!(notice[0].id, rows[1].id);
+            assert_eq!(notice[0].reason, DropReason::UnconfirmedMove);
+        }
+        let state = next_server.state.lock().unwrap();
+        let moves: Vec<_> = state
+            .commands
+            .iter()
+            .filter(|cmd| cmd.contains(" UID MOVE "))
+            .filter_map(|cmd| cmd.split_once(' ').map(|(_, body)| body))
+            .collect();
+        if uidplus {
+            assert_eq!(
+                moves,
+                [r#"UID MOVE 91 "New Archive""#, r#"UID MOVE 71 "Work""#]
+            );
+            assert_eq!(state.mailboxes[2].messages.len(), 1);
+        } else {
+            assert_eq!(moves, [r#"UID MOVE 91 "New Archive""#]);
+            assert!(state.mailboxes[2].messages.is_empty());
+        }
+        assert_eq!(state.mailboxes[1].messages[0].uid, 70);
+    }
+}
+
+#[test]
+fn resending_a_follow_on_can_wait_for_its_parent_or_destination() {
+    for missing_destination in [false, true] {
+        let fx = Fixture::new();
+        let account = &fx.account.id;
+        let alpha = fx.thread("INBOX", "Alpha");
+        fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+        fx.store
+            .move_thread(account, &alpha, "Archive", "Work")
+            .unwrap();
+        let rows = fx.store.outbox(account).unwrap();
+        let (parent, child) = (rows[0].id, rows[1].id);
+        assert_eq!(rows[1].follows_move, Some(parent));
+
+        let inbox = [(91, "Alpha")];
+        let mut mailboxes = vec![
+            mailbox(
+                "INBOX",
+                "",
+                41,
+                if missing_destination { &inbox } else { &[] },
+            ),
+            mailbox("Archive", "\\Archive", 42, &[(70, "Other")]),
+        ];
+        if !missing_destination {
+            mailboxes.push(mailbox("Work", "", 43, &[]));
+        }
+        let server = TestServer::spawn(state_with(mailboxes));
+        server.use_patient_reads();
+        {
+            let mut writes = server.writes.lock().unwrap();
+            writes.moves = true;
+            writes.uidplus = true;
+        }
+        let next = crate::AccountConfig {
+            port: server.addr.port(),
+            ..fx.account_config()
+        };
+        fx.store.configure_connection(&next).unwrap();
+
+        let first = next.resend_held_writes_with_outcomes(&fx.store).unwrap();
+        assert_eq!(first.unconfirmed, 0);
+        assert_eq!(
+            fx.store.outbox_state(account, child).unwrap(),
+            Some(OutboxState::Held)
+        );
+        let expected = if missing_destination {
+            assert_eq!(first.queued, [parent]);
+            assert_eq!(next.replay_outbox(&fx.store).unwrap().sent, 1);
+            server
+                .state
+                .lock()
+                .unwrap()
+                .mailboxes
+                .push(mailbox("Work", "", 43, &[]));
+            vec![child]
+        } else {
+            assert!(first.queued.is_empty());
+            assert_eq!(fx.store.held_write_count(account).unwrap(), 2);
+            server.state.lock().unwrap().mailboxes[0].messages =
+                mailbox("INBOX", "", 41, &inbox).messages;
+            vec![parent, child]
+        };
+
+        let second = next.resend_held_writes_with_outcomes(&fx.store).unwrap();
+        assert_eq!(second.unconfirmed, 0);
+        assert_eq!(second.queued, expected);
+        assert_eq!(next.replay_outbox(&fx.store).unwrap().sent, expected.len());
+        assert!(
+            fx.store
+                .unconfirmed_server_moves(account)
+                .unwrap()
+                .is_empty()
+        );
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.mailboxes[1].messages[0].uid, 70);
+        assert_eq!(state.mailboxes[1].messages.len(), 1);
+        assert_eq!(state.mailboxes[2].messages.len(), 1);
+        let moves: Vec<_> = state
+            .commands
+            .iter()
+            .filter_map(|command| {
+                let (_, body) = command.split_once(' ')?;
+                body.starts_with("UID MOVE ").then_some(body)
+            })
+            .collect();
+        assert_eq!(moves, [r#"UID MOVE 91 "Archive""#, r#"UID MOVE 71 "Work""#]);
+    }
+}
+
+#[test]
+fn resending_an_unverifiable_follow_on_drops_it_without_using_an_old_uid() {
+    for sent in [false, true] {
+        let fx = Fixture::new();
+        let account = &fx.account.id;
+        let alpha = fx.thread("INBOX", "Alpha");
+        fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+        fx.store
+            .move_thread(account, &alpha, "Archive", "Work")
+            .unwrap();
+        let rows = fx.store.outbox(account).unwrap();
+        let child = rows[1].id;
+        assert_eq!(rows[1].follows_move, Some(rows[0].id));
+        // Stop before the second dispatch, then cover both a queued child
+        // and a process that recorded attempting that child before restart.
+        fx.store
+            .connection()
+            .execute(
+                "UPDATE server_outbox SET retry_unix = ?2 WHERE id = ?1",
+                rusqlite::params![child, i64::MAX],
+            )
+            .unwrap();
+        assert_eq!(fx.replay_as_window().sent, 1);
+        let parent = &fx.store.outbox(account).unwrap()[0];
+        assert_eq!(parent.state, OutboxState::Done);
+        let old_uid = parent.placed_uid.unwrap();
+        if sent {
+            fx.store
+                .connection()
+                .execute(
+                    "UPDATE server_outbox
+                 SET sent = 1, source_mailbox = 'Archive', uid = ?2, uidvalidity = ?3
+                 WHERE id = ?1",
+                    rusqlite::params![child, old_uid, parent.placed_uidvalidity],
+                )
+                .unwrap();
+        }
+
+        let next_server = TestServer::spawn(state_with(vec![
+            mailbox("INBOX", "", 7, &[]),
+            mailbox(
+                "Archive",
+                "\\Archive",
+                30,
+                &[(old_uid, "Other"), (70, "Alpha")],
+            ),
+            mailbox("Work", "", 43, &[]),
+        ]));
+        next_server.use_patient_reads();
+        next_server.writes.lock().unwrap().moves = true;
+        let next = crate::AccountConfig {
+            port: next_server.addr.port(),
+            ..fx.account_config()
+        };
+        fx.store.configure_connection(&next).unwrap();
+        assert_eq!(fx.store.held_write_count(account).unwrap(), 1);
+        let result = next.resend_held_writes_with_outcomes(&fx.store).unwrap();
+        assert_eq!(result.unconfirmed, 1);
+        assert!(result.queued.is_empty());
+        assert_eq!(fx.store.held_write_count(account).unwrap(), 0);
+        assert_eq!(
+            fx.store.outbox_state(account, child).unwrap(),
+            Some(OutboxState::Dropped)
+        );
+        assert_eq!(next.replay_outbox(&fx.store).unwrap().sent, 0);
+        assert_eq!(
+            fx.store.unconfirmed_server_moves(account).unwrap(),
+            [crate::UnconfirmedServerMove {
+                id: child,
+                subject: Some("Alpha".into()),
+                source_folder: "Archive".into(),
+                target_folder: "Work".into(),
+                reason: DropReason::UnconfirmedMove,
+            }]
+        );
+        let state = next_server.state.lock().unwrap();
+        assert!(
+            !state
+                .commands
+                .iter()
+                .any(|command| command.contains(" UID MOVE "))
+        );
+        assert_eq!(state.mailboxes[1].messages.len(), 2);
+        assert!(state.mailboxes[2].messages.is_empty());
+    }
+}
+
+#[test]
+fn resending_a_held_undo_does_not_move_a_copy_on_a_different_endpoint() {
+    let fx = Fixture::new();
+    let account = &fx.account.id;
+    let alpha = fx.thread("INBOX", "Alpha");
+    fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+    assert_eq!(fx.replay_as_window().sent, 1);
+    fx.store.undo(account).unwrap();
+    let rows = fx.store.outbox(account).unwrap();
+    let undo = &rows[1];
+    assert_eq!(undo.reverses, Some(rows[0].id));
+    let old_uid = undo.uid.unwrap();
+
+    let next_server = TestServer::spawn(state_with(vec![
+        mailbox("INBOX", "", 7, &[]),
+        mailbox(
+            "Archive",
+            "\\Archive",
+            30,
+            &[(old_uid, "Other"), (70, "Alpha")],
+        ),
+    ]));
+    next_server.use_patient_reads();
+    next_server.writes.lock().unwrap().moves = true;
+    let next = crate::AccountConfig {
+        port: next_server.addr.port(),
+        ..fx.account_config()
+    };
+    fx.store.configure_connection(&next).unwrap();
+    assert_eq!(fx.store.held_write_count(account).unwrap(), 1);
+    let result = next.resend_held_writes_with_outcomes(&fx.store).unwrap();
+    assert_eq!(result.unconfirmed, 1);
+    assert!(result.queued.is_empty());
+    assert_eq!(fx.store.held_write_count(account).unwrap(), 0);
+    assert_eq!(
+        fx.store.outbox_state(account, undo.id).unwrap(),
+        Some(OutboxState::Dropped)
+    );
+    assert_eq!(next.replay_outbox(&fx.store).unwrap().sent, 0);
+    assert_eq!(
+        fx.store.unconfirmed_server_moves(account).unwrap(),
+        [crate::UnconfirmedServerMove {
+            id: undo.id,
+            subject: Some("Alpha".into()),
+            source_folder: "Archive".into(),
+            target_folder: "INBOX".into(),
+            reason: DropReason::UnconfirmedReverse,
+        }]
+    );
+    let state = next_server.state.lock().unwrap();
+    assert!(
+        !state
+            .commands
+            .iter()
+            .any(|command| command.contains(" UID MOVE "))
+    );
+    assert_eq!(state.mailboxes[1].messages.len(), 2);
+    assert!(state.mailboxes[0].messages.is_empty());
+}
+
+#[test]
+fn resending_never_reapplies_a_move_already_undone_locally() {
+    let fx = Fixture::new();
+    let store = &fx.store;
+    let account = &fx.account.id;
+    let original = fx.account_config();
+    store
+        .archive_thread(account, &fx.thread("INBOX", "Alpha"), "INBOX")
+        .unwrap();
+    fx.server.writes.lock().unwrap().lose_before_move = true;
+    assert!(fx.replay_as_window().interrupted.is_some());
+    assert!(store.outbox(account).unwrap()[0].sent);
+    store.undo(account).unwrap();
+    let rows = store.outbox(account).unwrap();
+    assert_eq!(rows[1].reverses, Some(rows[0].id));
+
+    let server = TestServer::spawn(state_with(vec![
+        mailbox("INBOX", "", 7, &[(91, "Alpha")]),
+        mailbox("Archive", "\\Archive", 30, &[]),
+    ]));
+    server.use_patient_reads();
+    server.writes.lock().unwrap().moves = true;
+    let next = crate::AccountConfig {
+        port: server.addr.port(),
+        ..original.clone()
+    };
+    store.configure_connection(&next).unwrap();
+    assert_eq!(store.held_write_count(account).unwrap(), 2);
+
+    let resend = next.resend_held_writes_with_outcomes(store).unwrap();
+    assert!(resend.queued.is_empty());
+    assert_eq!(resend.unconfirmed, 1);
+    assert_eq!(store.held_write_count(account).unwrap(), 0);
+    for row in &rows {
+        assert_eq!(
+            store.outbox_state(account, row.id).unwrap(),
+            Some(OutboxState::Dropped)
+        );
+    }
+    let notices = store.unconfirmed_server_moves(account).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].id, rows[1].id);
+    assert_eq!(notices[0].reason, DropReason::UnconfirmedReverse);
+    store
+        .dismiss_unconfirmed_server_move(account, rows[1].id)
+        .unwrap();
+    assert_eq!(next.replay_outbox(store).unwrap().sent, 0);
+    assert_eq!(next.resend_held_writes(store).unwrap(), 0);
+    {
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.mailboxes[0].messages[0].uid, 91);
+        assert!(state.mailboxes[1].messages.is_empty());
+        assert!(!state.commands.iter().any(|cmd| cmd.contains(" UID MOVE ")));
+    }
+
+    store.configure_connection(&original).unwrap();
+    fx.clear_commands();
+    assert_eq!(original.replay_outbox(store).unwrap().sent, 0);
+    assert!(fx.writes().is_empty());
+    assert_eq!(
+        fx.on_server("INBOX"),
+        [(1, "Alpha".into()), (2, "Bravo".into())]
+    );
+    assert!(fx.on_server("Archive").is_empty());
 }
 
 #[test]
@@ -1080,10 +1461,12 @@ fn a_refused_move_backs_off_then_drops() {
         dropped = fx.replay().dropped;
     }
     assert_eq!(dropped.len(), 1);
-    assert_eq!(dropped[0].reason, DropReason::Refused);
+    assert_eq!(dropped[0].reason, DropReason::MoveRestored);
     let row = &fx.store.outbox(&fx.account.id).unwrap()[0];
     assert_eq!(row.state, OutboxState::Dropped);
     assert_eq!(fx.on_server("INBOX").len(), 2);
+    assert_eq!(fx.subjects("INBOX"), ["Alpha", "Bravo"]);
+    assert!(fx.subjects("Archive").is_empty());
 }
 
 #[test]
@@ -1894,8 +2277,8 @@ fn delete_and_spam_of_a_selection_are_server_moves_and_undo_reverses_them() {
 }
 
 #[test]
-fn purge_expunges_trash_uids_after_queued_or_lost_move_and_undo_skips_purged_mail() {
-    for state in ["queued", "sent", "settled"] {
+fn purge_expunges_only_verified_trash_placements_and_undo_skips_purged_mail() {
+    for state in ["queued", "settled"] {
         let fx = with_trash_and_junk();
         let alpha = fx.thread("INBOX", "Alpha");
         let bravo = fx.thread("INBOX", "Bravo");
@@ -1903,10 +2286,7 @@ fn purge_expunges_trash_uids_after_queued_or_lost_move_and_undo_skips_purged_mai
             .store
             .delete_threads(&fx.account.id, &[alpha.clone(), bravo], "INBOX")
             .unwrap();
-        if state == "sent" {
-            fx.server.writes.lock().unwrap().lose_reply_to = Some("MOVE");
-            assert!(fx.replay().interrupted.is_some());
-        } else if state == "settled" {
+        if state == "settled" {
             assert_eq!(fx.replay().sent, 2);
         }
         let mut before_purge = fx.store.outbox(&fx.account.id).unwrap();
@@ -2674,15 +3054,15 @@ fn a_purged_move_reports_a_possible_trash_copy_only_if_the_move_may_have_landed(
             let mut writes = fx.server.writes.lock().unwrap();
             writes.lose_reply_to = landed.then_some("MOVE");
             writes.lose_before_move = !landed;
-            writes.refuse_search = true;
         }
         assert!(fx.replay().interrupted.is_some());
         if !landed {
-            // An unrelated arrival prevents UIDNEXT from proving absence.
+            // A different copy with the same header has no proven link
+            // to the user's MOVE and must never become a purge target.
             fx.deliver(
                 SERVER_TRASH,
                 1,
-                raw_with_message_id("Message-ID: <new@x>\r\n", "New"),
+                raw_with_message_id("Message-ID: <alpha@x>\r\n", "New"),
             );
         }
         for _ in 1..super::write_back::MAX_ATTEMPTS {
@@ -2705,6 +3085,11 @@ fn a_purged_move_reports_a_possible_trash_copy_only_if_the_move_may_have_landed(
             assert_eq!(fx.on_server(SERVER_TRASH), [(1, "New".into())]);
         }
         assert_eq!(fx.replay_as_window(), Default::default());
+        assert!(
+            !fx.commands()
+                .iter()
+                .any(|line| { line.contains(" UID STORE ") || line.contains(" UID EXPUNGE ") })
+        );
     }
 }
 
@@ -2727,7 +3112,7 @@ fn purge_after_a_pending_move_reports_when_the_server_keeps_the_copy() {
         fx.server.writes.lock().unwrap().uidplus = uidplus;
         fx.clear_commands();
         let report = fx.replay_as_window();
-        assert_eq!(report.sent, 1);
+        assert_eq!((report.sent, report.waiting), (1, 0));
         assert_eq!(report.dropped[0].reason, DropReason::ServerCopyKept);
         assert_eq!(fx.replay_as_window(), Default::default());
         assert_eq!(fx.on_server(folder), [(1, "Alpha".into())]);
@@ -2816,46 +3201,33 @@ fn undo_while_a_move_is_on_the_wire_queues_the_reverse() {
 }
 
 #[test]
-fn a_move_the_server_applied_without_a_reply_records_its_new_uid() {
-    let fx = Fixture::new();
-    let bravo = fx.thread("INBOX", "Bravo");
-    fx.store
-        .archive_thread(&fx.account.id, &bravo, "INBOX")
-        .unwrap();
-    fx.server.writes.lock().unwrap().lose_reply_to = Some("MOVE");
-    let report = fx.replay();
-    assert!(report.interrupted.is_some());
-    assert_eq!(report.sent, 0);
-    assert_eq!(fx.on_server("Archive"), vec![(1, "Bravo".to_string())]);
-    // A sync pass may run before the next try.
-    fx.sync();
-
-    // Recovery checks Archive without sending MOVE again.
-    fx.clear_commands();
-    assert_eq!(fx.replay().sent, 1);
-    assert_eq!(without_tags(&fx.writes()), vec!["SELECT \"Archive\""]);
-    assert!(
-        without_tags(&fx.commands())
-            .contains(&"UID SEARCH HEADER Message-ID \"<bravo@x>\" UID 1:1".into())
-    );
-    let row = &fx.store.outbox(&fx.account.id).unwrap()[0];
-    assert_eq!(row.state, OutboxState::Done);
-    assert_eq!(
-        (row.placed_uidvalidity, row.placed_uid),
-        (Some(30), Some(1))
-    );
-
-    // Undo moves that copy back.
-    fx.store.undo(&fx.account.id).unwrap();
-    fx.clear_commands();
-    assert_eq!(fx.replay().sent, 1);
-    assert!(
-        without_tags(&fx.writes()).contains(&"UID MOVE 1 \"INBOX\"".to_string()),
-        "{:?}",
-        fx.writes()
-    );
-    assert!(fx.on_server("Archive").is_empty());
-    assert_eq!(fx.on_server("INBOX").len(), 2);
+fn losing_a_move_reply_keeps_the_server_copy_and_reports_unconfirmed_undo() {
+    for undo_early in [false, true] {
+        let fx = move_with_lost_reply();
+        let account = &fx.account.id;
+        if undo_early {
+            fx.store.undo(account).unwrap();
+        }
+        fx.sync();
+        assert!(fx.copy_recorded("Archive", 1));
+        fx.clear_commands();
+        let mut dropped = fx.replay_until_dropped();
+        if !undo_early {
+            fx.store.undo(account).unwrap();
+        }
+        dropped.extend(fx.replay_as_window().dropped);
+        assert_eq!(
+            dropped.iter().map(|drop| drop.reason).collect::<Vec<_>>(),
+            [DropReason::MoveSourceGone, DropReason::UnconfirmedReverse],
+        );
+        assert!(
+            !fx.commands()
+                .iter()
+                .any(|command| command.contains(" UID MOVE "))
+        );
+        assert_eq!(fx.on_server("Archive"), [(1, "Bravo".into())]);
+        assert_eq!(fx.on_server("INBOX"), [(1, "Alpha".into())]);
+    }
 }
 
 #[test]
@@ -2892,64 +3264,48 @@ fn unapplied_move() -> Fixture {
 }
 
 #[test]
-fn an_unapplied_move_retries_only_after_confirming_both_folders() {
-    for advanced in [false, true] {
-        let fx = unapplied_move();
-        if advanced {
-            fx.deliver(
-                "Archive",
-                1,
-                raw_with_message_id("Message-ID: <new@x>\r\n", "New"),
-            );
-        }
-        assert_eq!(fx.replay().waiting, 1);
-        let row = &fx.store.outbox(&fx.account.id).unwrap()[0];
-        assert_eq!(
-            (row.state, row.sent, row.attempts),
-            (OutboxState::Pending, false, 1)
-        );
-        let commands = without_tags(&fx.commands());
-        assert!(
-            commands.contains(&"UID FETCH 2 (UID FLAGS)".into()),
-            "{commands:?}"
-        );
-        assert_eq!(
-            commands.contains(&"UID FETCH 1 (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])".into()),
-            advanced
-        );
-        assert!(
-            !commands
-                .iter()
-                .any(|command| command.starts_with("UID MOVE"))
-        );
-
-        fx.make_due();
-        assert_eq!(fx.replay().sent, 1);
-        assert_eq!(fx.on_server("INBOX"), vec![(1, "Alpha".into())]);
-        assert_eq!(fx.on_server("Archive").last().unwrap().1, "Bravo");
-        assert_eq!(fx.on_server("Archive").len(), 1 + usize::from(advanced));
-    }
-}
-
-#[test]
-fn an_unapplied_move_retries_when_the_destination_fills_a_full_recovery_span() {
+fn an_unapplied_move_retries_from_a_live_source_and_unchanged_target() {
     let fx = unapplied_move();
-    let limit = super::write_back::RECOVERY_UID_LIMIT as u32;
-    for uid in 1..=limit {
-        fx.deliver(
-            "Archive",
-            uid,
-            raw_with_message_id(&format!("Message-ID: <other-{uid}@x>\r\n"), "Other"),
-        );
-    }
     assert_eq!(fx.replay().waiting, 1);
     let row = &fx.store.outbox(&fx.account.id).unwrap()[0];
-    assert_eq!((row.state, row.sent), (OutboxState::Pending, false));
+    assert_eq!(
+        (row.state, row.sent, row.attempts),
+        (OutboxState::Pending, false, 1)
+    );
+    let commands = without_tags(&fx.commands());
+    assert!(
+        commands.contains(&"UID FETCH 2 (UID FLAGS)".into()),
+        "{commands:?}"
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|command| command.starts_with("UID MOVE"))
+    );
 
     fx.make_due();
     assert_eq!(fx.replay().sent, 1);
-    assert_eq!(fx.on_server("INBOX"), vec![(1, "Alpha".into())]);
-    assert_eq!(fx.on_server("Archive").len(), limit as usize + 1);
+    assert_eq!(fx.on_server("INBOX"), [(1, "Alpha".into())]);
+    assert_eq!(fx.on_server("Archive"), [(1, "Bravo".into())]);
+}
+
+#[test]
+fn a_final_proof_of_absence_restores_the_source_after_a_lost_reply() {
+    let fx = unapplied_move();
+    fx.store
+        .connection()
+        .execute(
+            "UPDATE server_outbox SET attempts = ?1 WHERE kind = 'move'",
+            [super::write_back::MAX_ATTEMPTS - 1],
+        )
+        .unwrap();
+
+    let report = fx.replay_as_window();
+    assert_eq!(report.dropped[0].reason, DropReason::MoveRestored);
+    assert_eq!(fx.subjects("INBOX"), ["Alpha", "Bravo"]);
+    assert!(fx.subjects("Archive").is_empty());
+    assert!(!fx.store.outbox(&fx.account.id).unwrap()[0].sent);
+    assert!(fx.on_server("Archive").is_empty());
 }
 
 #[test]
@@ -2962,7 +3318,7 @@ fn giving_up_with_a_live_source_restores_its_folder_and_clears_the_tombstone() {
     assert_eq!(dropped.len(), 1);
     assert_eq!(dropped[0].reason, DropReason::MoveRestored);
     let rows = fx.store.outbox(&fx.account.id).unwrap();
-    assert_eq!((rows[0].state, rows[0].sent), (OutboxState::Dropped, false));
+    assert_eq!((rows[0].state, rows[0].sent), (OutboxState::Dropped, true));
     assert!(
         crate::actions::tombstoned_folders(fx.store.connection(), &fx.account.id, "bravo@x")
             .unwrap()
@@ -2980,25 +3336,27 @@ fn giving_up_with_a_live_source_restores_its_folder_and_clears_the_tombstone() {
     assert_eq!(fx.subjects("INBOX"), vec!["Alpha", "Bravo"]);
     assert!(fx.subjects("Archive").is_empty());
     fx.store.undo(&fx.account.id).unwrap();
-    assert_eq!(fx.replay(), Default::default());
+    assert_eq!(
+        fx.replay_as_window().dropped[0].reason,
+        DropReason::UnconfirmedReverse
+    );
 }
 
 #[test]
-fn an_incomplete_destination_fetch_does_not_authorize_a_retry() {
+fn a_destination_epoch_change_does_not_authorize_a_retry() {
     let fx = unapplied_move();
-    fx.deliver(
-        "Archive",
-        1,
-        raw_with_message_id("Message-ID: <new@x>\r\n", "New"),
+    fx.server.state.lock().unwrap().mailboxes[1].uidvalidity += 1;
+    let dropped = fx.replay_until_dropped();
+    assert_eq!(dropped[0].reason, DropReason::MoveRestored);
+    assert_eq!(
+        fx.on_server("INBOX"),
+        [(1, "Alpha".into()), (2, "Bravo".into())]
     );
-    fx.server.writes.lock().unwrap().omit_message_id_header = Some(1);
-    assert_eq!(fx.replay().waiting, 1);
-    assert!(fx.store.outbox(&fx.account.id).unwrap()[0].sent);
-    assert_eq!(fx.on_server("INBOX").len(), 2);
+    assert!(fx.on_server("Archive").is_empty());
     assert!(
-        !without_tags(&fx.commands())
+        !fx.commands()
             .iter()
-            .any(|command| command.starts_with("UID MOVE"))
+            .any(|command| command.contains(" UID MOVE "))
     );
 }
 
@@ -3019,442 +3377,49 @@ fn a_reset_source_is_never_treated_as_the_original_uid() {
 }
 
 #[test]
-fn giving_up_with_the_source_gone_leaves_the_destination_and_undo_waits_for_sync() {
-    for undo_before_give_up in [false, true] {
-        let fx = move_with_lost_reply();
-        fx.server.writes.lock().unwrap().refuse_search = true;
-        if undo_before_give_up {
-            fx.store.undo(&fx.account.id).unwrap();
-        }
-        let dropped = fx.replay_until_dropped();
-        assert_eq!(dropped.len(), 1);
-        assert_eq!(dropped[0].reason, DropReason::MoveSourceGone);
-        fx.server.writes.lock().unwrap().refuse_search = false;
-        if !undo_before_give_up {
-            assert_eq!(fx.subjects("Archive"), vec!["Bravo"]);
-            assert_eq!(fx.subjects("INBOX"), vec!["Alpha"]);
-            fx.store.undo(&fx.account.id).unwrap();
-        }
-        assert!(!fx.copy_recorded("Archive", 1));
-        let waiting = fx.replay();
-        assert_eq!((waiting.sent, waiting.waiting), (0, 1));
-        assert_eq!(fx.store.outbox(&fx.account.id).unwrap()[1].attempts, 1);
-        fx.sync();
-        assert!(fx.copy_recorded("Archive", 1));
-        assert!(!fx.copy_recorded("INBOX", 2));
-        fx.make_due();
-        if undo_before_give_up {
-            // If the reverse itself loses its reply before applying, it
-            // retries the Archive UID it already bound from sync.
-            fx.server.writes.lock().unwrap().lose_before_move = true;
-            assert!(fx.replay().interrupted.is_some());
-            assert_eq!(fx.replay().waiting, 1);
-            assert!(!fx.store.outbox(&fx.account.id).unwrap()[1].sent);
-            fx.make_due();
-        }
-        let report = fx.replay();
-        assert_eq!((report.sent, report.waiting), (1, 0));
-        assert!(fx.on_server("Archive").is_empty());
-        fx.sync();
-        assert!(fx.subjects("Archive").is_empty());
-        assert_eq!(fx.subjects("INBOX"), vec!["Alpha", "Bravo"]);
-    }
-}
+fn a_synced_same_message_id_copy_cannot_supply_a_dependent_move() {
+    let fx = Fixture::new();
+    let account = &fx.account.id;
+    let bravo = fx.thread("INBOX", "Bravo");
+    fx.store.archive_thread(account, &bravo, "INBOX").unwrap();
+    fx.store
+        .move_thread(account, &bravo, "Archive", "Work")
+        .unwrap();
+    fx.flag(&bravo, FlagChange::Star);
 
-#[test]
-fn undo_uses_only_a_unique_synced_destination_after_the_source_resets() {
-    for destination_copies in [0, 1, 2] {
-        let fx = move_with_lost_reply();
-        let account = &fx.account.id;
-        fx.server.state.lock().unwrap().mailboxes[0].uidvalidity += 1;
-        if destination_copies == 2 {
+    fx.server.writes.lock().unwrap().lose_before_move = true;
+    let report =
+        super::write_back::replay_with(&fx.backend.config, account, &fx.store, true, true, &|| {
             fx.deliver(
                 "Archive",
-                2,
-                raw_with_message_id("Message-ID: <bravo@x>\r\n", "Bravo"),
-            );
-        }
-        fx.server.writes.lock().unwrap().refuse_search = true;
-        let dropped = fx.replay_until_dropped();
-        assert_eq!(dropped.len(), 1);
-        assert_eq!(dropped[0].reason, DropReason::UnconfirmedMove);
-        fx.server.writes.lock().unwrap().refuse_search = false;
-        fx.store.undo(account).unwrap();
-        if destination_copies == 0 {
-            // Another client removed the Archive copy. A separate Work
-            // copy still has the same identity and can receive the star.
-            fx.server.state.lock().unwrap().mailboxes[1]
-                .messages
-                .clear();
-            fx.deliver(
-                "Work",
                 1,
-                raw_with_message_id("Message-ID: <bravo@x>\r\n", "Bravo"),
+                raw_with_message_id("Message-ID: <bravo@x>\r\n", "Another client's copy"),
             );
-        }
-        fx.sync();
-        assert!(!fx.copy_recorded("INBOX", 2));
-        assert_eq!(fx.copy_recorded("Archive", 1), destination_copies > 0);
-        assert_eq!(fx.copy_recorded("Archive", 2), destination_copies > 1);
-        let bravo = fx.thread("INBOX", "Bravo");
-        fx.flag(&bravo, FlagChange::Star);
-        let rows = fx.store.outbox(account).unwrap();
-        assert_eq!(rows[1].reverses, Some(rows[0].id));
-        assert_eq!(rows[2].kind, OutboxKind::Flagged);
-        assert_eq!(rows[1].message_id, rows[2].message_id);
-        fx.clear_commands();
-
-        if destination_copies == 1 {
-            let report = fx.replay_as_window();
-            assert_eq!((report.sent, report.waiting), (2, 0), "{report:?}");
-            assert!(report.dropped.is_empty(), "{report:?}");
-            assert!(without_tags(&fx.writes()).contains(&"UID MOVE 1 \"INBOX\"".into()));
-            assert!(fx.on_server("Archive").is_empty());
-            let (uid, _) = fx
-                .on_server("INBOX")
-                .into_iter()
-                .find(|(_, subject)| subject == "Bravo")
-                .unwrap();
-            assert!(fx.flags("INBOX", uid).contains(&"\\Flagged".into()));
-            continue;
-        }
-
-        for check in 1..=super::write_back::MAX_ATTEMPTS {
-            fx.make_due();
-            let report = fx.replay_as_window();
-            assert!(fx.stores().is_empty());
-            let reverse = &fx.store.outbox(account).unwrap()[1];
-            if check < super::write_back::MAX_ATTEMPTS {
-                assert!(report.dropped.is_empty(), "{report:?}");
-                assert_eq!(
-                    (reverse.state, reverse.attempts),
-                    (OutboxState::Pending, check)
-                );
-            } else {
-                assert_eq!(
-                    report.dropped,
-                    [crate::outbox::DroppedWrite {
-                        kind: OutboxKind::Move,
-                        source_folder: "Archive".into(),
-                        target_folder: "INBOX".into(),
-                        reason: DropReason::UnconfirmedReverse,
-                    }]
-                );
-                assert_eq!(reverse.state, OutboxState::Dropped);
-            }
-        }
-        assert!(
-            without_tags(&fx.writes())
-                .iter()
-                .all(|command| !command.starts_with("UID MOVE"))
-        );
-        let report = fx.replay_as_window();
-        assert_eq!(
-            (report.sent, report.waiting),
-            (destination_copies.max(1), 0),
-            "{report:?}"
-        );
-        let mailbox = if destination_copies == 0 {
-            "Work"
-        } else {
-            "Archive"
-        };
-        for (uid, _) in fx.on_server(mailbox) {
-            assert!(fx.flags(mailbox, uid).contains(&"\\Flagged".into()));
-        }
-    }
-}
-
-#[test]
-fn undo_ignores_a_duplicate_synced_after_the_move_recovery_window() {
-    for moved_copy_survives in [true, false] {
-        let fx = move_with_lost_reply();
-        fx.server.writes.lock().unwrap().refuse_search = true;
-        let dropped = fx.replay_until_dropped();
-        assert_eq!(dropped.len(), 1);
-        assert_eq!(dropped[0].reason, DropReason::MoveSourceGone);
-        let account = &fx.account.id;
-        assert_eq!(
-            fx.store.outbox(account).unwrap()[0].move_recovery_end,
-            Some(2)
-        );
-
-        if !moved_copy_survives {
-            // Another client removed the moved copy before sync saw it.
-            fx.server.state.lock().unwrap().mailboxes[1]
-                .messages
-                .clear();
-        }
-        fx.server.writes.lock().unwrap().refuse_search = false;
-        fx.deliver(
-            "Archive",
-            2,
-            raw_with_message_id("Message-ID: <bravo@x>\r\n", "Bravo"),
-        );
-        fx.store.undo(account).unwrap();
-        fx.sync();
-        assert_eq!(fx.copy_recorded("Archive", 1), moved_copy_survives);
-        assert!(fx.copy_recorded("Archive", 2));
-        fx.clear_commands();
-
-        if moved_copy_survives {
-            assert_eq!(fx.replay().sent, 1);
-            assert!(without_tags(&fx.writes()).contains(&"UID MOVE 1 \"INBOX\"".into()));
-        } else {
-            let report = fx.replay();
-            assert_eq!((report.sent, report.waiting), (0, 1), "{report:?}");
-            assert_eq!(fx.store.outbox(account).unwrap()[1].attempts, 1);
-            let dropped = fx.replay_until_dropped();
-            assert_eq!(dropped.len(), 1);
-            assert_eq!(dropped[0].reason, DropReason::UnconfirmedReverse);
-            let reverse = &fx.store.outbox(account).unwrap()[1];
-            assert_eq!(
-                (reverse.state, reverse.attempts),
-                (OutboxState::Dropped, super::write_back::MAX_ATTEMPTS - 1)
-            );
-            assert!(
-                without_tags(&fx.writes())
-                    .iter()
-                    .all(|command| !command.starts_with("UID MOVE"))
-            );
-        }
-        assert_eq!(fx.on_server("Archive"), vec![(2, "Bravo".into())]);
-    }
-}
-
-#[test]
-/// Each UIDNEXT seen after the move was sent bounds where it landed, so a
-/// later check that cannot search, or cannot SELECT at all, keeps the earlier
-/// usable window. Only a UIDVALIDITY change empties it.
-fn move_recovery_keeps_an_earlier_window_unless_the_uidvalidity_changes() {
-    for unsearchable in ["wide", "missing", "refused", "reset"] {
-        let fx = move_with_lost_reply();
-        let account = &fx.account.id;
-        fx.server.writes.lock().unwrap().refuse_search = true;
-        assert_eq!(fx.replay().waiting, 1);
-        assert_eq!(
-            fx.store.outbox(account).unwrap()[0].move_recovery_end,
-            Some(2)
-        );
-
-        {
-            let archive = &mut fx.server.state.lock().unwrap().mailboxes[1];
-            match unsearchable {
-                "wide" => archive.uidnext = Some(super::write_back::RECOVERY_UID_LIMIT as u32 + 2),
-                "missing" => archive.omit_uidnext = true,
-                "reset" => archive.uidvalidity += 1,
-                "refused" => {}
-                _ => unreachable!(),
-            }
-        }
-        let mut writes = fx.server.writes.lock().unwrap();
-        writes.refuse_search = false;
-        if unsearchable == "refused" {
-            writes.before_refusing_select = Some(Box::new(|| {}));
-        }
-        drop(writes);
-        fx.clear_commands();
-        fx.make_due();
-
-        assert_eq!(fx.replay().waiting, 1);
-        let row = &fx.store.outbox(account).unwrap()[0];
-        assert_eq!((row.state, row.attempts), (OutboxState::Pending, 2));
-        let expected = if unsearchable == "reset" { 1 } else { 2 };
-        assert_eq!(row.move_recovery_end, Some(expected), "{unsearchable}");
-        assert!(without_tags(&fx.commands()).iter().all(|command| {
-            !command.starts_with("UID SEARCH") && !command.starts_with("UID MOVE")
-        }));
-    }
-}
-
-#[test]
-fn undo_leaves_both_copies_when_move_recovery_cannot_search_the_full_span() {
-    let fx = Fixture::new();
-    let account = &fx.account.id;
-    fx.server.state.lock().unwrap().mailboxes[1].uidnext = Some(10);
-    let bravo = fx.thread("INBOX", "Bravo");
-    fx.store.archive_thread(account, &bravo, "INBOX").unwrap();
-    fx.server.writes.lock().unwrap().lose_reply_to = Some("MOVE");
-    let report =
-        super::write_back::replay_with(&fx.backend.config, account, &fx.store, true, true, &|| {
-            // Arrive after STATUS and before MOVE gets the next UID.
-            fx.deliver(
-                "Archive",
-                30,
-                raw_with_message_id("Message-ID: <bravo@x>\r\n", "Bravo"),
-            );
-            fx.server.state.lock().unwrap().mailboxes[1].uidnext = Some(519);
-        });
-    assert!(report.unwrap().interrupted.is_some());
-    assert_eq!(
-        fx.store.outbox(account).unwrap()[0].target_bound,
-        Some((30, 10))
-    );
-    assert_eq!(
-        fx.server.state.lock().unwrap().mailboxes[1].uidnext,
-        Some(520)
-    );
-    let copies = vec![(30, "Bravo".into()), (519, "Bravo".into())];
-    assert_eq!(fx.on_server("Archive"), copies);
-    assert_eq!(
-        fx.replay_until_dropped()[0].reason,
-        DropReason::MoveSourceGone
-    );
-
-    fx.store.undo(account).unwrap();
-    fx.sync();
-    assert!(fx.copy_recorded("Archive", 30));
-    assert!(fx.copy_recorded("Archive", 519));
-    fx.clear_commands();
-
-    let dropped = fx.replay_until_dropped();
-    assert_eq!(dropped.len(), 1);
-    assert_eq!(dropped[0].reason, DropReason::UnconfirmedReverse);
-    assert!(
-        without_tags(&fx.writes())
-            .iter()
-            .all(|command| !command.starts_with("UID MOVE"))
-    );
-    assert_eq!(fx.on_server("Archive"), copies);
-}
-
-/// A dropped move whose row has no recorded recovery end (written before
-/// the column existed) must not fall back to a 500-UID window: here that
-/// window would hold only the unrelated copy at UID 30.
-#[test]
-fn undo_of_a_move_without_a_recorded_window_moves_nothing() {
-    let fx = Fixture::new();
-    let account = &fx.account.id;
-    fx.server.state.lock().unwrap().mailboxes[1].uidnext = Some(10);
-    let bravo = fx.thread("INBOX", "Bravo");
-    fx.store.archive_thread(account, &bravo, "INBOX").unwrap();
-    fx.server.writes.lock().unwrap().lose_reply_to = Some("MOVE");
-    let report =
-        super::write_back::replay_with(&fx.backend.config, account, &fx.store, true, true, &|| {
-            fx.deliver(
-                "Archive",
-                30,
-                raw_with_message_id("Message-ID: <bravo@x>\r\n", "Bravo"),
-            );
-            fx.server.state.lock().unwrap().mailboxes[1].uidnext = Some(519);
-        });
-    assert!(report.unwrap().interrupted.is_some());
-    let copies = vec![(30, "Bravo".into()), (519, "Bravo".into())];
-    assert_eq!(fx.on_server("Archive"), copies);
-    assert_eq!(
-        fx.replay_until_dropped()[0].reason,
-        DropReason::MoveSourceGone
-    );
-    // As a row from before move_recovery_end was stored.
-    fx.store
-        .connection()
-        .execute("UPDATE server_outbox SET move_recovery_end = NULL", [])
-        .unwrap();
-
-    fx.store.undo(account).unwrap();
-    fx.sync();
-    assert!(fx.copy_recorded("Archive", 30));
-    fx.clear_commands();
-
-    let dropped = fx.replay_until_dropped();
-    assert_eq!(dropped.len(), 1);
-    assert_eq!(dropped[0].reason, DropReason::UnconfirmedReverse);
-    assert!(
-        without_tags(&fx.writes())
-            .iter()
-            .all(|command| !command.starts_with("UID MOVE"))
-    );
-    assert_eq!(fx.on_server("Archive"), copies);
-}
-
-#[test]
-fn move_recovery_rejects_too_many_search_hits_without_fetching() {
-    let fx = move_with_lost_reply();
-    fx.server.writes.lock().unwrap().range_search_hits =
-        Some(super::write_back::RECOVERY_UID_LIMIT + 1);
-
-    let report = fx.replay();
-    assert_eq!(
-        (report.sent, report.waiting, report.interrupted),
-        (0, 1, None)
-    );
-    let row = &fx.store.outbox(&fx.account.id).unwrap()[0];
-    assert_eq!((row.state, row.attempts), (OutboxState::Pending, 1));
-    let commands = without_tags(&fx.commands());
-    assert!(commands.contains(&"UID SEARCH HEADER Message-ID \"<bravo@x>\" UID 1:1".into()));
-    assert!(
-        commands.iter().all(|command| {
-            !command.starts_with("UID FETCH") && !command.starts_with("UID MOVE")
         })
-    );
-}
-
-#[test]
-fn oversized_move_searches_disconnect_and_exhaust_the_budget_without_stalling_other_rows() {
-    let fx = move_with_lost_reply();
-    // Each hit adds two bytes, so this exceeds the real line limit.
-    fx.server.writes.lock().unwrap().range_search_hits = Some(512 * 1024);
-    let alpha = fx.thread("INBOX", "Alpha");
-    fx.store
-        .move_thread(&fx.account.id, &alpha, "INBOX", "Work")
         .unwrap();
+    assert!(report.interrupted.is_some());
+    fx.sync();
+    assert!(fx.copy_recorded("Archive", 1));
+    fx.clear_commands();
 
-    let budget = super::write_back::MAX_ATTEMPTS;
-    for check in 1..=budget {
-        fx.make_due();
-        fx.clear_commands();
-        let report = fx.replay_as_window();
-        assert!(report.interrupted.is_some(), "{report:?}");
-        let commands = without_tags(&fx.commands());
-        assert_eq!(
-            commands
-                .iter()
-                .filter(|command| command.starts_with("UID SEARCH"))
-                .count(),
-            1
-        );
-        assert!(commands.iter().all(|command| {
-            command != "LOGOUT"
-                && !command.contains("HEADER.FIELDS")
-                && !command.starts_with("UID MOVE")
-        }));
-        let rows = fx.store.outbox(&fx.account.id).unwrap();
-        assert!(rows[0].sent);
-        if check < budget {
-            assert!(report.dropped.is_empty());
-            assert_eq!(
-                (rows[0].state, rows[0].attempts),
-                (OutboxState::Pending, check)
-            );
-        } else {
-            assert_eq!(report.waiting, 0);
-            assert_eq!(report.dropped.len(), 1);
-            assert_eq!(report.dropped[0].reason, DropReason::MoveSourceGone);
-            assert_eq!(rows[0].state, OutboxState::Dropped);
-            assert_eq!(
-                rows[0].error,
-                "Destination UID unconfirmed. The source copy is gone"
-            );
-        }
-        if check == 1 {
-            // Keep Bravo in backoff until make_due. A slow replay can use up
-            // its real retry window before Alpha gets a separate session.
-            assert!(rows[0].retry_unix > 0);
-            fx.store
-                .connection()
-                .execute(
-                    "UPDATE server_outbox SET retry_unix = ?1 WHERE id = ?2",
-                    rusqlite::params![i64::MAX, rows[0].id],
-                )
-                .unwrap();
-            let report = fx.replay_as_window();
-            assert_eq!((report.sent, report.waiting), (1, 1), "{report:?}");
-            assert_eq!(fx.on_server("Work"), vec![(1, "Alpha".to_string())]);
-        }
-    }
-    assert_eq!(fx.replay_as_window(), Default::default());
-    assert_eq!(fx.on_server("Archive"), vec![(1, "Bravo".to_string())]);
-    assert!(fx.copy_recorded("INBOX", 2));
+    fx.replay_until_dropped();
+    fx.replay_as_window();
+    let notice = fx.store.unconfirmed_server_moves(account).unwrap();
+    assert_eq!(notice.len(), 1);
+    assert_eq!(notice[0].target_folder, "Work");
+    assert_eq!(fx.replay_as_window().sent, 1);
+    assert!(
+        !fx.commands()
+            .iter()
+            .any(|command| command.contains(" UID MOVE "))
+    );
+    assert!(fx.on_server("Work").is_empty());
+    assert_eq!(
+        fx.on_server("Archive"),
+        [(1, "Another client's copy".into())]
+    );
+    assert!(!fx.flags("Archive", 1).contains(&"\\Flagged".into()));
+    assert!(fx.flags("INBOX", 2).contains(&"\\Flagged".into()));
 }
 
 fn move_with_lost_reply() -> Fixture {
@@ -3682,83 +3647,6 @@ fn a_move_that_found_nothing_takes_no_look_alike_and_no_older_copy() {
 }
 
 #[test]
-fn a_lost_move_reply_takes_only_the_exact_message_id_that_arrived_after() {
-    let fx = Fixture::new();
-    let bravo = fx.thread("INBOX", "Bravo");
-    fx.store
-        .archive_thread(&fx.account.id, &bravo, "INBOX")
-        .unwrap();
-    fx.server.writes.lock().unwrap().lose_reply_to = Some("MOVE");
-    // A look-alike the search also matches lands in Archive after replay
-    // read UIDNEXT and before the move, so it is above the bound too.
-    let report = super::write_back::replay_with(
-        &fx.backend.config,
-        &fx.account.id,
-        &fx.store,
-        true,
-        true,
-        &|| {
-            fx.deliver(
-                "Archive",
-                1,
-                raw_with_message_id("Message-ID: <BRAVO@x>\r\n", "Look-alike"),
-            )
-        },
-    )
-    .unwrap();
-    assert!(report.interrupted.is_some());
-    assert_eq!(
-        fx.on_server("Archive"),
-        vec![(1, "Look-alike".to_string()), (2, "Bravo".to_string())]
-    );
-    // And another after the move.
-    fx.deliver(
-        "Archive",
-        3,
-        raw_with_message_id("Message-ID: <bravo@X>\r\n", "Look-alike"),
-    );
-
-    fx.clear_commands();
-    assert_eq!(fx.replay().sent, 1);
-    let commands = without_tags(&fx.commands());
-    assert!(
-        commands.contains(&"UID FETCH 1:3 (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])".into()),
-        "{commands:?}"
-    );
-    let row = &fx.store.outbox(&fx.account.id).unwrap()[0];
-    assert_eq!(row.state, OutboxState::Done);
-    assert_eq!(
-        (row.placed_uidvalidity, row.placed_uid),
-        (Some(30), Some(2))
-    );
-}
-
-#[test]
-fn a_refused_search_leaves_the_row_waiting() {
-    let fx = Fixture::new();
-    let bravo = fx.thread("INBOX", "Bravo");
-    fx.store
-        .archive_thread(&fx.account.id, &bravo, "INBOX")
-        .unwrap();
-    fx.server.writes.lock().unwrap().lose_reply_to = Some("MOVE");
-    assert!(fx.replay().interrupted.is_some());
-
-    fx.server.writes.lock().unwrap().refuse_search = true;
-    let report = fx.replay();
-    assert_eq!((report.sent, report.waiting), (0, 1));
-    let row = &fx.store.outbox(&fx.account.id).unwrap()[0];
-    assert_eq!((row.state, row.placed_uid), (OutboxState::Pending, None));
-    assert!(row.sent);
-
-    // Once the search works, the copy is found from the first bound.
-    fx.server.writes.lock().unwrap().refuse_search = false;
-    fx.make_due();
-    assert_eq!(fx.replay().sent, 1);
-    let row = &fx.store.outbox(&fx.account.id).unwrap()[0];
-    assert_eq!((row.state, row.placed_uid), (OutboxState::Done, Some(1)));
-}
-
-#[test]
 fn turning_write_back_off_after_the_pass_loaded_its_rows_sends_nothing() {
     let fx = Fixture::new();
     let alpha = fx.thread("INBOX", "Alpha");
@@ -3816,7 +3704,7 @@ fn an_undo_after_the_pass_loaded_its_rows_sends_nothing() {
 }
 
 #[test]
-fn a_move_with_no_message_id_and_no_copyuid_is_never_done() {
+fn an_acknowledged_nameless_move_does_not_infer_a_placement() {
     let fx = Fixture::with(
         Store::open_in_memory().unwrap(),
         state_with(vec![
@@ -3835,27 +3723,20 @@ fn a_move_with_no_message_id_and_no_copyuid_is_never_done() {
         .unwrap();
 
     let report = fx.replay();
-    assert_eq!((report.sent, report.waiting), (0, 1), "{report:?}");
+    assert_eq!((report.sent, report.waiting), (1, 0), "{report:?}");
     assert_eq!(fx.on_server("Archive"), vec![(1, "Nameless".to_string())]);
     let row = &fx.store.outbox(&fx.account.id).unwrap()[0];
-    assert_eq!((row.state, row.placed_uid), (OutboxState::Pending, None));
+    assert_eq!((row.state, row.placed_uid), (OutboxState::Done, None));
     assert!(fx.copy_recorded("INBOX", 2));
 
-    let dropped = fx.replay_until_dropped();
-    assert_eq!(dropped.len(), 1);
-    assert_eq!(dropped[0].reason, DropReason::MoveSourceGone);
-    let row = &fx.store.outbox(&fx.account.id).unwrap()[0];
-    assert_eq!(row.state, OutboxState::Dropped);
-    // Never recorded as moved, so the copy Fell knows of is still there.
-    assert!(fx.copy_recorded("INBOX", 2));
+    assert!(!row.move_placement_verified);
+    assert_eq!(fx.replay_as_window(), Default::default());
 
     fx.store.undo(&fx.account.id).unwrap();
     fx.sync();
     assert!(fx.copy_recorded("Archive", 1));
     fx.clear_commands();
-    fx.replay();
-    assert_eq!(fx.store.outbox(&fx.account.id).unwrap()[1].attempts, 1);
-    let dropped = fx.replay_until_dropped();
+    let dropped = fx.replay_as_window().dropped;
     assert_eq!(dropped.len(), 1);
     assert_eq!(dropped[0].reason, DropReason::UnconfirmedReverse);
     assert_eq!(fx.replay().waiting, 0);
@@ -3865,49 +3746,6 @@ fn a_move_with_no_message_id_and_no_copyuid_is_never_done() {
             .all(|command| !command.starts_with("UID MOVE"))
     );
     assert_eq!(fx.on_server("Archive"), vec![(1, "Nameless".into())]);
-}
-
-#[test]
-fn an_undo_while_a_sent_move_is_unsettled_still_moves_it_back() {
-    let fx = Fixture::new();
-    let bravo = fx.thread("INBOX", "Bravo");
-    fx.store
-        .archive_thread(&fx.account.id, &bravo, "INBOX")
-        .unwrap();
-    // The server moves Bravo, and the reply is lost: the row stays pending
-    // and sent, with its new UID not known yet.
-    fx.server.writes.lock().unwrap().lose_reply_to = Some("MOVE");
-    assert!(fx.replay().interrupted.is_some());
-    assert_eq!(fx.on_server("Archive"), vec![(1, "Bravo".to_string())]);
-    let row = &fx.store.outbox(&fx.account.id).unwrap()[0];
-    assert_eq!((row.state, row.sent), (OutboxState::Pending, true));
-
-    // Undo before the next try settles it.
-    fx.store.undo(&fx.account.id).unwrap();
-    assert_eq!(fx.subjects("INBOX"), vec!["Alpha", "Bravo"]);
-    let rows = fx.store.outbox(&fx.account.id).unwrap();
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[1].reverses, Some(rows[0].id));
-
-    // The next pass finds where Bravo went, then moves it back from there.
-    fx.make_due();
-    fx.clear_commands();
-    let report = fx.replay();
-    assert_eq!(report.sent, 2, "{report:?}");
-    assert!(report.dropped.is_empty(), "{report:?}");
-    assert!(
-        without_tags(&fx.writes()).contains(&"UID MOVE 1 \"INBOX\"".to_string()),
-        "{:?}",
-        fx.writes()
-    );
-    assert!(fx.on_server("Archive").is_empty());
-    assert_eq!(
-        fx.on_server("INBOX"),
-        vec![(1, "Alpha".to_string()), (3, "Bravo".to_string())]
-    );
-    fx.sync();
-    assert_eq!(fx.subjects("INBOX"), vec!["Alpha", "Bravo"]);
-    assert!(fx.subjects("Archive").is_empty());
 }
 
 #[test]
@@ -3964,9 +3802,7 @@ fn an_undo_during_a_sync_pass_keeps_the_restored_folder() {
     fx.store
         .archive_thread(&fx.account.id, &bravo, "INBOX")
         .unwrap();
-    // The server moves Bravo; the reply is lost, so the move is not settled.
-    fx.server.writes.lock().unwrap().lose_reply_to = Some("MOVE");
-    assert!(fx.replay().interrupted.is_some());
+    assert_eq!(fx.replay().sent, 1);
     assert_eq!(fx.on_server("INBOX"), vec![(1, "Alpha".to_string())]);
 
     // A pass sees Bravo gone from INBOX, and the user undoes before the
@@ -4000,7 +3836,7 @@ fn an_undo_during_a_sync_pass_keeps_the_restored_folder() {
     assert_eq!(fx.subjects("INBOX"), vec!["Alpha", "Bravo"]);
 
     fx.make_due();
-    assert_eq!(fx.replay().sent, 2);
+    assert_eq!(fx.replay().sent, 1);
     assert_eq!(fx.on_server("INBOX").len(), 2);
     assert!(fx.on_server("Archive").is_empty());
     fx.sync();
@@ -7579,6 +7415,45 @@ fn write_back_failures_and_folder_reset_survive_restart_until_dismissed() {
 }
 
 #[test]
+fn a_partial_move_no_preserves_copyuid_and_retries_only_the_remaining_uid() {
+    let (_temp, path) = write_back_db("partial-move");
+    let mut fx = Fixture::with_store(Store::open(&path).unwrap());
+    let account = &fx.account.id;
+    let both = [fx.thread("INBOX", "Alpha"), fx.thread("INBOX", "Bravo")];
+    fx.store.archive_threads(account, &both, "INBOX").unwrap();
+    fx.server.writes.lock().unwrap().partial_move = Some(1);
+    fx.clear_commands();
+
+    let report = fx.replay_as_window();
+    assert_eq!((report.sent, report.waiting), (1, 1), "{report:?}");
+    let rows = fx.store.outbox(account).unwrap();
+    assert_eq!(rows[0].state, OutboxState::Done);
+    assert_eq!(rows[0].placed_uid, Some(1));
+    assert!(rows[0].move_placement_verified);
+    assert_eq!((rows[1].state, rows[1].sent), (OutboxState::Pending, false));
+    assert_eq!(fx.on_server("Archive"), [(1, "Alpha".into())]);
+    assert_eq!(fx.on_server("INBOX"), [(2, "Bravo".into())]);
+
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+    fx.make_due();
+    assert_eq!(fx.replay_as_window().sent, 1);
+    assert_eq!(fx.replay_as_window().sent, 0);
+    let moves: Vec<_> = without_tags(&fx.commands())
+        .into_iter()
+        .filter(|line| line.starts_with("UID MOVE "))
+        .collect();
+    assert_eq!(
+        moves,
+        ["UID MOVE 1:2 \"Archive\"", "UID MOVE 2 \"Archive\""]
+    );
+    assert_eq!(
+        fx.on_server("Archive"),
+        [(1, "Alpha".into()), (2, "Bravo".into())]
+    );
+}
+
+#[test]
 fn sent_filing_stops_showing_a_retry_when_server_filing_is_selected() {
     let fx = sent_fixture();
     let account = &fx.account.id;
@@ -7605,4 +7480,487 @@ fn sent_filing_stops_showing_a_retry_when_server_filing_is_selected() {
     fx.clear_commands();
     assert_eq!(config.replay_outbox(&fx.store).unwrap(), Default::default());
     assert!(fx.commands().is_empty());
+}
+
+#[test]
+fn a_partial_move_keeps_its_retry_bound_when_the_destination_check_cannot_run() {
+    for (disconnected, another_arrival) in [(false, false), (true, false), (true, true)] {
+        let (_temp, path) = write_back_db("partial-move-restart");
+        let mut fx = Fixture::with_store(Store::open(&path).unwrap());
+        let account = &fx.account.id;
+        let both = [fx.thread("INBOX", "Alpha"), fx.thread("INBOX", "Bravo")];
+        fx.store.archive_threads(account, &both, "INBOX").unwrap();
+        {
+            let mut writes = fx.server.writes.lock().unwrap();
+            writes.partial_move = Some(1);
+            writes.close_after_moves = disconnected.then_some(1);
+            writes.refuse_select_mailbox = (!disconnected).then_some("Archive".into());
+        }
+        fx.clear_commands();
+
+        let report = fx.replay_as_window();
+        assert_eq!(report.sent, 1, "{report:?}");
+        assert_eq!(report.interrupted.is_some(), disconnected);
+        let rows = fx.store.outbox(account).unwrap();
+        assert!(rows[0].move_placement_verified);
+        assert_eq!((rows[1].state, rows[1].sent), (OutboxState::Pending, true));
+        assert_eq!(rows[1].attempts, u32::from(!disconnected));
+        assert_eq!(rows[1].target_bound, Some((30, 2)));
+        assert_eq!(fx.on_server("Archive"), [(1, "Alpha".into())]);
+        assert_eq!(fx.on_server("INBOX"), [(2, "Bravo".into())]);
+
+        drop(fx.store);
+        fx.store = Store::open(&path).unwrap();
+        fx.server.writes.lock().unwrap().refuse_select_mailbox = None;
+        if another_arrival {
+            fx.deliver(
+                "Archive",
+                2,
+                raw_with_message_id("Message-ID: <another@x>\r\n", "Another arrival"),
+            );
+            fx.clear_commands();
+            let dropped = fx.replay_until_dropped();
+            assert_eq!(dropped[0].reason, DropReason::MoveRestored);
+            assert!(
+                !fx.commands()
+                    .iter()
+                    .any(|command| command.contains(" UID MOVE "))
+            );
+            assert_eq!(
+                fx.on_server("Archive"),
+                [(1, "Alpha".into()), (2, "Another arrival".into())]
+            );
+            assert_eq!(fx.on_server("INBOX"), [(2, "Bravo".into())]);
+            continue;
+        }
+        fx.make_due();
+        assert_eq!(fx.replay_as_window().waiting, 1);
+        assert!(!fx.store.outbox(account).unwrap()[1].sent);
+        fx.make_due();
+        assert_eq!(fx.replay_as_window().sent, 1);
+        let moves: Vec<_> = without_tags(&fx.commands())
+            .into_iter()
+            .filter(|line| line.starts_with("UID MOVE "))
+            .collect();
+        assert_eq!(
+            moves,
+            ["UID MOVE 1:2 \"Archive\"", "UID MOVE 2 \"Archive\""]
+        );
+        assert_eq!(
+            fx.on_server("Archive"),
+            [(1, "Alpha".into()), (2, "Bravo".into())]
+        );
+    }
+}
+
+#[test]
+fn oversized_move_recovery_replies_use_the_retry_budget() {
+    for oversized_target in [true, false] {
+        let fx = Fixture::new();
+        let account = &fx.account.id;
+        let alpha = fx.thread("INBOX", "Alpha");
+        fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+        fx.server.writes.lock().unwrap().lose_before_move = true;
+        assert!(fx.replay_as_window().interrupted.is_some());
+        let row = &fx.store.outbox(account).unwrap()[0];
+        assert!(row.sent);
+        assert_eq!(row.attempts, 0);
+
+        if oversized_target {
+            fx.server.writes.lock().unwrap().oversized_select_mailbox = Some("Archive".into());
+        } else {
+            fx.server.state.lock().unwrap().mailboxes[0].messages[0]
+                .flags
+                .push("x".repeat(1024 * 1024));
+        }
+        fx.clear_commands();
+        let max_attempts = super::write_back::MAX_ATTEMPTS;
+        for attempt in 1..=max_attempts {
+            fx.make_due();
+            let report = fx.replay_as_window();
+            assert!(
+                report
+                    .interrupted
+                    .as_deref()
+                    .is_some_and(|error| error.contains("exceeds the")),
+                "{report:?}"
+            );
+            let row = &fx.store.outbox(account).unwrap()[0];
+            if attempt < max_attempts {
+                assert_eq!((row.state, row.attempts), (OutboxState::Pending, attempt));
+                assert!(row.sent);
+                assert!(row.retry_unix > crate::outbox::now_unix());
+                assert_eq!(report.waiting, 1);
+            } else {
+                assert_eq!(row.state, OutboxState::Dropped);
+                assert_eq!(report.waiting, 0);
+                let reason = if oversized_target {
+                    DropReason::MoveRestored
+                } else {
+                    DropReason::UnconfirmedMove
+                };
+                assert_eq!(report.dropped[0].reason, reason);
+                assert_eq!(
+                    fx.store.write_back_status(account, true).unwrap().notices[0]
+                        .1
+                        .reason,
+                    reason
+                );
+            }
+        }
+        if oversized_target {
+            assert_eq!(fx.subjects("INBOX"), ["Alpha", "Bravo"]);
+            assert!(fx.subjects("Archive").is_empty());
+        } else {
+            assert_eq!(fx.subjects("INBOX"), ["Bravo"]);
+            assert_eq!(fx.subjects("Archive"), ["Alpha"]);
+        }
+        assert!(
+            without_tags(&fx.commands())
+                .iter()
+                .all(|command| { command != "LOGOUT" && !command.starts_with("UID MOVE ") })
+        );
+        assert_eq!(
+            fx.on_server("INBOX"),
+            [(1, "Alpha".into()), (2, "Bravo".into())]
+        );
+        assert!(fx.on_server("Archive").is_empty());
+        assert_eq!(fx.replay_as_window(), Default::default());
+    }
+}
+
+#[test]
+fn a_move_no_without_copyuid_does_not_duplicate_a_partial_copy() {
+    let fx = Fixture::new();
+    let account = &fx.account.id;
+    let alpha = fx.thread("INBOX", "Alpha");
+    fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+    {
+        let mut writes = fx.server.writes.lock().unwrap();
+        writes.uidplus = false;
+        writes.partial_move = Some(1);
+        writes.retain_partial_move_source = true;
+    }
+    fx.clear_commands();
+
+    assert_eq!(fx.replay_as_window().waiting, 1);
+    assert!(fx.store.outbox(account).unwrap()[0].sent);
+    let dropped = fx.replay_until_dropped();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].reason, DropReason::MoveRestored);
+    assert_eq!(fx.subjects("INBOX"), ["Alpha", "Bravo"]);
+    assert_eq!(fx.replay_as_window(), Default::default());
+
+    fx.store.undo(account).unwrap();
+    fx.replay_as_window();
+    let notices = fx.store.unconfirmed_server_moves(account).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].reason, DropReason::UnconfirmedReverse);
+    let moves: Vec<_> = without_tags(&fx.commands())
+        .into_iter()
+        .filter(|line| line.starts_with("UID MOVE "))
+        .collect();
+    assert_eq!(moves, ["UID MOVE 1 \"Archive\""]);
+    assert_eq!(fx.on_server("Archive"), [(1, "Alpha".into())]);
+    assert_eq!(
+        fx.on_server("INBOX"),
+        [(1, "Alpha".into()), (2, "Bravo".into())]
+    );
+}
+
+#[test]
+fn an_upgrade_keeps_a_legacy_guessed_trash_placement() {
+    let fx = with_trash_and_junk();
+    let account = &fx.account.id;
+    let alpha = [fx.thread("INBOX", "Alpha")];
+    fx.store.delete_threads(account, &alpha, "INBOX").unwrap();
+    fx.store
+        .purge_threads(account, &alpha, SERVER_TRASH)
+        .unwrap();
+    assert_eq!(fx.replay().sent, 1);
+    assert_eq!(fx.on_server(SERVER_TRASH), [(1, "Alpha".into())]);
+    let db = fx.store.connection();
+    db.execute_batch(
+        "ALTER TABLE server_outbox DROP COLUMN move_placement_verified;
+         UPDATE server_outbox SET move_recovery_end = target_uidnext + 1 WHERE kind = 'move';",
+    )
+    .unwrap();
+
+    fx.clear_commands();
+    let report = fx.replay_as_window();
+    assert_eq!(report.dropped.len(), 1);
+    assert_eq!(report.dropped[0].reason, DropReason::ServerCopyKept);
+    assert!(fx.writes().is_empty());
+    assert_eq!(fx.on_server(SERVER_TRASH), [(1, "Alpha".into())]);
+}
+
+#[test]
+fn an_upgrade_clears_its_existing_delete_mark_on_an_unverified_trash_placement() {
+    for held in [false, true] {
+        let fx = with_trash_and_junk();
+        let account = &fx.account.id;
+        let alpha = [fx.thread("INBOX", "Alpha")];
+        fx.store.delete_threads(account, &alpha, "INBOX").unwrap();
+        fx.store
+            .purge_threads(account, &alpha, SERVER_TRASH)
+            .unwrap();
+        assert_eq!(fx.replay().sent, 1);
+        fx.deliver(SERVER_TRASH, 9, raw_with_message_id("other@x", "Other"));
+        fx.server
+            .state
+            .lock()
+            .unwrap()
+            .mailboxes
+            .iter_mut()
+            .find(|mailbox| mailbox.name == SERVER_TRASH)
+            .unwrap()
+            .messages[1]
+            .flags
+            .push("\\Deleted".into());
+        fx.server.writes.lock().unwrap().lose_reply_to = Some("STORE");
+        assert!(fx.replay().interrupted.is_some());
+        assert!(fx.flags(SERVER_TRASH, 1).contains(&"\\Deleted".into()));
+        let mut config = fx.account_config();
+        if held {
+            fx.store
+                .configure_connection(&crate::AccountConfig {
+                    port: 1,
+                    ..config.clone()
+                })
+                .unwrap();
+            assert_eq!(fx.store.held_write_count(account).unwrap(), 1);
+        }
+        let db = fx.store.connection();
+        db.execute_batch(
+            "ALTER TABLE server_outbox DROP COLUMN move_placement_verified;
+             UPDATE server_outbox SET move_recovery_end = target_uidnext + 1 WHERE kind = 'move';",
+        )
+        .unwrap();
+
+        config.write_back = false;
+        fx.store.set_write_back(account, false).unwrap();
+        let cleanup = fx.store.outbox(account).unwrap().pop().unwrap();
+        assert_eq!(cleanup.kind, OutboxKind::UnflagTrash);
+        assert_eq!(
+            cleanup.state,
+            if held {
+                OutboxState::Held
+            } else {
+                OutboxState::Pending
+            }
+        );
+        assert!(cleanup.owns_trash_mark());
+        if held {
+            fx.store.configure_connection(&config).unwrap();
+        }
+        fx.clear_commands();
+
+        let report = config.replay_outbox(&fx.store).unwrap();
+        assert_eq!(report.dropped[0].reason, DropReason::ServerCopyKept);
+        let commands = without_tags(&fx.writes());
+        assert!(
+            commands
+                .iter()
+                .all(|command| command == r#"SELECT "Deleted Items""#
+                    || command == r#"UID STORE 1 -FLAGS.SILENT (\Deleted)"#)
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command.starts_with("UID "))
+                .count(),
+            1
+        );
+        assert_eq!(
+            fx.on_server(SERVER_TRASH),
+            [(1, "Alpha".into()), (9, "Other".into())]
+        );
+        assert!(!fx.flags(SERVER_TRASH, 1).contains(&"\\Deleted".into()));
+        assert!(fx.flags(SERVER_TRASH, 9).contains(&"\\Deleted".into()));
+    }
+}
+
+#[test]
+fn a_server_without_uidplus_can_move_but_cannot_authorize_reverse() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.db");
+    let mut fx = Fixture::with_store(Store::open(&path).unwrap());
+    let account = &fx.account.id;
+    fx.server.writes.lock().unwrap().uidplus = false;
+    let alpha = fx.thread("INBOX", "Alpha");
+    fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+
+    let report = fx.replay_as_window();
+    assert_eq!((report.sent, report.waiting), (1, 0), "{report:?}");
+    let rows = fx.store.outbox(account).unwrap();
+    assert!(!rows[0].move_placement_verified);
+    assert!(rows[0].placed_uid.is_none());
+    assert_eq!(rows[0].state, OutboxState::Done);
+    fx.clear_commands();
+    fx.store.undo(account).unwrap();
+
+    let log = crate::diagnostics::capture_log(dir.path(), || {
+        let report = fx.replay_as_window();
+        assert_eq!(report.dropped[0].reason, DropReason::UnconfirmedReverse);
+    });
+    assert!(
+        log.lines()
+            .any(|line| line.ends_with(" IMAP MOVE undo unconfirmed"))
+    );
+    let notice = fx.store.unconfirmed_server_moves(account).unwrap();
+    assert_eq!(
+        notice,
+        [crate::UnconfirmedServerMove {
+            id: fx.store.outbox(account).unwrap()[1].id,
+            subject: Some("Alpha".into()),
+            source_folder: "Archive".into(),
+            target_folder: "INBOX".into(),
+            reason: DropReason::UnconfirmedReverse,
+        }]
+    );
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+    assert_eq!(fx.store.unconfirmed_server_moves(account).unwrap(), notice);
+    fx.store
+        .dismiss_unconfirmed_server_move(account, notice[0].id)
+        .unwrap();
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+    assert_eq!(fx.replay_as_window(), Default::default());
+    assert!(
+        fx.store
+            .unconfirmed_server_moves(account)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(fx.writes().is_empty());
+    assert_eq!(fx.on_server("Archive"), [(1, "Alpha".into())]);
+}
+
+#[test]
+fn a_follow_on_without_a_verified_placement_keeps_a_named_notice() {
+    let (_temp, path) = write_back_db("follow-on-notice");
+    let mut fx = Fixture::with_store(Store::open(&path).unwrap());
+    let account = &fx.account.id;
+    fx.server.writes.lock().unwrap().uidplus = false;
+    let alpha = fx.thread("INBOX", "Alpha");
+    fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+    fx.store
+        .move_thread(account, &alpha, "Archive", "Work")
+        .unwrap();
+    let child = fx.store.outbox(account).unwrap()[1].id;
+    fx.clear_commands();
+
+    let report = fx.replay_as_window();
+    assert_eq!((report.sent, report.waiting), (1, 0));
+    assert!(report.dropped.is_empty(), "the durable notice is enough");
+    assert_eq!(
+        without_tags(&fx.writes()),
+        ["SELECT \"INBOX\"", "UID MOVE 1 \"Archive\""]
+    );
+    assert_eq!(fx.on_server("Archive"), [(1, "Alpha".into())]);
+    assert!(fx.on_server("Work").is_empty());
+
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+    assert_eq!(
+        fx.store.unconfirmed_server_moves(account).unwrap(),
+        [crate::UnconfirmedServerMove {
+            id: child,
+            subject: Some("Alpha".into()),
+            source_folder: "Archive".into(),
+            target_folder: "Work".into(),
+            reason: DropReason::UnconfirmedMove,
+        }]
+    );
+    fx.store
+        .dismiss_unconfirmed_server_move(account, child)
+        .unwrap();
+    drop(fx.store);
+    fx.store = Store::open(&path).unwrap();
+    assert!(
+        fx.store
+            .unconfirmed_server_moves(account)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_upgrade_preserves_a_queued_undo_with_a_verified_legacy_placement() {
+    let fx = Fixture::new();
+    let account = &fx.account.id;
+    let alpha = fx.thread("INBOX", "Alpha");
+    fx.store.archive_thread(account, &alpha, "INBOX").unwrap();
+    assert_eq!(fx.replay().sent, 1);
+    fx.store.undo(account).unwrap();
+    let db = fx.store.connection();
+    db.execute_batch(
+        "UPDATE server_outbox SET reverses = 0 WHERE action_id IS NULL;
+         UPDATE server_outbox SET move_recovery_end = target_uidnext WHERE state = 'done';
+         ALTER TABLE server_outbox DROP COLUMN move_placement_verified;
+         ALTER TABLE server_outbox DROP COLUMN notice_subject;
+         ALTER TABLE server_outbox DROP COLUMN notice_dismissed;
+         ALTER TABLE server_outbox DROP COLUMN notice_reason;",
+    )
+    .unwrap();
+    // Main before this PR (89ceefad) wrote a concrete UID for the reverse,
+    // with neither predecessor field set. COPYUID left the forward bound empty.
+    let legacy_table = db.prepare("SELECT * FROM server_outbox LIMIT 0").unwrap();
+    let mut actual_columns: Vec<_> = legacy_table.column_names().collect();
+    let mut legacy_columns: Vec<_> =
+        "id account_id kind state action_id message_id source_message_id
+        source_restored source_folder source_mailbox uidvalidity uid target_folder target_mailbox
+        placed_uidvalidity placed_uid attempts retry_unix error created_unix settled_unix generation
+        sent target_uidvalidity target_uidnext move_recovery_end trash_purge_action_id
+        trash_purge_expunge reverses follows_move flag_value flag_modseq flag_base flag_superseded
+        keyword_parent append_mime draft_id draft_digest append_checks held_endpoint held_server
+        held_from held_source_epoch held_target_epoch target_role"
+            .split_ascii_whitespace()
+            .collect();
+    actual_columns.sort_unstable();
+    legacy_columns.sort_unstable();
+    assert_eq!(actual_columns, legacy_columns);
+
+    let reverse: String = db.query_row(
+        "SELECT json_array(kind, state, action_id, message_id, source_message_id, source_folder,
+            source_mailbox, uidvalidity, uid, target_folder, target_mailbox,
+            placed_uidvalidity, placed_uid, reverses, follows_move, sent, generation)
+         FROM server_outbox WHERE action_id IS NULL",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reverse).unwrap(),
+        serde_json::json!([
+            "move", "pending", null, "alpha@x", "alpha@x", "Archive", "Archive", 30, 1, "INBOX",
+            "INBOX", null, null, 0, null, 0, 0
+        ])
+    );
+    let forward_bound = db
+        .query_row(
+            "SELECT target_uidnext, move_recovery_end FROM server_outbox WHERE state = 'done'",
+            [],
+            |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)),
+        )
+        .unwrap();
+    assert_eq!(forward_bound, (1, 1));
+    // A still-earlier build lacked both Trash purge columns. This separately
+    // exercises adding those columns before verifying the legacy placement.
+    db.execute_batch(
+        "ALTER TABLE server_outbox DROP COLUMN trash_purge_action_id;
+         ALTER TABLE server_outbox DROP COLUMN trash_purge_expunge;",
+    )
+    .unwrap();
+
+    fx.clear_commands();
+    let report = fx.replay_as_window();
+    assert_eq!((report.sent, report.waiting), (1, 0), "{report:?}");
+    assert!(report.dropped.is_empty());
+    assert!(fx.on_server("Archive").is_empty());
+    assert!(
+        fx.on_server("INBOX")
+            .iter()
+            .any(|(_, subject)| subject == "Alpha")
+    );
 }
