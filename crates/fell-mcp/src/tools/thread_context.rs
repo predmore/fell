@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     MAX_TOOL_TEXT_BYTES, Session, TaskScope, Tool, ToolScope, object_schema, optional_bool,
-    optional_i64, optional_string, prop, require_string, store_error, untrusted,
+    optional_i64, optional_string, prop, require_string, store_error,
 };
 
 pub(super) fn tool() -> Tool {
@@ -126,25 +126,27 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
     }
 
     let builder = ContextBuilder::new(&session.store);
-    let context = match &reply_to {
-        Some(target) => {
+    let mut context = match (&reply_to, summary_hash) {
+        (_, Some(_)) => builder.build_for_summary(&session.account_id, &thread),
+        (Some(target), None) => {
             builder.build_for_reply(&session.account_id, &thread, target, options.budget_tokens)
         }
-        None => builder.build(&session.account_id, &thread, options),
+        (None, None) => builder.build(&session.account_id, &thread, options),
     }
     .map_err(store_error)?;
-    if let Some(expected) = summary_hash
-        && format_context_hash(context.content_hash()) != *expected
-    {
-        return Err("summary context changed; try again".into());
+    if let Some(expected) = summary_hash {
+        if format_context_hash(context.content_hash()) != *expected {
+            return Err("summary task context is no longer current".into());
+        }
+    } else {
+        context.neutralize_bodies(options.budget_tokens);
     }
     let thread_id = session.show_id(thread.as_str());
     let mut omitted = context.omitted;
-    let mut remaining = options.budget_tokens;
     let mut items: Vec<_> = context
         .items
         .iter()
-        .map(|item| item_json(session, item, &mut remaining))
+        .map(|item| item_json(session, item))
         .collect();
     loop {
         let mut body = json!({
@@ -179,14 +181,9 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
     }
 }
 
-fn item_json(session: &Session, item: &ContextItem, remaining: &mut usize) -> Value {
-    let content = (item.body_state == BodyState::Stored).then(|| {
-        let mut text = untrusted::neutralize(&item.text);
-        let clipped = text.len() > *remaining;
-        text.truncate(text.floor_char_boundary(*remaining));
-        *remaining -= text.len();
-        json!({ "text": text, "truncated": item.truncated || clipped })
-    });
+fn item_json(session: &Session, item: &ContextItem) -> Value {
+    let content = (item.body_state == BodyState::Stored)
+        .then(|| json!({ "text": item.text, "truncated": item.truncated }));
     json!({
         "citation_key": item.citation_key,
         "message_id": session.show_id(item.message_id.as_str()),

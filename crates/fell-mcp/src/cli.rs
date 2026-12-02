@@ -249,7 +249,9 @@ impl Opts {
                 return Err(CliError::new("thread-context needs --task-thread ID"));
             }
             (_, Some(_)) => {
-                return Err(CliError::new("--task-thread requires thread-context scope"));
+                return Err(CliError::new(
+                    "--task-thread requires thread-context or summary-context scope",
+                ));
             }
             (Some(_), None) => return Err(CliError::new("unknown task scope")),
         };

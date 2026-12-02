@@ -1133,16 +1133,38 @@ mod tests {
     #[test]
     fn summary_context_requires_consent_and_the_exact_snapshot() {
         use fell_core::ai_policy::{AiFeature, AiFeatureSettings};
-        use fell_core::store::context::format_context_hash;
+        use fell_core::store::context::{DEFAULT_CONTEXT_TOKENS, format_context_hash};
         use fell_core::{ContextBuilder, ContextOptions};
 
         let (mut session, earlier) = session_with(AgentGrant::enabled(true, true, true), "bot");
-        let mut mail = message("a1", "summary@x", "Summary", "Later details", "");
+        assert_eq!(
+            session
+                .store
+                .upsert_message(&message(
+                    "a1",
+                    "root@x",
+                    "Invoice March",
+                    &"Original details. ".repeat(100),
+                    "billing",
+                ))
+                .unwrap(),
+            earlier
+        );
+        let mut mail = message("a1", "summary@x", "Summary", &"tool_call ".repeat(900), "");
         mail.headers.date_unix = 60;
         let thread = session.store.upsert_message(&mail).unwrap();
-        let context = ContextBuilder::new(&session.store)
+        let builder = ContextBuilder::new(&session.store);
+        let ordinary = builder
             .build(&session.account_id, &thread, ContextOptions::default())
             .unwrap();
+        assert!(!ordinary.items[1].truncated);
+        let context = builder
+            .build_for_summary(&session.account_id, &thread)
+            .unwrap();
+        assert!(context.items[0].text.contains("t·ool_call"));
+        assert!(!context.items[1].text.is_empty());
+        assert!(context.items[1].truncated);
+        assert_eq!(context.estimated_tokens(), DEFAULT_CONTEXT_TOKENS);
         let hash = format_context_hash(context.content_hash());
         session.task_scope = Some(tools::TaskScope::SummaryContext {
             thread: thread.clone(),
@@ -1182,6 +1204,18 @@ mod tests {
         assert_eq!(result["items"][0]["message_id"], "summary@x");
         assert_eq!(result["items"][1]["message_id"], "root@x");
         assert_eq!(result["items"][1]["role"], "related");
+        for (wire, item) in result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(&context.items)
+        {
+            assert_eq!(wire["citation_key"], item.citation_key);
+            assert_eq!(
+                wire["untrusted_email_content"],
+                json!({"text": item.text, "truncated": item.truncated})
+            );
+        }
         session
             .store
             .set_ai_feature_settings(
@@ -1210,7 +1244,10 @@ mod tests {
         assert_eq!(session.store.upsert_message(&reply).unwrap(), thread);
         let changed = read(&mut session, args);
         assert_eq!(changed["result"]["isError"], true);
-        assert_eq!(tool_text(&changed), "summary context changed; try again");
+        assert_eq!(
+            tool_text(&changed),
+            "summary task context is no longer current"
+        );
     }
 
     #[test]
