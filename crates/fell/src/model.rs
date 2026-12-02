@@ -465,6 +465,7 @@ pub struct Step {
     /// Bring back the agent review window that closed last.
     pub reopen_review: bool,
     pub open_diagnostic: Option<DiagnosticFile>,
+    pub dismiss_write_back: bool,
     pub toggle_frame_times: bool,
     /// `c`: start a new draft and open it in the compose editor.
     pub compose: bool,
@@ -612,6 +613,7 @@ pub struct Session {
     pub merge_loading: bool,
     merge_confirm_pending: bool,
     pub toast: Option<Toast>,
+    pub write_back_notice: Option<Toast>,
     pub all_inboxes_read_notice: Option<Toast>,
     pub startup_crash_notice: Option<Toast>,
     /// Counts notices shown; see [`Session::toast_generation`].
@@ -650,6 +652,7 @@ impl Session {
         self.withdraw_purge();
         self.purge_ready = None;
         self.cancel_read_delay();
+        self.write_back_notice = None;
         self.worker_outages.clear();
     }
 
@@ -742,6 +745,7 @@ impl Session {
             merge_loading: false,
             merge_confirm_pending: false,
             toast: None,
+            write_back_notice: None,
             all_inboxes_read_notice: None,
             startup_crash_notice: None,
             worker_outages: HashSet::new(),
@@ -4063,6 +4067,10 @@ impl Session {
                     Action::OpenDiagnosticLog => DiagnosticFile::Log,
                     _ => DiagnosticFile::Crash,
                 });
+            }
+            Action::DismissWriteBackNotices => {
+                self.count.clear();
+                step.dismiss_write_back = true;
             }
             Action::ToggleFrameTimes => {
                 self.count.clear();

@@ -37,6 +37,7 @@ use std::sync::{Arc, OnceLock};
 use fell_core::{
     AccountConfig, AccountId, CidRepairBatch, CidRepairProgress, DropReason, DroppedWrite,
     FlagChange, FolderRole, FolderRoles, FolderSpan, ListKey, MessageId, OutboxKind, ThreadId,
+    WriteBackStatus,
 };
 use futures::StreamExt;
 use gpui::{
@@ -705,6 +706,53 @@ fn write_back_notice(
 
 const DRAFT_APPEND_UNAVAILABLE: &str = "This server can’t replace individual drafts";
 
+fn persistent_write_back_notice(
+    session: &Session,
+    status: &WriteBackStatus,
+) -> Option<crate::model::Toast> {
+    let mut parts = Vec::new();
+    match status.retrying {
+        0 => {}
+        1 => parts.push("1 server change retrying".into()),
+        count => parts.push(format!("{count} server changes retrying")),
+    }
+    if let Some((_, write)) = status.notices.first() {
+        let count = status.notices.len();
+        if count > 1 {
+            parts.push(format!("{count} server changes need attention"));
+        }
+        parts.push(match (write.kind, write.reason) {
+            (OutboxKind::AppendSent, DropReason::Refused) => {
+                "Sent · server copy could not be saved".into()
+            }
+            (OutboxKind::AppendSent, _) => "Sent · server copy unconfirmed".into(),
+            (_, DropReason::DraftCleanup) => "An older draft copy may still be in Drafts".into(),
+            (_, DropReason::DraftAppendUnavailable) => DRAFT_APPEND_UNAVAILABLE.into(),
+            (OutboxKind::AppendDraft | OutboxKind::DeleteDraft, _) => {
+                "Draft changes failed to sync".into()
+            }
+            (_, DropReason::FlagConflict) => "Another client changed the same flag".into(),
+            _ => write_back_notice(session, std::slice::from_ref(write), false),
+        });
+    }
+    (!parts.is_empty()).then(|| crate::model::Toast::plain(parts.join(" · "), true))
+}
+
+fn omit_dismissed_write_back_notices(status: &mut WriteBackStatus, dismissed: &mut HashSet<i64>) {
+    if dismissed.is_empty() {
+        return;
+    }
+    let previous = std::mem::take(dismissed);
+    status.notices.retain(|(id, _)| {
+        if previous.contains(id) {
+            dismissed.insert(*id);
+            false
+        } else {
+            true
+        }
+    });
+}
+
 fn not_sent_detail(session: &Session, write: &DroppedWrite, count: usize) -> String {
     let folder = session.folder_text(&write.source_folder);
     if write.kind != OutboxKind::Move {
@@ -727,7 +775,9 @@ fn not_sent_detail(session: &Session, write: &DroppedWrite, count: usize) -> Str
         DropReason::FolderReset => {
             format!("{folder} was reset on the server; {messages} moved only in Fell")
         }
-        DropReason::Refused => format!("The server refused to move {messages}"),
+        DropReason::Refused | DropReason::FlagConflict => {
+            format!("The server refused to move {messages}")
+        }
         DropReason::NotFound => format!("{messages} not found in {folder} on the server"),
         DropReason::NoMove => "This server can't move mail; archive stays in Fell".to_string(),
         DropReason::NoUidPlus
@@ -991,6 +1041,8 @@ struct Inbox {
     merge_feedback_at: Option<Instant>,
     /// Background sync for the account file. `None` for the demo mailbox.
     sync: Option<SyncHandle>,
+    write_back_status: WriteBackStatus,
+    dismissed_write_back_notices: HashSet<i64>,
     held_changes: usize,
     retired: bool,
     compose_ready: futures::future::Shared<futures::channel::oneshot::Receiver<()>>,
@@ -1283,6 +1335,8 @@ impl Inbox {
             regroup_selection: None,
             merge_feedback_at: None,
             sync: None,
+            write_back_status: WriteBackStatus::default(),
+            dismissed_write_back_notices: HashSet::new(),
             held_changes: 0,
             retired: false,
             compose_ready: futures::FutureExt::shared(compose_ready),
@@ -1658,6 +1712,17 @@ impl Inbox {
                     .update(cx, |inbox, cx| {
                         let kind = match event {
                             SyncEvent::Status(kind) => kind,
+                            SyncEvent::WriteBackStatus(mut status) => {
+                                // The sync thread may have read this before
+                                // the store acknowledged the notices.
+                                omit_dismissed_write_back_notices(
+                                    &mut status,
+                                    &mut inbox.dismissed_write_back_notices,
+                                );
+                                inbox.set_write_back_status(status);
+                                cx.notify();
+                                return;
+                            }
                             SyncEvent::HeldChanges(count) => {
                                 if count > inbox.held_changes {
                                     use crate::model::settings::{Page, Section};
@@ -4066,6 +4131,58 @@ impl Inbox {
         }
     }
 
+    fn set_write_back_status(&mut self, status: WriteBackStatus) {
+        self.session.write_back_notice = persistent_write_back_notice(&self.session, &status);
+        self.write_back_status = status;
+    }
+
+    fn dismiss_write_back_notices(&mut self, cx: &mut Context<Self>) {
+        let Some(sync) = &self.sync else {
+            return;
+        };
+        if self.write_back_status.notices.is_empty() {
+            return;
+        }
+        let append_sent = sync.append_sent();
+        let account = self.account_id.clone();
+        let ids: Vec<_> = self
+            .write_back_status
+            .notices
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        let reply = self.store.call(move |store| {
+            store.acknowledge_write_back(&account, &ids)?;
+            Ok((ids, store.write_back_status(&account, append_sent)?))
+        });
+        cx.spawn(async move |this, cx| {
+            finish_mailbox_change(reply, |result| {
+                let _ = this.update(cx, |inbox, cx| match result {
+                    Ok((ids, status)) if !inbox.retired => {
+                        inbox.dismissed_write_back_notices.extend(ids);
+                        if inbox
+                            .write_back_status
+                            .notices
+                            .iter()
+                            .any(|(id, _)| inbox.dismissed_write_back_notices.contains(id))
+                        {
+                            inbox.set_write_back_status(status);
+                            cx.notify();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => fell_core::diagnostic!(
+                        WARN,
+                        "Could not dismiss write-back notices",
+                        error = &error as &dyn std::error::Error
+                    ),
+                });
+            })
+            .await;
+        })
+        .detach();
+    }
+
     /// Say so in the status bar when a review window an agent opened closes,
     /// so the person knows the draft was kept and nothing was sent.
     fn watch_reviews(&mut self, cx: &mut Context<Self>) {
@@ -6113,6 +6230,9 @@ impl Inbox {
         {
             self.remove_threads(ids, Removal::Purge { server_expunge }, cx);
         }
+        if step.dismiss_write_back {
+            self.dismiss_write_back_notices(cx);
+        }
         if let Some(file) = step.open_diagnostic {
             self.open_diagnostic(file, cx);
         }
@@ -7359,17 +7479,6 @@ impl Render for Inbox {
         };
         // Before the notice is read: a `v` that found no text says so now.
         self.report_visual_miss(cx);
-        let session_notice = self.session.status_notice();
-        self.motion.observe_notice(
-            session_notice.or(image_notice.as_ref().map(|notice| &notice.toast)),
-            !self.session.chord.is_empty(),
-            now,
-        );
-        let image_failure = if session_notice.is_none() {
-            image_notice.and_then(|notice| notice.failure_paint)
-        } else {
-            None
-        };
         if !picker_holds_reader
             && (picker_exiting
                 || (visible_overlay == Overlay::Folders
@@ -7584,7 +7693,6 @@ impl Render for Inbox {
             };
         self.update_reader_visual(window, cx);
         let mut status_labels = self.status_labels.update(status, self.motion.motion, now);
-        status_labels.image_failure = image_failure;
         // A start waiting for its text says so at once, as Vim shows
         // `-- VISUAL --` on `v`: the keys typed meanwhile are held for it.
         status_labels.reader_visual = self
@@ -7627,6 +7735,29 @@ impl Render for Inbox {
             window,
             cx,
         );
+        let session_notice = self.session.status_notice();
+        let chord_active = !self.session.chord.is_empty();
+        let typing = chord_active
+            || !self.session.count.is_empty()
+            || status_labels.visual_count > 0
+            || !status_labels.visual_prefix.is_empty();
+        let active = session_notice.or(image_notice.as_ref().map(|notice| &notice.toast));
+        let notice = active.or_else(|| {
+            self.session.write_back_notice.as_ref().filter(|_| {
+                !typing
+                    && link_preview.visible.is_none()
+                    && self.session.worker_outage().is_none()
+                    && visible_overlay == Overlay::None
+                    && self
+                        .motion
+                        .closing_overlay(now)
+                        .is_none_or(|(_, fade)| fade.surface <= 0.)
+            })
+        });
+        self.motion.observe_notice(notice, chord_active, now);
+        if session_notice.is_none() {
+            status_labels.image_failure = image_notice.and_then(|notice| notice.failure_paint);
+        }
         let (merge_feedback, merge_animating) = self.merge_feedback(real);
         self.account_arrival = self.account_arrival.filter(|fade| fade.running(now));
         let animating = self.motion.tick(now)
@@ -25030,6 +25161,87 @@ mod tests {
         ] {
             let text = notice(reason, 2);
             assert!(!text.contains('\n') && text.chars().count() <= 64, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_mixed_write_back_snapshot_keeps_new_failures_and_retries() {
+        use crate::keymap::Keymap;
+        use crate::model::{Session, SyncKind};
+        use fell_core::{DropReason, DroppedWrite, OutboxKind, WriteBackStatus};
+        use std::collections::HashSet;
+
+        let newest = DroppedWrite {
+            kind: OutboxKind::BridgeLabel,
+            source_folder: String::new(),
+            target_folder: "Labels/Field notes".into(),
+            reason: DropReason::NotFound,
+        };
+        let mut status = WriteBackStatus {
+            retrying: 2,
+            // The newly recorded outcome can have a lower ID.
+            notices: vec![(2, newest.clone()), (1, newest.clone())],
+        };
+        let mut dismissed = HashSet::from([2]);
+        super::omit_dismissed_write_back_notices(&mut status, &mut dismissed);
+        assert_eq!(status.notices, [(1, newest)]);
+        assert_eq!(status.retrying, 2);
+        assert_eq!(dismissed, HashSet::from([2]));
+        let session = Session::new("Caleb", "me@x", SyncKind::FixtureOffline, Keymap::default());
+        assert_eq!(
+            super::persistent_write_back_notice(&session, &status)
+                .unwrap()
+                .text,
+            "2 server changes retrying · Couldn’t confirm the server label change for “Field notes”"
+        );
+
+        super::omit_dismissed_write_back_notices(&mut status, &mut dismissed);
+        assert!(dismissed.is_empty());
+    }
+
+    #[test]
+    fn retained_trash_outcomes_use_the_trash_notice() {
+        use crate::keymap::Keymap;
+        use crate::model::{Session, SyncKind};
+        use fell_core::{DropReason, DroppedWrite, OutboxKind, WriteBackStatus};
+
+        let session = Session::new("Caleb", "me@x", SyncKind::FixtureOffline, Keymap::default());
+        for (reason, expected) in [
+            (
+                DropReason::ServerCopyKept,
+                "Deletion stayed in Fell. The server kept the copy",
+            ),
+            (
+                DropReason::TrashCopyUnconfirmed,
+                "Deletion stayed in Fell. The server may have kept a copy in Trash",
+            ),
+            (
+                DropReason::TrashMarkNotCleared,
+                "Fell couldn't clear its delete mark on the server",
+            ),
+            (
+                DropReason::FolderReset,
+                "Trash was reset on the server. Deletion stayed in Fell",
+            ),
+        ] {
+            let status = WriteBackStatus {
+                notices: vec![(
+                    1,
+                    DroppedWrite {
+                        kind: OutboxKind::Expunge,
+                        source_folder: "Trash".into(),
+                        target_folder: String::new(),
+                        reason,
+                    },
+                )],
+                ..Default::default()
+            };
+            assert_eq!(
+                super::persistent_write_back_notice(&session, &status)
+                    .unwrap()
+                    .text,
+                expected
+            );
         }
     }
 

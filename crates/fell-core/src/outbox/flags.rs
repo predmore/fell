@@ -501,9 +501,16 @@ fn settle_conflict(
 ) -> Result<bool> {
     conn.execute(
         "UPDATE server_outbox
-         SET state = 'dropped', error = 'server flag won a conflict', settled_unix = ?4
+         SET state = 'dropped', error = 'server flag won a conflict', settled_unix = ?4,
+             notice_reason = ?5
          WHERE account_id = ?1 AND message_id = ?2 AND kind = ?3 AND state = 'pending'",
-        params![account.as_str(), message, kind.as_str(), now_unix()],
+        params![
+            account.as_str(),
+            message,
+            kind.as_str(),
+            now_unix(),
+            super::DropReason::FlagConflict.code()
+        ],
     )?;
     intents::clear_flag(conn, account, message, kind)?;
     // A row is starred if any live copy is flagged (Bridge's star

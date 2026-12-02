@@ -61,7 +61,9 @@ pub use message::{
     Address, BodyState, Disposition, Message, MessageHeaders, MessageId, MessageParts, MimePart,
     PartRole, RemoteId, TransferEncoding,
 };
-pub use outbox::{DropReason, DroppedWrite, OutboxEntry, OutboxKind, OutboxState, ReplayReport};
+pub use outbox::{
+    DropReason, DroppedWrite, OutboxEntry, OutboxKind, OutboxState, ReplayReport, WriteBackStatus,
+};
 pub use parts::{CachedPart, PartCache, PartEvent, PartFetcher, PartJob, PartRequest};
 pub use search::{
     SearchField, SearchHit, SearchLocation, SearchMatch, SearchOptions, SearchPreview,

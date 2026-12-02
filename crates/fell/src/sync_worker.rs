@@ -22,8 +22,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fell_core::{
     Account, AccountConfig, BackendKind, DroppedWrite, InboxWait, OutboxState, ReaderBodyFetcher,
-    ReplyToBackfill, ReplyToProgress, Store, SyncFailureKind, SyncReport, diagnostic,
-    fetch_missing_bodies, sync_connection_until,
+    ReplyToBackfill, ReplyToProgress, Store, SyncFailureKind, SyncReport, WriteBackStatus,
+    diagnostic, fetch_missing_bodies, sync_connection_until,
 };
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
@@ -67,6 +67,7 @@ pub enum SyncEvent {
     /// The permanent-delete confirmation may need to change.
     TrashExpungeAvailability(bool),
     HeldChanges(usize),
+    WriteBackStatus(WriteBackStatus),
     HeldAction {
         result: Result<usize, String>,
         resend: bool,
@@ -140,12 +141,17 @@ pub struct SyncHandle {
     stopping: Arc<AtomicBool>,
     /// `write_back` in the account file.
     write_back: bool,
+    append_sent: bool,
 }
 
 impl SyncHandle {
     /// Start the next pass now. A pass already running finishes first.
     pub fn sync_now(&self) {
         self.ask(Ask::Sync);
+    }
+
+    pub fn append_sent(&self) -> bool {
+        self.append_sent
     }
 
     pub fn held_changes(&self, resend: bool) {
@@ -191,6 +197,7 @@ fn start_with(
     let (events_tx, events) = unbounded();
     let (wake, wake_rx) = mpsc::channel();
     let write_back = config.write_back;
+    let append_sent = config.append_sent();
     let stopping = Arc::new(AtomicBool::new(false));
     let stop = stopping.clone();
     let thread = std::thread::Builder::new()
@@ -219,6 +226,7 @@ fn start_with(
             thread: Arc::new(Mutex::new(Some(thread))),
             stopping,
             write_back,
+            append_sent,
         },
         events,
     )
@@ -304,6 +312,19 @@ fn run(
         }
         true
     };
+    let mut last_write_back_status = WriteBackStatus::default();
+    let mut report_write_back_status = || {
+        let Ok(status) = store.write_back_status(&account.id, config.append_sent()) else {
+            return true;
+        };
+        if last_write_back_status == status {
+            return true;
+        }
+        last_write_back_status = status.clone();
+        events
+            .unbounded_send(SyncEvent::WriteBackStatus(status))
+            .is_ok()
+    };
     let mut resending = Vec::new();
     loop {
         if stopping() {
@@ -339,6 +360,9 @@ fn run(
             {
                 return;
             }
+        }
+        if !report_write_back_status() {
+            return;
         }
         let mut resent = 0;
         resending.retain(|&id| match store.outbox_state(&account.id, id) {
