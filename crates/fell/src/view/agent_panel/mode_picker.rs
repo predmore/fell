@@ -63,6 +63,7 @@ impl Inbox {
             self.session.toggle_agent_panel();
         }
         if self.session.agent_focused && self.session.agent_panel.open {
+            self.leave_agent_visual();
             self.session.agent_panel.prompt.normal_mode();
             self.agent.latest_glide = None;
             self.agent.mode_picker = Some(picker);

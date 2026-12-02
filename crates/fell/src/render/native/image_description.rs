@@ -119,6 +119,7 @@ pub(super) fn with_description(
                             placement: Rc::new(Placement {
                                 line: Cell::default(),
                                 visible: Cell::new(true),
+                                group: super::select::active_group(),
                                 target: None,
                                 preview: None,
                                 wide: Default::default(),
@@ -187,7 +188,7 @@ pub(super) fn with_description(
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, window, cx| {
-                            reader_links::clicked(window, cx);
+                            reader_links::clicked(window, cx, &handle);
                             window.focus(&handle);
                             cx.stop_propagation();
                         })

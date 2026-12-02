@@ -288,6 +288,12 @@ impl ReaderSelection {
         self.0.borrow().last_visual.as_ref().map(|last| last.kind)
     }
 
+    pub(crate) fn last_visual_group(&self) -> Option<SharedString> {
+        let state = self.0.borrow();
+        let ((first, _), _) = state.span_of(&state.last_visual.as_ref()?.selection)?;
+        state.leaves[first].group.clone()
+    }
+
     /// What `gv` brings back next.
     pub(crate) fn set_last_visual(&self, last: LastVisual) {
         self.0.borrow_mut().last_visual = Some(last);

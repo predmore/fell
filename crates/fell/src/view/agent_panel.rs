@@ -29,6 +29,7 @@ use crate::agent_panel::{
 use crate::keymap::KeyId;
 use crate::model::agents::Control;
 use crate::motion::{self, Glide, Transition};
+use crate::render::{ReaderSelection, SelectionScope, VisualStart};
 use crate::theme::Theme;
 
 use super::{FontOpt, Inbox, SPLITTER_PX};
@@ -124,6 +125,8 @@ pub(super) struct AgentView {
     latest_glide: Option<Glide>,
     mode_picker: Option<mode_picker::Picker>,
     pub(super) mode_picker_dismiss_key: Option<String>,
+    pub(super) selection: ReaderSelection,
+    pub(super) visual_input: super::reader_selection::VisualInput,
     /// Account, item count and revision the list was measured for.
     synced: (String, usize, u64),
     /// The items the list draws: shared, and copied again only from the
@@ -172,6 +175,8 @@ impl AgentView {
             latest_glide: None,
             mode_picker: None,
             mode_picker_dismiss_key: None,
+            selection: ReaderSelection::default(),
+            visual_input: Default::default(),
             synced: (String::new(), 0, 0),
             items: Rc::new(Vec::new()),
             docs: Docs::default(),
@@ -375,14 +380,18 @@ impl Inbox {
             }
             return true;
         }
+        if self.agent_selection_key(event, window, cx) {
+            return true;
+        }
         let panel = &self.session.agent_panel;
         let insert = panel.cursor == Some(Cursor::Prompt) && panel.prompt.mode == Mode::Insert;
         let Some(key) = panel_key(event, insert) else {
             return false;
         };
         // A key held down from before can't answer a card or toggle a scope.
+        let previous = panel.cursor;
         let on_card = matches!(
-            panel.cursor,
+            previous,
             Some(Cursor::Item(_) | Cursor::Choice { .. } | Cursor::Access { .. })
         );
         if event.is_held && on_card && matches!(&key, Key::Enter { .. } | Key::Text(_)) {
@@ -399,10 +408,152 @@ impl Inbox {
             Outcome::Pass => false,
             Outcome::Dropped => true,
             Outcome::Handled(effects) => {
-                self.apply_agent_effects(effects, cx);
+                if let [Effect::FocusLink { back }] = effects.as_slice() {
+                    if let Some(Cursor::Item(item)) = previous {
+                        self.agent_tab_link(item, *back, window, cx);
+                    }
+                } else {
+                    self.apply_agent_effects(effects, cx);
+                    if (!self.session.agent_focused || previous != self.session.agent_panel.cursor)
+                        && window
+                            .focused(cx)
+                            .is_some_and(|focus| self.agent_link_item(&focus).is_some())
+                    {
+                        window.focus(&self.focus);
+                    }
+                }
                 cx.notify();
                 true
             }
+        }
+    }
+
+    fn agent_tab_link(
+        &mut self,
+        item: usize,
+        back: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent.latest_glide = None;
+        if self.focus_agent_link(item, back, window, cx) {
+            return;
+        }
+        if !matches!(
+            self.session
+                .agent_panel
+                .session()
+                .and_then(|s| s.items.get(item)),
+            Some(Item::Agent { .. })
+        ) {
+            return;
+        }
+        if !self.agent.selection.has_group(&reply_group(item)) {
+            self.reveal_agent_cursor();
+        }
+        let inbox = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = inbox.update(cx, |inbox, cx| {
+                if inbox.session.agent_focused
+                    && inbox.session.overlay == crate::model::Overlay::None
+                    && inbox.session.agent_panel.cursor == Some(Cursor::Item(item))
+                {
+                    inbox.focus_agent_link(item, back, window, cx);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    pub(super) fn focus_agent_reply(&mut self, item: usize) {
+        self.click_agent_item(item);
+        self.agent.revealed = self.session.agent_panel.cursor;
+    }
+
+    fn click_agent_item(&mut self, item: usize) {
+        if self.session.agent_panel.cursor != Some(Cursor::Item(item))
+            || self.agent.selection.visual().is_none()
+        {
+            self.leave_agent_visual();
+        }
+        self.session.agent_focused = true;
+        self.session.agent_panel.click_item(item, Instant::now());
+    }
+
+    fn agent_selection_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let selection = self.agent.selection.clone();
+        let key = super::key_from(&event.keystroke);
+        if key == Some(KeyId::Ctrl('c')) {
+            selection.refresh_block(window);
+            if let Some(text) = selection.text() {
+                self.agent.visual_input = Default::default();
+                self.copy_text(text, "Copied", cx);
+                return true;
+            }
+        }
+        if selection.visual().is_some() && self.reader_visual_key(event, window, cx) {
+            return true;
+        }
+        let start = match key {
+            Some(KeyId::Char('v')) => VisualStart::Char,
+            Some(KeyId::Char('V')) => VisualStart::Line,
+            Some(KeyId::Ctrl('v')) => VisualStart::Block,
+            _ => return false,
+        };
+        let panel = &self.session.agent_panel;
+        let Some(Cursor::Item(item)) = panel.cursor else {
+            return false;
+        };
+        if !matches!(
+            panel.session().and_then(|s| s.items.get(item)),
+            Some(Item::Agent { .. })
+        ) {
+            return false;
+        }
+        self.agent.latest_glide = None;
+        let group = reply_group(item);
+        if selection
+            .group()
+            .is_some_and(|current| current.as_str() != group)
+        {
+            selection.clear();
+        }
+        if !selection.has_group(&group) {
+            self.reveal_agent_cursor();
+        }
+        self.agent.visual_input = Default::default();
+        if selection.start_visual_as(&group, self.agent_viewport(), start) {
+            window.focus(&self.focus);
+            self.reader_selection.clear();
+            if let Some(line) = selection.head_line() {
+                self.reveal_agent_line(line, px(0.));
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn agent_viewport(&self) -> gpui::Bounds<gpui::Pixels> {
+        self.agent.list.viewport_bounds()
+    }
+
+    pub(super) fn reveal_agent_line(&self, line: gpui::Bounds<gpui::Pixels>, moved: gpui::Pixels) {
+        let list = &self.agent.list;
+        let view = list.viewport_bounds();
+        let margin = px(24.).min(view.size.height / 4.);
+        let minimum = line.bottom() - view.bottom() + margin;
+        let maximum = line.top() - view.top() - margin;
+        let delta = moved.max(minimum).min(maximum.max(minimum));
+        if delta != px(0.) {
+            let max = list.max_offset_for_scrollbar().height;
+            let drawn = (-list.scroll_px_offset_for_scrollbar().y).min(max);
+            let destination = (drawn + delta).clamp(px(0.), max);
+            list.set_offset_from_scrollbar(gpui::point(px(0.), -destination));
         }
     }
 
@@ -563,7 +714,17 @@ impl Inbox {
         }
     }
 
+    fn leave_agent_visual(&mut self) {
+        self.agent.selection.cancel_visual_request();
+        self.agent.selection.take_visual_reveal();
+        if self.agent.selection.visual().is_some() {
+            self.agent.selection.leave_visual();
+        }
+        self.agent.visual_input = Default::default();
+    }
+
     fn latest_agent_reply(&mut self) {
+        self.leave_agent_visual();
         self.session.agent_panel.latest(Instant::now());
         self.agent.revealed = self.session.agent_panel.cursor;
         let list = &self.agent.list;
@@ -1207,6 +1368,9 @@ impl Inbox {
         {
             self.agent.mode_picker = None;
         }
+        if !arrangement.panel_visible() || !self.session.agent_focused {
+            self.leave_agent_visual();
+        }
         if !arrangement.panel_visible() && !closing && !leaving_pair {
             self.agent.latest_glide = None;
             return None;
@@ -1282,6 +1446,7 @@ impl Inbox {
             self.agent.list.reset(len);
             self.agent.new_below = false;
             self.agent.latest_glide = None;
+            self.agent.selection.clear();
             self.agent.docs.borrow_mut().clear();
             self.agent.items = Rc::new(session.items.iter().cloned().map(Rc::new).collect());
         }
@@ -1304,6 +1469,11 @@ impl Inbox {
         }
         self.advance_agent_glide(self.frame_now);
         self.sync_list();
+        if self.agent.selection.take_visual_reveal()
+            && let Some(line) = self.agent.selection.head_line()
+        {
+            self.reveal_agent_line(line, px(0.));
+        }
         // Wherever the cursor was placed from (opening on a waiting card
         // included), it's on screen before anything can arm: revealed
         // against the list just synced.
@@ -1359,7 +1529,17 @@ impl Inbox {
                     )
                 })
                 .flex_1()
-                .min_h_0();
+                .min_h_0()
+                .into_any_element();
+                let transcript = SelectionScope::new(
+                    self.agent.selection.clone(),
+                    transcript,
+                    (self.frame_now, self.motion.motion),
+                    super::reader_selection_color(&self.theme),
+                    None,
+                )
+                .head_color(super::reader_selection_head_color(&self.theme))
+                .into_any_element();
                 div()
                     .relative()
                     .flex()
@@ -1841,6 +2021,14 @@ impl Inbox {
     }
 }
 
+fn reply_group(item: usize) -> String {
+    format!("\0agent-reply-{item}")
+}
+
+pub(super) fn reply_group_item(group: &str) -> Option<usize> {
+    group.strip_prefix("\0agent-reply-")?.parse().ok()
+}
+
 fn header_button(
     theme: &Theme,
     id: &'static str,
@@ -1986,7 +2174,6 @@ fn render_item(
             }
             let markers =
                 crate::render::ListMarkerFont::new(window, style, theme.mono_family.as_deref());
-            // As compose paints markdown: the reading column, no live links.
             let column = crate::render::BlockColumn::reading(
                 (measure, 0.0),
                 (measure, 0.0, measure),
@@ -2001,7 +2188,7 @@ fn render_item(
                     // Agent output never loads anything remote.
                     false,
                     &crate::render::ImageGallery::default(),
-                    crate::render::BlockColumns::from(column).with_links(false),
+                    column,
                     8.0,
                     &markers,
                 ),
@@ -2059,6 +2246,12 @@ fn render_item(
         Item::Notice(notice) => notice_line(theme, notice, label),
         Item::Access => access_rows(theme, Some(ix), cursor, grant, label, entity),
     };
+    let body = with_cursor_bar(theme, on, body).into_any_element();
+    let body = if matches!(item, Item::Agent { .. }) {
+        crate::render::selection_group(reply_group(ix), body).into_any_element()
+    } else {
+        body
+    };
     let entity = entity.clone();
     div()
         .id(("agent-item", ix))
@@ -2067,12 +2260,11 @@ fn render_item(
         .when(ix + 1 == items.len(), |item| item.pb(px(PAD_PX)))
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             entity.update(cx, |inbox, cx| {
-                inbox.session.agent_focused = true;
-                inbox.session.agent_panel.click_item(ix, Instant::now());
+                inbox.click_agent_item(ix);
                 cx.notify();
             });
         })
-        .child(with_cursor_bar(theme, on, body))
+        .child(body)
         .into_any_element()
 }
 
@@ -2900,6 +3092,7 @@ fn prompt_area(
                 .cursor_text()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     click.update(cx, |inbox, cx| {
+                        inbox.leave_agent_visual();
                         inbox.session.agent_focused = true;
                         inbox.session.agent_panel.focus_prompt_insert();
                         cx.notify();
@@ -2997,6 +3190,211 @@ mod tests {
         pin_bottom(&list);
         splice_transcript(&list, 3..5, 3);
         assert!(at_bottom(&list));
+    }
+
+    #[test]
+    fn reply_visual_yank_and_tab_stay_in_the_focused_reply() {
+        let (mut app, inbox) = crate::view::tests::pending_inbox();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        let now = Instant::now();
+        let (thread, messages) = inbox
+            .update(&mut app, |inbox, window, cx| {
+                let account = inbox.account_id.as_str().to_owned();
+                let mut session = Session::new(account.clone(), "qa".into(), "QA".into(), never_fell, now);
+                session.state = HostState::Ready;
+                for (turn, text) in [
+                    (1, "Alpha bravo [one](https://example.test/one) [two](https://example.test/two)"),
+                    (2, "[later](https://example.test/later)"),
+                ] {
+                    let turn = fell_agent::TurnId(turn);
+                    session.apply(HostEvent::TurnStarted { turn }, now);
+                    session.apply(HostEvent::MessageChunk { turn, text: text.into() }, now);
+                }
+                let panel = &mut inbox.session.agent_panel;
+                panel.account = account;
+                panel.open = true;
+                panel.begin_session(session, now);
+                panel.cursor = Some(Cursor::Item(0));
+                inbox.session.agent_focused = true;
+                inbox.session.agent_full = true;
+                window.focus(&inbox.focus);
+                cx.notify();
+                (inbox.session.cursor_id.clone(), inbox.session.messages.clone())
+            })
+            .unwrap();
+        let draw = |app: &mut gpui::TestAppContext| {
+            handle
+                .update(app, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        };
+        draw(&mut app);
+        app.simulate_keystrokes(handle, "v e y");
+        assert_eq!(
+            app.read_from_clipboard().and_then(|item| item.text()),
+            Some("Alpha".into())
+        );
+
+        let tab = |app: &mut gpui::TestAppContext, key| {
+            draw(app);
+            app.simulate_keystrokes(handle, key);
+            inbox
+                .update(app, |inbox, window, cx| {
+                    let focus = window.focused(cx).unwrap();
+                    assert_eq!(inbox.agent_link_item(&focus), Some(0));
+                    focus
+                })
+                .unwrap()
+        };
+        let first = tab(&mut app, "tab");
+        let second = tab(&mut app, "tab");
+        assert_ne!(first, second);
+        assert_eq!(tab(&mut app, "tab"), first);
+        assert_eq!(tab(&mut app, "shift-tab"), second);
+
+        app.simulate_keystrokes(handle, "j");
+        draw(&mut app);
+        app.simulate_keystrokes(handle, "v g v e y");
+        assert_eq!(
+            app.read_from_clipboard().and_then(|item| item.text()),
+            Some("later".into()),
+            "gv stayed in the new reply"
+        );
+
+        app.simulate_keystrokes(handle, "v 3 f");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.agent.selection.visual().is_some());
+                inbox.click_agent_item(0);
+                assert_eq!(inbox.session.agent_panel.cursor, Some(Cursor::Item(0)));
+                assert_eq!(inbox.agent.selection.visual(), None);
+                assert_eq!(inbox.agent.visual_input.count, 0);
+                assert_eq!(inbox.agent.visual_input.pending.label(), "");
+            })
+            .unwrap();
+        draw(&mut app);
+
+        for item in [0, 1] {
+            app.simulate_keystrokes(handle, "v 3 f");
+            inbox
+                .update(&mut app, |inbox, _, _| {
+                    assert_eq!(inbox.focused_visual_status().1.count, 3);
+                    // Mouse-up in the selection renderer precedes the link click.
+                    inbox.agent.selection.end_visual();
+                    assert_eq!(inbox.focused_visual_status(), (None, Default::default()));
+                    inbox.focus_agent_reply(item);
+                    assert_eq!(inbox.session.agent_panel.cursor, Some(Cursor::Item(item)));
+                    assert_eq!(inbox.agent.selection.visual(), None);
+                    assert_eq!(inbox.agent.visual_input, Default::default());
+                })
+                .unwrap();
+            draw(&mut app);
+        }
+
+        app.simulate_keystrokes(handle, "v 3 f");
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                assert!(inbox.agent.selection.visual().is_some());
+                inbox
+                    .session
+                    .agent_panel
+                    .session_mut()
+                    .unwrap()
+                    .modes
+                    .push(fell_agent::Mode {
+                        id: fell_agent::ModeId("default".into()),
+                        name: "Default".into(),
+                        description: None,
+                    });
+                inbox.open_agent_mode_picker(cx);
+                assert!(inbox.agent.mode_picker.is_some());
+                assert_eq!(inbox.agent.selection.visual(), None);
+                assert_eq!(inbox.agent.visual_input.count, 0);
+                assert_eq!(inbox.agent.visual_input.pending.label(), "");
+                inbox.open_agent_mode_picker(cx);
+            })
+            .unwrap();
+        draw(&mut app);
+
+        app.simulate_keystrokes(handle, "v 3 f");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert_eq!(inbox.agent.visual_input.count, 3);
+                assert_eq!(inbox.agent.visual_input.pending.label(), "f");
+                inbox.latest_agent_reply();
+                assert_eq!(inbox.agent.selection.visual(), None);
+                assert_eq!(inbox.agent.visual_input.count, 0);
+                assert_eq!(inbox.agent.visual_input.pending.label(), "");
+            })
+            .unwrap();
+        draw(&mut app);
+        app.simulate_keystrokes(handle, "v 3 f");
+
+        app.simulate_window_resize(handle, gpui::size(px(1800.), px(900.)));
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                inbox.session.agent_focused = false;
+                inbox.session.agent_full = false;
+                inbox.session.pane = crate::present::Pane::Conversation;
+                inbox.session.cursor_id.clone_from(&thread);
+                inbox.open_thread = thread;
+                inbox.session.set_messages(messages);
+                let message = inbox.session.messages.last_mut().unwrap();
+                message.expanded = true;
+                message.body_state = fell_core::BodyState::Stored;
+                message.reader_parts = fell_core::ReaderParts::Ready;
+                message.rich = crate::view::Rich::Plain;
+                message.body = crate::text_render::render_stored_body(
+                    Some("https://example.test/mail"),
+                    "",
+                    "",
+                );
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                window.focus(&inbox.focus);
+                cx.notify();
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.agent.selection.has_group(&reply_group(0)));
+                assert_eq!(inbox.agent.selection.visual(), None);
+                assert_eq!(inbox.agent.visual_input.count, 0);
+                assert_eq!(inbox.agent.visual_input.pending.label(), "");
+            })
+            .unwrap();
+        app.simulate_keystrokes(handle, "tab tab shift-tab y");
+        assert_eq!(
+            app.read_from_clipboard().and_then(|item| item.text()),
+            Some("https://example.test/mail".into()),
+            "reader Tab skipped the agent reply's links"
+        );
+
+        inbox
+            .update(&mut app, |inbox, window, _| window.focus(&inbox.focus))
+            .unwrap();
+        draw(&mut app);
+        app.simulate_keystrokes(handle, "v 4 f");
+        let reader_input = inbox
+            .update(&mut app, |inbox, _, cx| {
+                let (label, input) = inbox.focused_visual_status();
+                assert!(label.is_some());
+                assert_eq!(input.count, 4);
+                assert_eq!(input.pending.label(), "f");
+                inbox.click_agent_item(0);
+                inbox.latest_agent_reply();
+                cx.notify();
+                input
+            })
+            .unwrap();
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.reader_selection.visual().is_some());
+                assert_eq!(inbox.focused_visual_status(), (None, Default::default()));
+                inbox.session.agent_focused = false;
+                assert_eq!(inbox.focused_visual_status().1, reader_input);
+            })
+            .unwrap();
     }
 
     /// `Ctrl-c` with text selected copies it, even with the keyboard in the

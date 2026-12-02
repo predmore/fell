@@ -2481,13 +2481,23 @@ fn queue_placed_expunge(
 }
 
 /// If undo queued a reverse of row `id`, drop both: `id` never reached the
-/// server. Returns whether there was one.
+/// server. An explicit Bridge label removal without a recorded copy can
+/// still have an unseen copy on the server. Keep its unconfirmed notice. Returns whether a row was retired.
 fn retire_reversed(conn: &Connection, account_id: &AccountId, id: i64, now: i64) -> Result<bool> {
     let reverses = conn.execute(
-        "UPDATE server_outbox
-         SET state = 'dropped', error = 'undone; the server did not move it', settled_unix = ?3
+        "UPDATE server_outbox AS reverse
+         SET state = 'dropped', error = 'undone; the server did not move it', settled_unix = ?3,
+             notice_reason = CASE WHEN reverse.kind = 'bridge_label'
+                  AND reverse.action_id IS NOT NULL AND reverse.flag_value = 0 AND reverse.uid IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM server_outbox bound
+                      WHERE bound.account_id = reverse.account_id AND bound.generation = reverse.generation
+                        AND bound.action_id = reverse.action_id AND bound.message_id = reverse.message_id
+                        AND bound.kind = 'bridge_label' AND bound.target_folder = reverse.target_folder
+                        AND bound.flag_value = 0 AND bound.uid IS NOT NULL
+                  ) THEN ?4 ELSE reverse.notice_reason END
          WHERE account_id = ?1 AND reverses = ?2 AND state = 'pending'",
-        params![account_id.as_str(), id, now],
+        params![account_id.as_str(), id, now, DropReason::NotFound.code()],
     )?;
     if reverses == 0 {
         return Ok(false);
