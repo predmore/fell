@@ -1197,6 +1197,7 @@ impl Inbox {
         let leaving_pair = self.leaving_pair(now);
         if !self.session.agent_focused
             || !self.session.agent_panel.open
+            || self.session.overlay != crate::model::Overlay::None
             || self.mode_picker_session().is_none()
         {
             self.agent.mode_picker = None;
@@ -1314,6 +1315,7 @@ impl Inbox {
         let measure = crate::render::reading_measure(theme.ui_px).min(content);
         let header = self.panel_header(theme, width, window, cx);
         let mode_picker = self.agent_mode_picker(theme, cx);
+        let show_transcript = mode_picker.is_none();
         let grant = self.agent_grant().unwrap_or(AgentGrant::DISABLED);
         let body: AnyElement = match panel.session() {
             None => harness_list(theme, &self.agent.choices, cursor, &entity).into_any_element(),
@@ -1508,7 +1510,7 @@ impl Inbox {
                     )
                     .child(header)
                     .children(mode_picker)
-                    .when(panel.grants_open, |column| {
+                    .when(show_transcript && panel.grants_open, |column| {
                         column.child(access_rows(
                             theme,
                             None,
@@ -1524,10 +1526,13 @@ impl Inbox {
                     })
                     // With no prompt below to anchor it, a state card sits at
                     // the top, where the harness list it came from was.
-                    .children(top_card)
-                    .child(body)
-                    .children(bottom_card)
-                    .children(prompt),
+                    .when(show_transcript, |column| {
+                        column
+                            .children(top_card)
+                            .child(body)
+                            .children(bottom_card)
+                            .children(prompt)
+                    }),
             )
             .into_any_element();
         if !alone {
