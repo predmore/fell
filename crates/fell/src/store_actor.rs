@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use fell_core::{Store, diagnostic};
+use fell_agent::MailCitation;
+use fell_core::{AccountId, ListKey, MessageId, Result as CoreResult, Store, ThreadId, diagnostic};
 use futures::channel::{mpsc::UnboundedSender, oneshot};
 
 use crate::worker::{Restart, Worker, WorkerEvent};
@@ -183,11 +184,92 @@ impl StoreClient {
         &self,
         job: impl FnOnce(&Store) -> R + Send + 'static,
     ) -> oneshot::Receiver<R> {
+        send(self.background_lane(), job, None)
+    }
+
+    fn background_lane(&self) -> &mpsc::Sender<Job> {
         if self.background_state.ready.load(Ordering::Acquire) {
-            send(&self.background, job, None)
+            &self.background
         } else {
-            send(&self.interactive, job, None)
+            &self.interactive
         }
+    }
+
+    /// Resolve IDs only in the account that offered them.
+    pub(crate) fn resolve_mail_citations(
+        &self,
+        account: AccountId,
+        citations: Vec<MailCitation>,
+    ) -> oneshot::Receiver<CoreResult<Vec<(MailCitation, ThreadId)>>> {
+        send(
+            self.background_lane(),
+            move |store| {
+                let mut resolved = Vec::new();
+                for citation in citations {
+                    let target = match &citation {
+                        MailCitation::Message(id) => {
+                            store.thread_for_message(&account, &MessageId(id.clone()))?
+                        }
+                        MailCitation::Thread(id) => {
+                            let thread = ThreadId(id.clone());
+                            store.has_thread(&account, &thread)?.then_some(thread)
+                        }
+                    };
+                    if let Some(thread) = target {
+                        resolved.push((citation, thread));
+                    }
+                }
+                Ok(resolved)
+            },
+            None,
+        )
+    }
+
+    pub(crate) fn locate_cited_thread(
+        &self,
+        account: AccountId,
+        thread: ThreadId,
+        preferred_folder: String,
+    ) -> oneshot::Receiver<CoreResult<Option<(String, ListKey)>>> {
+        send(
+            &self.interactive,
+            move |store| {
+                if let Some(key) = store.folder_key_of(&account, &preferred_folder, &thread)? {
+                    return Ok(Some((preferred_folder, key)));
+                }
+                for folder in store.folder_names(&account)? {
+                    if let Some(key) = store.folder_key_of(&account, &folder, &thread)? {
+                        return Ok(Some((folder, key)));
+                    }
+                }
+                Ok(None)
+            },
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_citation_mail(&self) -> oneshot::Receiver<CoreResult<MessageId>> {
+        send(
+            &self.interactive,
+            |store| {
+                let account = crate::fixtures::fixture_account();
+                store.upsert_account(&account)?;
+                crate::fixtures::seed_if_empty(store, &account)?;
+                let mut other = account.clone();
+                other.id = AccountId("other".into());
+                store.upsert_account(&other)?;
+                let threads = store.list_threads(&account.id)?;
+                let mut message = store
+                    .thread_messages(&account.id, &threads[0].thread_id)?
+                    .remove(0);
+                message.account_id = other.id;
+                message.headers.message_id = MessageId("only-other@x".into());
+                store.upsert_message(&message)?;
+                Ok(message.headers.message_id)
+            },
+            None,
+        )
     }
 
     /// Run full queries on the background lane once it is ready. Use the

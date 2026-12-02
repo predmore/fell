@@ -41,6 +41,10 @@ on Linux or prefix that command with `fell-dev` on macOS.
 account. Its text uses the same untrusted-content envelope as thread reads,
 and its serialized reply uses the same 256 KiB limit.
 
+The agent panel offers mail citations only from successful, verified Fell tool
+results. It checks each ID in the session's account and checks it again on
+activation. A citation opens local mail through the reader.
+
 ## Audit follow-ups
 
 - Envelope mailbox metadata and action text while preserving identifiers

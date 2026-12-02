@@ -3828,6 +3828,7 @@ impl Inbox {
                     inbox.land_on_reader();
                 }
                 inbox.mark_open(id, latest_note);
+                inbox.reveal_agent_citation();
                 if empty_open {
                     // This read has finished. Keep its subject while the
                     // folder confirms whether the row still belongs here.
