@@ -702,10 +702,10 @@ mod tests {
 
     fn index(dims: usize) -> VectorIndex {
         VectorIndex {
-            id: EmbedderId {
+            source: VectorSource::Legacy(EmbedderId {
                 model: "t",
                 version: "1",
-            },
+            }),
             dims,
             seen: 0,
             codes: Vec::new(),
