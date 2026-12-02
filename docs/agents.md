@@ -174,7 +174,8 @@ Reply drafting names the thread and the message the draft replies to in the
 task's inputs. The harness reads that thread through the scoped
 `get_thread_context` tool. Rewrite and Continue need the live text, including
 unsaved typing. Fell puts the exact text for those tasks in a bounded
-`untrusted_email_content` envelope in the prompt.
+`untrusted_email_content` envelope in the prompt. JSON strings escape Unicode
+line and paragraph separators so the envelope stays on one prompt line.
 
 The task returns a JSON object with one `body` string. Fell checks it and
 applies it as an unreviewed edit to the same open Compose revision. The edit
