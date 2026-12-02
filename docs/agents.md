@@ -160,6 +160,11 @@ update. The runner closes the session when the task finishes, times out or is
 cancelled. If the cleanup wait expires, the task returns an error and the
 worker continues cleanup.
 
+Fell starts up to two headless tasks at a time and runs one per account.
+Waiting tasks start in the order they arrive. Their time limit includes the
+wait, and they can be cancelled before launch. A running task holds its slot
+through cleanup.
+
 The runner accepts a single JSON value in the harness's answer. It checks the
 byte limit and validates against the schema before and after removing control
 characters and invisible formatting. Newlines and tabs stay in text fields.

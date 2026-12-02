@@ -403,13 +403,14 @@ impl AcpHost {
                 store: session.store,
             }),
         };
-        Self::start_session(launch, setup, SessionMode::Panel)
+        Self::start_session(launch, setup, SessionMode::Panel, None)
     }
 
     fn start_session(
         launch: LaunchSpec,
         setup: SessionSetup,
         mode: SessionMode,
+        task_slot: Option<Arc<ai::TaskSlot>>,
     ) -> Result<(Self, HostEvents), HostError> {
         let (commands, command_rx) = async_mpsc::unbounded();
         let (events, event_rx) = events::channel();
@@ -434,6 +435,8 @@ impl AcpHost {
         thread::Builder::new()
             .name("fell-agent-acp".into())
             .spawn(move || {
+                // A headless task keeps its slot until the worker finishes cleanup.
+                let _task_slot = task_slot;
                 let mut commands = acp::Commands::new(command_rx);
                 async_io::block_on(async {
                     if let Err(error) = process::run(
