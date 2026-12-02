@@ -6289,7 +6289,8 @@ fn server_draft_rescan_keeps_the_floor_after_an_interrupted_mailbox_walk() {
 #[test]
 fn server_draft_cleanup_never_targets_a_header_match_after_uidvalidity_reset() {
     let dir = tempfile::tempdir().unwrap();
-    let fx = draft_fixture(Store::open(dir.path().join("mail.db")).unwrap());
+    let path = dir.path().join("mail.db");
+    let fx = draft_fixture(Store::open(&path).unwrap());
     let hub = draft_hub(&dir.path().join("drafts"), &fx);
     queue_draft_body(&hub, "Original");
     assert_eq!(fx.replay().sent, 1);
@@ -6316,6 +6317,16 @@ fn server_draft_cleanup_never_targets_a_header_match_after_uidvalidity_reset() {
         !fx.commands()
             .iter()
             .any(|line| { line.contains(" UID STORE ") || line.contains(" UID EXPUNGE ") })
+    );
+    let status = fx.store.write_back_status(&fx.account.id, true).unwrap();
+    assert_eq!(status.notices.len(), 1);
+    assert_eq!(status.notices[0].1, report.dropped[0]);
+    drop(hub);
+    drop(fx.store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.write_back_status(&fx.account.id, true).unwrap(),
+        status
     );
 }
 
