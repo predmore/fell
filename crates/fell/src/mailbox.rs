@@ -448,10 +448,9 @@ pub(crate) fn stage_connection_config(
         }
         config.write_back =
             Store::stored_write_back(&mailbox, &config.id).map_err(|err| err.to_string())?;
-        config.write_back_explicitly_disabled = !config.write_back
-            && Store::kept_connection(&mailbox, &config.id)
-                .map_err(|err| err.to_string())?
-                .write_back_explicitly_disabled;
+        // Older snapshots omitted an explicit false. Reconnect retains
+        // the stored preference even if the account default changes.
+        config.write_back_explicitly_disabled = !config.write_back;
     } else if let Some(email) = different_owner {
         if save != AccountSave::ReplaceMailbox {
             return Err(AccountFileError::MailboxAddressConflict {
@@ -1101,6 +1100,42 @@ mod tests {
             assert_eq!(saved.write_back, enabled);
             assert_eq!(saved.write_back_explicitly_disabled, !enabled);
         }
+    }
+
+    #[test]
+    fn reconnect_serializes_a_legacy_kept_mailboxs_disabled_write_back() {
+        let Some(_root) = fell_core::test_support::in_isolated_process() else {
+            return;
+        };
+        let registry = Registry::resolve().unwrap();
+        let mut config = AccountConfig::bridge(
+            "mail@example.test",
+            "fixture",
+            fell_core::PasswordSource::Inline("fixture".into()),
+        );
+        stage_account_config(&mut config, AccountSave::New)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let base = store_path().unwrap();
+        let db = registry.configured_store_path(&base, &config).unwrap();
+        let store = open_at(&db).unwrap();
+        store.configure_connection(&config).unwrap();
+        registry.remove(&base, &config.id, false).unwrap();
+
+        let kept = Store::kept_connection(&db, &config.id).unwrap();
+        assert!(!kept.render().contains("write_back"));
+        assert!(!Store::stored_write_back(&db, &config.id).unwrap());
+
+        let mut reconnect = registry.reconnect_config(&base, &config.id).unwrap();
+        stage_account_config(&mut reconnect, AccountSave::Reconnect)
+            .unwrap()
+            .publish()
+            .unwrap();
+
+        let saved = fs::read_to_string(registry.path(&config.id).unwrap()).unwrap();
+        assert!(saved.lines().any(|line| line == "write_back = false"));
+        assert!(!store.write_back(&config.account().id).unwrap());
     }
 
     #[test]

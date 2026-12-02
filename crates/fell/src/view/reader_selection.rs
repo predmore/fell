@@ -3,8 +3,8 @@
 //! selection itself lives in [`crate::render::ReaderSelection`].
 
 use gpui::{
-    ClipboardItem, Context, KeyDownEvent, MouseButton, Window, anchored, deferred, div, prelude::*,
-    px, rgb,
+    ClipboardItem, Context, DispatchPhase, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Window, anchored, deferred, div, prelude::*, px, rgb,
 };
 
 use super::{Inbox, Overlay, Pane, key_from};
@@ -22,6 +22,40 @@ const MAX_VISUAL_PAGES: usize = 50;
 
 /// Pixels the menu rises through as it fades in.
 const MENU_RISE_PX: f32 = 3.;
+
+/// Observe the pointer before the reader and overlays handle it.
+pub(super) fn trace_pointer(
+    reader_focused: bool,
+    reader_visible: bool,
+    overlay: bool,
+) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    eprintln!(
+                        "fell-selection window down position={:?} clicks={} shift={} first_mouse={} active={} reader_focused={reader_focused} reader_visible={reader_visible} overlay={overlay}",
+                        event.position, event.click_count, event.modifiers.shift, event.first_mouse,
+                        window.is_window_active(),
+                    );
+                }
+            });
+            window.on_mouse_event(|event: &MouseMoveEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture && event.pressed_button == Some(MouseButton::Left) {
+                    eprintln!("fell-selection window drag position={:?}", event.position);
+                }
+            });
+            window.on_mouse_event(|event: &MouseUpEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    eprintln!("fell-selection window up position={:?}", event.position);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
 
 impl Inbox {
     /// Copy and `Esc` while text is selected in the reader. Returns whether
@@ -84,7 +118,11 @@ impl Inbox {
 
     /// Put the selected text on the clipboard and the primary selection.
     pub(super) fn copy_reader_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        self.copy_selection(&self.reader_selection.clone(), cx)
+        let copied = self.copy_selection(&self.reader_selection.clone(), cx);
+        if crate::render::selection_trace_enabled() {
+            eprintln!("fell-selection reader copy has_text={copied}");
+        }
+        copied
     }
 
     fn copy_selection(

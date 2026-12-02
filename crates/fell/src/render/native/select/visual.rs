@@ -42,13 +42,46 @@ pub(super) struct Visual {
     /// With `goal_x`, the screen line within its source line `j` and `k`
     /// keep: together, Vim's column on a line that wraps.
     pub goal_row: Option<usize>,
+    /// The character that set both coordinates of the source-line goal.
+    source_origin: Option<SourceGoal>,
     /// After `$`, `j` and `k` keep to the ends of lines.
     pub line_end: bool,
-    /// The head's element when the goal was last taken or kept: its left
-    /// edge, its width and its screen lines. Once the reader rewraps or
-    /// moves it (a resized window or pane split), the goal is taken again
-    /// from the head (#577).
-    goal_from: Option<(super::LeafId, Pixels, Pixels, usize)>,
+    /// Geometry of the head's element at the end of the last vertical move.
+    goal_from: Option<GoalLayout>,
+}
+
+/// The geometry that makes a saved screen column meaningful.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GoalLayout {
+    leaf: LeafId,
+    left: Pixels,
+    width: Pixels,
+    rows: usize,
+}
+
+impl GoalLayout {
+    fn of(leaf: &Leaf) -> Self {
+        Self {
+            leaf: leaf.id,
+            left: leaf.bounds.left(),
+            width: leaf.bounds.size.width,
+            rows: leaf.line_count(),
+        }
+    }
+}
+
+/// The original character can recover a source goal after the reader rewraps,
+/// even when the head is currently clamped to a shorter line.
+#[derive(Clone, Copy, Debug)]
+struct SourceGoal {
+    layout: GoalLayout,
+    offset: usize,
+    edges: Option<CornerEdges>,
+}
+
+fn source_screen_row(leaf: &Leaf, offset: usize) -> usize {
+    let start = leaf.source_line(offset).start;
+    leaf.line_of(offset).0 - leaf.line_of(start).0
 }
 
 enum HeadColumn {
@@ -64,6 +97,7 @@ impl Visual {
             goal_x: None,
             goal_edges: None,
             goal_row: None,
+            source_origin: None,
             line_end: false,
             goal_from: None,
         }
@@ -1541,15 +1575,17 @@ impl State {
     /// The column and the screen line within its source line that `j` and
     /// `k` keep: set by the first of a run of them from the head.
     fn source_goal(&mut self, at: usize, offset: usize, window: &Window) -> (usize, Pixels) {
-        let goal = self.goal_x(at, offset, window);
+        let (goal, origin) = self.column_goal(at, offset, window);
         if let Some(row) = self.visual.and_then(|visual| visual.goal_row) {
             return (row, goal);
         }
         let leaf = &self.leaves[at];
-        let start = leaf.source_line(offset).start;
-        let row = leaf.line_of(offset).0 - leaf.line_of(start).0;
+        let row = source_screen_row(leaf, offset);
         if let Some(visual) = self.visual.as_mut() {
             visual.goal_row = Some(row);
+            // An x carried in from a screen motion may come from a different
+            // character, especially when the head is on a short line.
+            visual.source_origin = origin;
         }
         (row, goal)
     }
@@ -1644,22 +1680,40 @@ impl State {
     /// The column `j`, `k` and paging keep: set by the first of a run of
     /// them from the head's glyph.
     pub(super) fn goal_x(&mut self, at: usize, offset: usize, window: &Window) -> Pixels {
-        self.forget_stale_goal();
+        self.column_goal(at, offset, window).0
+    }
+
+    fn column_goal(
+        &mut self,
+        at: usize,
+        offset: usize,
+        window: &Window,
+    ) -> (Pixels, Option<SourceGoal>) {
+        self.refresh_goal(window);
         match self.visual.and_then(|visual| visual.goal_x) {
-            Some(goal) => goal,
+            Some(goal) => (goal, None),
             None => {
                 let saved = self
                     .current
                     .as_ref()
                     .and_then(|selection| selection.block_edges[1]);
-                let edges = CornerEdges::at(&self.leaves[at], offset, saved, window);
+                let leaf = &self.leaves[at];
+                let layout = GoalLayout::of(leaf);
+                let edges = CornerEdges::at(leaf, offset, saved, window);
                 let x = edges.center();
                 if let Some(visual) = self.visual.as_mut() {
                     visual.goal_x = Some(x);
                     visual.goal_edges = saved.map(|_| edges);
+                    visual.goal_from = Some(layout);
                 }
-                self.keep_goal_from(at);
-                x
+                (
+                    x,
+                    Some(SourceGoal {
+                        layout,
+                        offset,
+                        edges: saved,
+                    }),
+                )
             }
         }
     }
@@ -1667,41 +1721,44 @@ impl State {
     /// The head's element as `j` and `k` leave it, with the goal they keep:
     /// the next one checks it is still laid out the same.
     fn keep_goal_from(&mut self, at: usize) {
-        let leaf = &self.leaves[at];
-        let from = (
-            leaf.id,
-            leaf.bounds.left(),
-            leaf.bounds.size.width,
-            leaf.line_count(),
-        );
         if let Some(visual) = self.visual.as_mut() {
-            visual.goal_from = Some(from);
+            visual.goal_from = Some(GoalLayout::of(&self.leaves[at]));
         }
     }
 
-    /// Drop a kept column once the head's element has been rewrapped or
-    /// moved since the last `j` or `k`: its x and screen row no longer mean
-    /// the same place. An element no longer drawn keeps the goal, as
-    /// nothing says it changed.
-    fn forget_stale_goal(&mut self) {
-        let Some(visual) = self.visual.as_mut() else {
+    /// Refresh both coordinates from the saved character after a rewrap.
+    /// A screen-line motion, or an origin no longer drawn, retakes the
+    /// column from the head when its old geometry changes.
+    fn refresh_goal(&mut self, window: &Window) {
+        let Some(visual) = self
+            .visual
+            .as_mut()
+            .filter(|visual| visual.goal_x.is_some())
+        else {
             return;
         };
-        let Some((id, left, width, lines)) = visual.goal_from else {
-            return;
-        };
-        let Some(leaf) = self.index.get(&id).map(|&at| &self.leaves[at]) else {
-            return;
-        };
-        if (
-            leaf.bounds.left(),
-            leaf.bounds.size.width,
-            leaf.line_count(),
-        ) != (left, width, lines)
+        let leaf_of = |layout: GoalLayout| self.index.get(&layout.leaf).map(|&at| &self.leaves[at]);
+        let head_changed = visual.goal_from.is_some_and(|layout| {
+            leaf_of(layout).is_some_and(|leaf| GoalLayout::of(leaf) != layout)
+        });
+        if let Some(origin) = visual
+            .source_origin
+            .as_mut()
+            .filter(|_| visual.goal_row.is_some())
+            && let Some(leaf) = leaf_of(origin.layout)
         {
+            let layout = GoalLayout::of(leaf);
+            if head_changed || origin.layout != layout {
+                let offset = floor_char(&leaf.text, origin.offset.min(leaf.text.len()));
+                let edges = CornerEdges::at(leaf, offset, origin.edges, window);
+                visual.goal_x = Some(edges.center());
+                visual.goal_edges = origin.edges.map(|_| edges);
+                visual.goal_row = Some(source_screen_row(leaf, offset));
+                origin.layout = layout;
+            }
+        } else if head_changed {
             visual.goal_x = None;
             visual.goal_row = None;
-            visual.goal_from = None;
         }
     }
 
