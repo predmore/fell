@@ -584,6 +584,88 @@ fn operators_filter_the_semantic_side() {
 }
 
 #[test]
+fn triage_operators_use_only_the_current_classification_in_both_modes() {
+    use crate::triage_suggestions::{TriageCategory, TriageClassification, TriagePriority};
+    let _reset = EmbedderReset;
+    testing_embedder(Some(concepts));
+    let store = Store::open_in_memory().unwrap();
+    let mut messages = corpus_mail();
+    for message in &mut messages {
+        message.unread = true;
+    }
+    fill(&store, &messages);
+    index_with(&store, &Concepts);
+
+    let classify = |id: &str, priority, category, time| {
+        let thread = ThreadId::from_message_id(&MessageId::new(format!("{id}@corpus.test")));
+        let snapshot = store
+            .triage_snapshot(&account_id(), &thread)
+            .unwrap()
+            .unwrap();
+        store
+            .record_triage_classification(
+                &snapshot,
+                TriageClassification {
+                    category,
+                    priority,
+                    needs_reply: true,
+                },
+                "fixture",
+                time,
+            )
+            .unwrap()
+            .unwrap();
+    };
+    classify(
+        "plumber-invoice",
+        TriagePriority::Low,
+        TriageCategory::Work,
+        1,
+    );
+    classify(
+        "plumber-invoice",
+        TriagePriority::Urgent,
+        TriageCategory::Finance,
+        2,
+    );
+    classify("refund", TriagePriority::Urgent, TriageCategory::Finance, 3);
+
+    let mut reply = mail(
+        "reply",
+        "accounting@shoply.test",
+        "Re: Refund",
+        "Acknowledged.",
+        1_800_000_000,
+    );
+    reply.headers.in_reply_to = Some(MessageId::new("refund@corpus.test"));
+    store.upsert_message(&reply).unwrap();
+
+    let filters = "is:needs-reply priority:URGENT category:finance is:unread";
+    assert_eq!(ids(&keyword(&store, filters)), ["plumber-invoice"]);
+    assert_eq!(
+        ids(&keyword(
+            &store,
+            &format!("invoice {filters} from:brightline")
+        )),
+        ["plumber-invoice"],
+    );
+    let semantic = hybrid(&store, &format!("money owed {filters} from:brightline"));
+    assert_eq!(ids(&semantic), ["plumber-invoice"]);
+    assert!(semantic.hits[0].semantic_only);
+    assert!(keyword(&store, "priority:low").hits.is_empty());
+    assert!(keyword(&store, "category:work").hits.is_empty());
+    assert!(
+        keyword(&store, "is:needs-reply priority:urgent priority:low")
+            .hits
+            .is_empty()
+    );
+    assert_eq!(
+        keyword(&store, "category:finanec").did_you_mean.as_deref(),
+        Some("category:finance"),
+    );
+}
+
+#[test]
 fn quoted_replies_do_not_crowd_out_related_threads() {
     let _reset = EmbedderReset;
     testing_embedder(Some(concepts));

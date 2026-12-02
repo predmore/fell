@@ -695,6 +695,77 @@ mod tests {
     }
 
     #[test]
+    fn search_filters_current_triage_classifications_in_both_modes() {
+        use fell_core::triage_suggestions::{TriageCategory, TriageClassification, TriagePriority};
+        let (mut session, thread) = session_with(AgentGrant::enabled(true, false, false), "bot");
+        let snapshot = session
+            .store
+            .triage_snapshot(&session.account_id, &thread)
+            .unwrap()
+            .unwrap();
+        session
+            .store
+            .record_triage_classification(
+                &snapshot,
+                TriageClassification {
+                    category: TriageCategory::Finance,
+                    priority: TriagePriority::Urgent,
+                    needs_reply: true,
+                },
+                "fixture",
+                100,
+            )
+            .unwrap()
+            .unwrap();
+        let unread = message(
+            "a1",
+            "invoice-unclassified@x",
+            "Invoice",
+            "Subject: Payment mentions more invoices",
+            "",
+        );
+        let unclassified = session.store.upsert_message(&unread).unwrap();
+        session.store.testing_index_embeddings(&MoneyWords).unwrap();
+        session
+            .store
+            .testing_search_embedder(Box::new(MoneyWords))
+            .unwrap();
+        init(&mut session);
+        for (mode, text) in [("keyword", "invoice"), ("hybrid", "money owed")] {
+            let query = format!(
+                "{text} from:ada is:unread is:needs-reply priority:urgent category:finance"
+            );
+            let result = tool_json(&call(
+                &mut session,
+                "search",
+                json!({ "query": query, "mode": mode }),
+            ));
+            assert_eq!(result["mode"], mode);
+            let hits = result["hits"].as_array().unwrap();
+            assert_eq!(hits.len(), 1, "{result}");
+            assert_eq!(hits[0]["thread_id"], thread.as_str());
+        }
+        let phrase = tool_json(&call(
+            &mut session,
+            "search",
+            json!({ "query": "please invoice", "mode": "keyword" }),
+        ));
+        assert!(phrase["hits"].as_array().unwrap().is_empty());
+        let header = tool_json(&call(
+            &mut session,
+            "search",
+            json!({ "query": "Subject: Payment", "mode": "keyword" }),
+        ));
+        assert_eq!(header["hits"][0]["thread_id"], unclassified.as_str());
+        let malformed = call(
+            &mut session,
+            "search",
+            json!({ "query": "invoice is:needs-reply before:bad", "mode": "keyword" }),
+        );
+        assert_eq!(malformed["result"]["isError"], true);
+    }
+
+    #[test]
     fn search_mode_hybrid_finds_mail_close_in_meaning() {
         let (mut session, thread) = session_with(AgentGrant::enabled(true, false, false), "bot");
         session

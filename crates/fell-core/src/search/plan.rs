@@ -2,13 +2,13 @@ use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
-use super::{parse_date_bound, scan_query};
+use super::{operator_values, parse_date_bound, scan_query};
 use crate::{Error, Result};
 
 mod dates;
 
 pub(super) const OPERATORS: &[&str] = &[
-    "from", "to", "subject", "in", "label", "has", "is", "before", "after",
+    "from", "to", "subject", "in", "label", "has", "is", "before", "after", "priority", "category",
 ];
 
 /// A query in the same grammar used by keyword, hybrid and MCP search.
@@ -38,6 +38,8 @@ pub enum Operator {
     Is(String),
     Before(String),
     After(String),
+    Priority(String),
+    Category(String),
 }
 
 impl Operator {
@@ -53,6 +55,8 @@ impl Operator {
             "is" => Self::Is(value),
             "before" => Self::Before(value),
             "after" => Self::After(value),
+            "priority" => Self::Priority(value),
+            "category" => Self::Category(value),
             _ => return Err(Error::Search("unknown search operator".into())),
         })
     }
@@ -68,11 +72,13 @@ impl Operator {
             Self::Is(value) => ("is", value),
             Self::Before(value) => ("before", value),
             Self::After(value) => ("after", value),
+            Self::Priority(value) => ("priority", value),
+            Self::Category(value) => ("category", value),
         }
     }
 
     fn validate(&self) -> Result<()> {
-        let (_, value) = self.parts();
+        let (key, value) = self.parts();
         if value.is_empty()
             || value.len() > 512
             || value.trim() != value
@@ -81,15 +87,12 @@ impl Operator {
             return Err(Error::Search("invalid search filter value".into()));
         }
         match self {
-            Self::Has(_)
-                if !["attachment", "suggestions"]
+            Self::Has(_) | Self::Is(_) | Self::Priority(_) | Self::Category(_)
+                if !operator_values(key)
                     .iter()
-                    .any(|flag| value.eq_ignore_ascii_case(flag)) =>
+                    .any(|choice| value.eq_ignore_ascii_case(choice)) =>
             {
-                Err(Error::Search("unknown has: filter".into()))
-            }
-            Self::Is(_) if !value.eq_ignore_ascii_case("unread") => {
-                Err(Error::Search("unknown is: filter".into()))
+                Err(Error::Search(format!("unknown {key}: filter")))
             }
             Self::Before(_) | Self::After(_) => parse_date_bound(value)
                 .map(|_| ())
@@ -172,7 +175,7 @@ mod tests {
 
     #[test]
     fn round_trip_existing_operators_and_free_text() {
-        let input = r#"IN:Archive "from: text" FROM:"Ada ""A""" invoice after:2024-02-29 to:bo@example.test subject:Payment label:work has:suggestions has:attachment is:unread before:2025-01-01"#;
+        let input = r#"IN:Archive "from: text" FROM:"Ada ""A""" invoice after:2024-02-29 to:bo@example.test subject:Payment label:work has:suggestions has:attachment is:unread before:2025-01-01 is:needs-reply priority:urgent category:finance"#;
         let plan: QueryPlan = input.parse().unwrap();
         assert_eq!(plan.text, r#""from: text" invoice"#);
         assert_eq!(plan.filters[1], Operator::From("Ada \"A\"".into()));
@@ -187,6 +190,8 @@ mod tests {
             r#"{"text":"","filters":[{"operator":"before","value":"2025-02-29"}]}"#,
             r#"{"text":"invoice is:unread","filters":[]}"#,
             r#"{"text":"","filters":[{"operator":"is","value":"read"}]}"#,
+            r#"{"text":"","filters":[{"operator":"priority","value":"important"}]}"#,
+            r#"{"text":"","filters":[{"operator":"category","value":"misc"}]}"#,
             r#"{"text":"","filters":[],"instructions":"do something else"}"#,
         ] {
             assert!(

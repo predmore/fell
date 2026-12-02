@@ -18,8 +18,7 @@ use crate::message::{
     encode_addresses, is_short_reply_body,
 };
 use crate::search::{
-    IndexedText, SearchHit, SearchOptions, SearchResults, fts5_phrase, sync_terms,
-    terms_for_indexed,
+    IndexedText, SearchHit, SearchOptions, SearchResults, sync_terms, terms_for_indexed,
 };
 use crate::threading::ThreadId;
 
@@ -2333,25 +2332,8 @@ impl Store {
             });
         }
         let offset = page_offset(cursor)?;
-        let phrase = fts5_phrase(query);
-        let mut stmt = self.conn.prepare(
-            "SELECT m.message_id, m.thread_id, m.subject, m.snippet, m.from_email, m.date_unix
-             FROM messages_fts
-             JOIN messages m
-               ON m.message_id = messages_fts.message_id
-              AND m.account_id = messages_fts.account_id
-             WHERE m.account_id = ?1 AND messages_fts MATCH ?2
-             ORDER BY rank, m.message_id
-             LIMIT ?3 OFFSET ?4",
-        )?;
-        let rows = stmt.query_map(
-            params![account_id.as_str(), phrase, SEARCH_PAGE_SIZE + 1, offset],
-            search_hit_from_row,
-        )?;
-        let mut hits = Vec::new();
-        for row in rows {
-            hits.push(row?);
-        }
+        let mut hits =
+            crate::search::page_hits(&self.conn, account_id, query, SEARCH_PAGE_SIZE + 1, offset)?;
         let next_cursor = if hits.len() as i64 > SEARCH_PAGE_SIZE {
             hits.truncate(SEARCH_PAGE_SIZE as usize);
             Some((offset + SEARCH_PAGE_SIZE).to_string())
@@ -2887,18 +2869,6 @@ impl Store {
 }
 
 const SEARCH_PAGE_SIZE: i64 = 20;
-
-fn search_hit_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
-    Ok(SearchHit {
-        message_id: MessageId(row.get(0)?),
-        thread_id: ThreadId(row.get(1)?),
-        subject: row.get(2)?,
-        snippet: row.get(3)?,
-        sender_email: row.get(4)?,
-        date_unix: row.get(5)?,
-        semantic_only: false,
-    })
-}
 
 fn page_offset(cursor: Option<&str>) -> Result<i64> {
     match cursor.map(str::trim).filter(|value| !value.is_empty()) {

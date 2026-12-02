@@ -220,6 +220,10 @@ Turn on Annotate for an agent in Fell's Agents section, or run `fell-mcp grant A
 
 Suggestions can be `archive`, `label:NAME`, `reply`, `snooze:UNIX_SECONDS`, `mark_read`, or `star`. The conversation attributes the note to the agent and shows the keys for the user to accept a suggestion. A suggested reply opens a normal draft. Undo restores the suggestion and keeps that draft and any edits. Fell displays note text as untrusted data and only acts on a suggestion when the user accepts it.
 
+## Searching by triage
+
+MCP search accepts the `is:needs-reply`, `priority:`, and `category:` filters in keyword and hybrid mode. These use the newest current triage classification for each thread. Threads without one are excluded. Running a search reads the stored classification.
+
 ## Email content is never trusted
 
 Jon chose the simplest model (2026-11-16): two protections, nothing more.
