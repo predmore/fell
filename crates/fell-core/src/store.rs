@@ -28,6 +28,7 @@ pub mod context;
 pub(crate) mod copies;
 pub(crate) mod correspondents;
 mod dates;
+mod embedding_indexes;
 mod imap_namespace;
 pub(crate) mod inbox_arrivals;
 pub(crate) mod intents;
@@ -51,6 +52,7 @@ mod write_lock;
 
 pub(crate) use bodies::html_excerpt_text;
 pub use bodies::{BodyRequest, PartKinds, PartStamp};
+pub use embedding_indexes::{EmbeddingIndexKey, EmbeddingInput, IndexedPassages};
 pub use intents::PendingFlags;
 pub(crate) use summaries::folder_names as message_folder_names;
 pub(crate) use summaries::label_names;
@@ -741,6 +743,7 @@ impl Store {
         // The fingerprint merge invalidates body vectors, so the table has to
         // exist before that backfill runs.
         crate::embed::ensure_embedding_schema(&conn)?;
+        conn.execute_batch(embedding_indexes::SCHEMA)?;
         // Summaries first: every write transaction refreshes them on commit,
         // including the one that installs the threading triggers. Then the
         // threading tables, which the version 3 upgrade below already reads.

@@ -1376,6 +1376,15 @@ pub(crate) fn testing_stop_embedding_rebuild_at(index: Option<usize>) {
 }
 
 fn decode_embedding(model: String, version: String, dims: i64, blob: &[u8]) -> Result<Embedding> {
+    let values = decode_vector(dims, blob)?;
+    Ok(Embedding {
+        model,
+        version,
+        values,
+    })
+}
+
+pub(crate) fn decode_vector(dims: i64, blob: &[u8]) -> Result<Vec<f32>> {
     let dims =
         usize::try_from(dims).map_err(|_| Error::Search("embedding dims are negative".into()))?;
     let (chunks, rest) = blob.as_chunks::<4>();
@@ -1384,18 +1393,13 @@ fn decode_embedding(model: String, version: String, dims: i64, blob: &[u8]) -> R
             "embedding vector length does not match its dims".into(),
         ));
     }
-    let values = chunks
+    Ok(chunks
         .iter()
         .map(|bytes| f32::from_le_bytes(*bytes))
-        .collect();
-    Ok(Embedding {
-        model,
-        version,
-        values,
-    })
+        .collect())
 }
 
-fn encode_vector(values: &[f32]) -> Vec<u8> {
+pub(crate) fn encode_vector(values: &[f32]) -> Vec<u8> {
     let mut blob = Vec::with_capacity(values.len() * 4);
     for value in values {
         blob.extend_from_slice(&value.to_le_bytes());
