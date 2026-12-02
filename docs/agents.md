@@ -208,8 +208,9 @@ When there is room after the thread, context can add earlier mail that
 shares an address in From, To, or Cc. Related items have their own thread
 IDs and are marked as shared-participant matches. Fell ignores the
 mailbox's own delivery addresses and excludes Trash, Junk, and drafts
-from this lookup. Fell also skips the account's sending addresses seen in
-the thread and checks up to 2,000 earlier messages for shared participants.
+from this lookup. Fell skips sending addresses found in any Sent or Drafts
+copy in the thread. It checks up to 2,000 eligible messages in a scan of
+at most 4,000 earlier messages.
 
 The read scope includes `get_thread_context`. Pass a thread ID and an
 optional body budget (12,000 by default, up to 32,000). Set

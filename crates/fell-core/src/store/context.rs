@@ -16,6 +16,7 @@ pub const MAX_RELATED_CONTEXT_ITEMS: usize = 20;
 const MAX_CONTEXT_ITEMS: usize = 64;
 const MAX_PLAIN_INPUT_BYTES: usize = 64 * 1024;
 const MAX_PARTICIPANT_CANDIDATES: usize = 2_000;
+const MAX_PARTICIPANT_SCAN_ROWS: usize = 4_000;
 const CONTEXT_COLUMNS: &str = "m.message_id, m.from_email, m.date_unix, m.subject,
     coalesce(substr(m.body_text, 1, ?3), ''),
     coalesce(length(CAST(m.body_text AS BLOB)) > ?3, 0),
@@ -355,13 +356,12 @@ impl ContextRead<'_> {
         let mut statement = self.conn.prepare_cached(
             "SELECT from_email, to_line, cc_line, arrived_via, folders FROM messages
              WHERE account_id = ?1 AND thread_id = ?2
-             ORDER BY date_unix DESC, rowid DESC LIMIT ?3",
+            ORDER BY date_unix DESC, rowid DESC",
         )?;
-        let mut rows = statement.query(params![
-            self.account.as_str(),
-            thread.as_str(),
-            MAX_CONTEXT_ITEMS as i64
-        ])?;
+        let mut rows = statement.query(params![self.account.as_str(), thread.as_str()])?;
+        let mut participants_left = MAX_CONTEXT_ITEMS;
+        // Older messages can establish an alias even after the recent
+        // participant window is full. This query reads only headers.
         while let Some(row) = rows.next()? {
             own.extend(
                 super::split_field(&row.get::<_, String>(3)?)
@@ -369,13 +369,18 @@ impl ContextRead<'_> {
                     .map(|address| address.trim().to_ascii_lowercase()),
             );
             let folders = row.get::<_, String>(4)?;
-            if folders
-                .split('\u{1e}')
-                .any(|folder| self.roles.is(FolderRole::Sent, folder))
-            {
+            if folders.split('\u{1e}').any(|folder| {
+                matches!(
+                    self.roles.role_of(folder),
+                    Some(FolderRole::Sent | FolderRole::Drafts)
+                )
+            }) {
                 own.insert(row.get::<_, String>(0)?.trim().to_ascii_lowercase());
             }
-            people.extend(participants(row, 0)?);
+            if participants_left > 0 {
+                people.extend(participants(row, 0)?);
+                participants_left -= 1;
+            }
         }
         people.retain(|address| !own.contains(address));
         Ok(people)
@@ -397,10 +402,12 @@ impl ContextRead<'_> {
             self.account.as_str(),
             thread.as_str(),
             before,
-            MAX_PARTICIPANT_CANDIDATES as i64
+            MAX_PARTICIPANT_SCAN_ROWS as i64
         ])?;
         let mut ids = Vec::new();
+        let mut eligible = 0;
         while ids.len() < limit
+            && eligible < MAX_PARTICIPANT_CANDIDATES
             && let Some(row) = rows.next()?
         {
             let folders = row.get::<_, String>(4)?;
@@ -410,7 +417,11 @@ impl ContextRead<'_> {
                     Some(FolderRole::Trash | FolderRole::Junk | FolderRole::Drafts)
                 )
             });
-            if !excluded && participants(row, 1)?.any(|address| people.contains(&address)) {
+            if excluded {
+                continue;
+            }
+            eligible += 1;
+            if participants(row, 1)?.any(|address| people.contains(&address)) {
                 ids.push(MessageId(row.get(0)?));
             }
         }
@@ -770,7 +781,14 @@ mod tests {
     fn an_own_alias_does_not_make_unrelated_mail_a_participant_match() {
         let fixture = Fixture::new();
         fixture.insert("sent@example.test", 11, "Sent from my alias");
-        fixture.insert("reply@example.test", 12, "Thanks");
+        fixture.insert("draft@example.test", 14, "Draft from another alias");
+        fixture.insert("reply@example.test", 15, "Thanks");
+        // The older Sent copy falls outside the recent participant and body
+        // windows. The long messages leave enough budget for related mail.
+        let long = "x".repeat(600);
+        for index in 0..MAX_CONTEXT_ITEMS {
+            fixture.insert(&format!("long-{index}@example.test"), 13, &long);
+        }
         fixture.insert("shared@example.test", 3, "Earlier conversation with Bob");
         fixture.insert(
             "send-alias@example.test",
@@ -781,6 +799,11 @@ mod tests {
             "delivery-alias@example.test",
             5,
             "Only the delivery alias matches",
+        );
+        fixture.insert(
+            "draft-alias@example.test",
+            7,
+            "Only the draft alias matches",
         );
         fixture.insert(
             "evidence@example.test",
@@ -794,11 +817,17 @@ mod tests {
              WHERE message_id IN ('reply@example.test', 'shared@example.test');
              UPDATE messages SET from_email = 'ME@sent-alias.test', folders = 'Sent',
                     to_line = 'bob@example.test' WHERE message_id = 'sent@example.test';
+             UPDATE messages SET from_email = 'me@draft-alias.test', folders = 'Drafts'
+             WHERE message_id = 'draft@example.test';
+             UPDATE messages SET cc_line = 'me@sent-alias.test'
+             WHERE message_id = 'reply@example.test';
              UPDATE messages SET to_line = 'me@sent-alias.test'
              WHERE message_id = 'send-alias@example.test';
+             UPDATE messages SET to_line = 'me@draft-alias.test'
+             WHERE message_id = 'draft-alias@example.test';
              UPDATE messages SET to_line = 'me@delivery-alias.test'
              WHERE message_id IN ('reply@example.test', 'delivery-alias@example.test');
-             UPDATE messages SET arrived_via = 'me@delivery-alias.test'
+             UPDATE messages SET arrived_via = '  ME@Delivery-Alias.test  '
              WHERE message_id = 'evidence@example.test';",
         ).unwrap();
 
@@ -811,25 +840,35 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "reply@example.test",
-                "sent@example.test",
+                "draft@example.test",
                 "shared@example.test"
             ],
         );
     }
 
     #[test]
-    fn the_participant_scan_stops_before_unbounded_history() {
+    fn only_eligible_mail_counts_as_a_candidate_and_the_scan_stays_bounded() {
         let fixture = Fixture::new();
         fixture.insert(
             "anchor@example.test",
-            MAX_PARTICIPANT_CANDIDATES as i64 + 10,
+            MAX_PARTICIPANT_SCAN_ROWS as i64 + 10,
             "Here",
         );
-        fixture.insert("outside-window@example.test", 1, "Very old mail");
-        fixture.store.conn.execute(
-            "UPDATE messages SET thread_id = 'old-thread' WHERE message_id = 'outside-window@example.test'",
-            [],
-        ).unwrap();
+        fixture.insert("outside-scan@example.test", 1, "Very old mail");
+        fixture.insert(
+            "inside-scan@example.test",
+            (MAX_PARTICIPANT_SCAN_ROWS - MAX_PARTICIPANT_CANDIDATES) as i64 + 1,
+            "Earlier conversation",
+        );
+        fixture
+            .store
+            .conn
+            .execute(
+                "UPDATE messages SET thread_id = 'old-thread' WHERE message_id IN
+             ('outside-scan@example.test', 'inside-scan@example.test')",
+                [],
+            )
+            .unwrap();
         fixture
             .store
             .conn
@@ -841,11 +880,26 @@ mod tests {
                    from_email, subject, date_unix, snippet, body_text)
              SELECT ?1, 'filler-' || day, 'filler-' || day, 'filler-thread', '',
                     'other@example.test', '', day, '', NULL FROM dates",
-                params![fixture.account.as_str(), MAX_PARTICIPANT_CANDIDATES as i64],
+                params![fixture.account.as_str(), MAX_PARTICIPANT_SCAN_ROWS as i64],
             )
             .unwrap();
         let context = fixture.build(500);
         assert_eq!(context.items.len(), 1);
         assert_eq!(context.items[0].message_id.as_str(), "anchor@example.test");
+
+        fixture
+            .store
+            .conn
+            .execute(
+                "UPDATE messages SET folders = 'Junk' WHERE thread_id = 'filler-thread'",
+                [],
+            )
+            .unwrap();
+        let context = fixture.build(500);
+        assert_eq!(context.items.len(), 2);
+        assert_eq!(
+            context.items[1].message_id.as_str(),
+            "inside-scan@example.test"
+        );
     }
 }
