@@ -1005,6 +1005,8 @@ fn next(query: &str, caret: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use fell_core::{SearchMode, SearchResults};
+
     use super::*;
     use crate::keymap::{Action, Keymap};
     use crate::model::{FlagEdit, SyncKind};
@@ -1055,10 +1057,10 @@ mod tests {
             })
             .collect();
         SearchReply::new(
-            Ok(fell_core::SearchResults {
+            Ok(SearchResults {
                 hits,
                 did_you_mean: correction.map(str::to_owned),
-                mode: fell_core::SearchMode::Keyword,
+                mode: SearchMode::Keyword,
             }),
             HashMap::new(),
             locations,

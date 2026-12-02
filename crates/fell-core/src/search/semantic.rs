@@ -199,19 +199,21 @@ pub(crate) fn mailbox_account(conn: &Connection) -> Result<Option<AccountId>> {
 }
 
 fn warm(source: &EmbedderSource, conn: &Connection) -> Result<State> {
-    let snapshot = Snapshot::begin(conn)?;
     let Some(account) = mailbox_account(conn)? else {
         return Ok(State::Unstarted);
     };
-    let selection = search_selection(conn, &account)?;
-    if matches!(selection, SearchSelection::Off) {
+    if matches!(search_selection(conn, &account)?, SearchSelection::Off) {
         return Ok(State::Unstarted);
     }
     let mut state = load_model(source);
     if let State::Loaded(loaded) = &mut state {
+        // The model can take a while to load. Start the read snapshot after
+        // that and recheck the selection before loading its vectors.
+        let snapshot = Snapshot::begin(conn)?;
+        let selection = search_selection(conn, &account)?;
         loaded.index_for(conn, &account, selection)?;
+        snapshot.commit()?;
     }
-    snapshot.commit()?;
     Ok(state)
 }
 
