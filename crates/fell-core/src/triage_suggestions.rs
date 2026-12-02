@@ -3,6 +3,8 @@
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 
+pub use fell_api::ai::{TriageCategory, TriagePriority};
+
 use crate::notes::display_safe;
 use crate::store::immediate_transaction;
 use crate::{AccountId, Error, Result, Store, ThreadId};
@@ -62,63 +64,6 @@ BEGIN
     WHERE account_id = new.account_id AND thread_id = new.thread_id AND status <> 'stale';
 END;
 ";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriageCategory {
-    People,
-    Work,
-    Finance,
-    Travel,
-    Orders,
-    Newsletters,
-    Notifications,
-    Other,
-}
-
-impl TriageCategory {
-    pub const ALL: [Self; 8] = [
-        Self::People,
-        Self::Work,
-        Self::Finance,
-        Self::Travel,
-        Self::Orders,
-        Self::Newsletters,
-        Self::Notifications,
-        Self::Other,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::People => "people",
-            Self::Work => "work",
-            Self::Finance => "finance",
-            Self::Travel => "travel",
-            Self::Orders => "orders",
-            Self::Newsletters => "newsletters",
-            Self::Notifications => "notifications",
-            Self::Other => "other",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriagePriority {
-    Urgent,
-    Normal,
-    Low,
-}
-
-impl TriagePriority {
-    pub const ALL: [Self; 3] = [Self::Urgent, Self::Normal, Self::Low];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Urgent => "urgent",
-            Self::Normal => "normal",
-            Self::Low => "low",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TriageClassification {

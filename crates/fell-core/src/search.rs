@@ -31,12 +31,12 @@ use crate::account::AccountId;
 use crate::message::MessageId;
 use crate::store::views;
 use crate::threading::ThreadId;
-use crate::triage_suggestions::{TriageCategory, TriagePriority};
 use crate::{Error, Result};
 
 mod plan;
 pub(crate) mod semantic;
 
+pub use fell_api::search::operator_values;
 pub use plan::{Operator, PlanCandidate, PlanOutcome, QueryPlan, plan};
 
 #[cfg(test)]
@@ -1717,33 +1717,6 @@ fn apply_operator(
         }
     }
     Ok(())
-}
-
-/// Fixed values for a lowercase search operator, used by spelling correction,
-/// plan validation and completion.
-pub fn operator_values(operator: &str) -> &'static [&'static str] {
-    const PRIORITIES: &[&str] = &[
-        TriagePriority::Urgent.as_str(),
-        TriagePriority::Normal.as_str(),
-        TriagePriority::Low.as_str(),
-    ];
-    const CATEGORIES: &[&str] = &[
-        TriageCategory::People.as_str(),
-        TriageCategory::Work.as_str(),
-        TriageCategory::Finance.as_str(),
-        TriageCategory::Travel.as_str(),
-        TriageCategory::Orders.as_str(),
-        TriageCategory::Newsletters.as_str(),
-        TriageCategory::Notifications.as_str(),
-        TriageCategory::Other.as_str(),
-    ];
-    match operator {
-        "has" => &["attachment", "suggestions"],
-        "is" => &["unread", "needs-reply"],
-        "priority" => PRIORITIES,
-        "category" => CATEGORIES,
-        _ => &[],
-    }
 }
 
 fn push_word_correction(parsed: &mut ParsedQuery, start: usize, end: usize) {

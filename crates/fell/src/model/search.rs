@@ -214,7 +214,7 @@ pub fn completion(query: &str, caret: usize) -> Option<Completion<'_>> {
         "to" => CompletionField::Mailbox(SearchField::Recipient),
         "has" => CompletionField::Values(&["attachment"]),
         key @ ("is" | "priority" | "category") => {
-            CompletionField::Values(fell_core::search::operator_values(key))
+            CompletionField::Values(fell_api::search::operator_values(key))
         }
         _ => return None,
     };

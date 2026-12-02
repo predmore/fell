@@ -1,5 +1,6 @@
 //! Ranked search results and on-demand preview and completion reads.
 
+use crate::ai::{TriageCategory, TriagePriority};
 use crate::mailbox::{LabelSummary, ListScope, Person};
 use crate::{AccountId, ApiError, AtState, MessageId, ThreadId};
 
@@ -210,4 +211,31 @@ pub struct AddressCompletionRequest {
     pub prefix: String,
     /// Addresses already present in the client entry.
     pub excluded: Vec<String>,
+}
+
+/// Fixed values for a lowercase search operator, used by spelling correction,
+/// plan validation and completion.
+pub fn operator_values(operator: &str) -> &'static [&'static str] {
+    const PRIORITIES: &[&str] = &[
+        TriagePriority::Urgent.as_str(),
+        TriagePriority::Normal.as_str(),
+        TriagePriority::Low.as_str(),
+    ];
+    const CATEGORIES: &[&str] = &[
+        TriageCategory::People.as_str(),
+        TriageCategory::Work.as_str(),
+        TriageCategory::Finance.as_str(),
+        TriageCategory::Travel.as_str(),
+        TriageCategory::Orders.as_str(),
+        TriageCategory::Newsletters.as_str(),
+        TriageCategory::Notifications.as_str(),
+        TriageCategory::Other.as_str(),
+    ];
+    match operator {
+        "has" => &["attachment", "suggestions"],
+        "is" => &["unread", "needs-reply"],
+        "priority" => PRIORITIES,
+        "category" => CATEGORIES,
+        _ => &[],
+    }
 }
