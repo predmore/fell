@@ -5320,7 +5320,7 @@ mod tests {
         // An Alt chord that moves nothing stays in the field.
         session.on_key(KeyId::Alt('j'), 10);
         assert!(session.search_editing());
-        // Ctrl-w deletes the word before the caret, as readline does.
+        // Ctrl-w deletes the word and the blanks immediately before the caret.
         type_picker(&mut session, " knot");
         session.on_key(KeyId::Ctrl('w'), 10);
         assert_eq!(
@@ -5345,7 +5345,8 @@ mod tests {
         // An ideographic space, and an emoji word with a skin tone.
         for (typed, left) in [
             ("東京\u{3000}駅", "東京\u{3000}"),
-            ("rope 👋🏽wave", "rope "),
+            ("rope 👋🏽wave", "rope 👋🏽"),
+            ("from:alice", "from:"),
             ("knot\u{3000}\u{3000}", ""),
         ] {
             session.on_key(KeyId::Ctrl('u'), 10);
