@@ -120,11 +120,11 @@ fn folder_device(folder: &Path) -> Option<u64> {
 }
 
 fn runtime_home() -> io::Result<PathBuf> {
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return Ok(PathBuf::from(runtime).join("fell"));
-    }
     let uid = rustix::process::geteuid().as_raw();
-    let path = std::env::temp_dir().join(format!("fell-{uid}"));
+    let path = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(runtime) => PathBuf::from(runtime).join("fell"),
+        None => std::env::temp_dir().join(format!("fell-{uid}")),
+    };
     ensure_runtime_dir(&path, uid).map_err(|err| {
         io::Error::new(
             err.kind(),
@@ -134,7 +134,7 @@ fn runtime_home() -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn ensure_runtime_dir(path: &Path, uid: u32) -> io::Result<()> {
+pub(super) fn ensure_runtime_dir(path: &Path, uid: u32) -> io::Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -1096,6 +1096,27 @@ mod tests {
         assert_eq!(meta.uid(), uid);
         assert_eq!(meta.mode() & 0o7777, 0o700);
         ensure_runtime_dir(&path, uid).unwrap();
+    }
+
+    #[test]
+    fn the_xdg_runtime_path_supports_drafts_before_the_socket_exists() {
+        let Some(root) = crate::test_support::in_isolated_process() else {
+            return;
+        };
+        let runtime = root.join("run/fell");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(runtime_home().unwrap(), runtime);
+        assert_eq!(
+            fs::symlink_metadata(&runtime).unwrap().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            super::super::connect_draft_socket(&runtime.join("live.sock"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound,
+        );
     }
 
     #[test]
