@@ -2763,6 +2763,7 @@ impl Session {
                     Request::ConfirmAccountRemoval(index)
                 })
             }
+            Row::WriteBack => Some(Request::ToggleWriteBack),
             Row::EditAccount => Some(Request::EditAccount),
             Row::ImportIdentities => {
                 self.settings_nav.page = Page::IdentityImport;

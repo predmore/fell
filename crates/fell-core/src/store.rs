@@ -966,7 +966,24 @@ impl Store {
         store.write_back(&AccountId(id.into()))
     }
 
-    pub(crate) fn kept_connection(path: &Path, id: &str) -> Result<crate::AccountConfig> {
+    /// Prepare the preference and any queue retirement before publishing the
+    /// account file. The caller restores the old file if the commit fails.
+    pub fn publish_stored_write_back(
+        path: &Path,
+        account: &AccountId,
+        enabled: bool,
+        publish: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<()> {
+        let store = Self::open_existing_without_index(path)?;
+        let tx = immediate_transaction(&store.conn)?;
+        crate::outbox::ensure_schema(&tx)?;
+        crate::outbox::set_write_back_on(&tx, account, enabled)?;
+        publish()?;
+        tx.commit()
+    }
+
+    /// Read a kept mailbox's saved connection without locking the account registry.
+    pub fn kept_connection(path: &Path, id: &str) -> Result<crate::AccountConfig> {
         let store = Self::open_existing_without_index(path)?;
         let account = store
             .get_account(&AccountId(id.into()))?

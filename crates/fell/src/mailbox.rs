@@ -448,6 +448,10 @@ pub(crate) fn stage_connection_config(
         }
         config.write_back =
             Store::stored_write_back(&mailbox, &config.id).map_err(|err| err.to_string())?;
+        config.write_back_explicitly_disabled = !config.write_back
+            && Store::kept_connection(&mailbox, &config.id)
+                .map_err(|err| err.to_string())?
+                .write_back_explicitly_disabled;
     } else if let Some(email) = different_owner {
         if save != AccountSave::ReplaceMailbox {
             return Err(AccountFileError::MailboxAddressConflict {
@@ -461,6 +465,7 @@ pub(crate) fn stage_connection_config(
         config.folders.clear();
         config.save_sent = Default::default();
         config.write_back = false;
+        config.write_back_explicitly_disabled = false;
         if let Some((_, snapshot, _)) = &current {
             keep = Some((previous, snapshot.clone()));
         }
@@ -620,6 +625,77 @@ pub(crate) fn stage_account_config_at(
     let mut staged = stage_account_text_at(path, &config.render(), first_run, lock)?;
     staged.credential_journal = Some(journal);
     Ok(staged)
+}
+
+/// Change the account preference without testing or changing credentials.
+pub(crate) fn set_account_write_back(
+    id: &AccountId,
+    expected: accounts::FileIdentity,
+    enabled: bool,
+) -> Result<(), String> {
+    let registry = Registry::resolve().map_err(|err| err.to_string())?;
+    let path = registry.path(id.as_str()).map_err(|err| err.to_string())?;
+    let lock = lock_account_dir(&path).map_err(|err| err.to_string())?;
+    let (config, text, current) = accounts::read_with_identity(&path, Some(id.as_str()))
+        .map_err(|err| err.to_string())?
+        .ok_or("No account file")?;
+    if current != expected || config.id != id.as_str() {
+        return Err("The account changed. Reopen Accounts and try again.".into());
+    }
+    let database = registry
+        .configured_store_path(&store_path()?, &config)
+        .map_err(|err| err.to_string())?;
+    let edited = write_back_preference(&text, enabled);
+    accounts::parse(&path, &edited, Some(id.as_str())).map_err(|err| err.to_string())?;
+    let backup = stage_account_file(&path, &text).map_err(|err| err.to_string())?;
+    let staged = stage_account_file(&path, &edited).map_err(|err| err.to_string())?;
+    let mut installed = false;
+    let publish = || {
+        staged.persist(&path).map_err(|err| err.error)?;
+        installed = true;
+        lock.sync_all()
+    };
+    let result = if database.try_exists().map_err(|err| err.to_string())? {
+        Store::publish_stored_write_back(&database, id, enabled, publish)
+            .map_err(|err| err.to_string())
+    } else {
+        publish().map_err(|err| err.to_string())
+    };
+    if let Err(error) = &result
+        && installed
+    {
+        backup
+            .persist(&path)
+            .map_err(|err| err.error)
+            .and_then(|_| lock.sync_all())
+            .map_err(|err| format!("{error}. Couldn't restore the account file: {err}"))?;
+    }
+    result
+}
+
+fn write_back_preference(text: &str, enabled: bool) -> String {
+    let setting = format!("write_back = {enabled}");
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let content = line.split('#').next().unwrap_or_default().trim();
+        if content.starts_with("[[identities]]") {
+            break;
+        }
+        if content
+            .split_once('=')
+            .is_some_and(|(key, _)| key.trim() == "write_back")
+        {
+            let mut edited = text.to_owned();
+            let end = line
+                .find('#')
+                .unwrap_or_else(|| line.trim_end_matches(['\r', '\n']).len());
+            let suffix = if line.contains('#') { " " } else { "" };
+            edited.replace_range(start..start + end, &format!("{setting}{suffix}"));
+            return edited;
+        }
+        start += line.len();
+    }
+    format!("{setting}\n{text}")
 }
 
 /// Import only the addresses the user checked, preserving comments and
@@ -927,6 +1003,105 @@ fn load_read_dwell() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_back_preference_keeps_account_comments_and_identity_sections() {
+        for text in [
+            "email = \"me@proton.me\"\npassword = \"pw\"\n",
+            "write_back = true # server actions\nemail = \"me@proton.me\"\npassword = \"pw\"\n",
+        ] {
+            let text = format!(
+                "{text}# sender identities\n[[identities]]\naddress = \"alias@proton.me\"\n"
+            );
+            let off = write_back_preference(&text, false);
+            let config = AccountConfig::parse(&off).unwrap();
+            assert!(!config.write_back);
+            assert!(config.render().contains("write_back = false\n"));
+            assert!(off.contains("# sender identities\n[[identities]]\n"));
+            if text.contains("# server actions") {
+                assert!(off.contains("write_back = false # server actions"));
+            }
+            let on = write_back_preference(&off, true);
+            assert!(AccountConfig::parse(&on).unwrap().write_back);
+        }
+    }
+
+    #[test]
+    fn account_write_back_toggle_keeps_the_file_and_store_in_step() {
+        let Some(_root) = fell_core::test_support::in_isolated_process() else {
+            return;
+        };
+        let registry = Registry::resolve().unwrap();
+        let mut config = AccountConfig::bridge(
+            "mail@example.test",
+            "fixture",
+            fell_core::PasswordSource::Inline("fixture".into()),
+        );
+        config.write_back = true;
+        stage_account_config(&mut config, AccountSave::New)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let account = config.account().id;
+        let base = store_path().unwrap();
+        let path = registry.path(account.as_str()).unwrap();
+        let db = registry.configured_store_path(&base, &config).unwrap();
+        let store = open_at(&db).unwrap();
+        store.configure_connection(&config).unwrap();
+        let fixture = rusqlite::Connection::open(&db).unwrap();
+        fixture
+            .execute(
+                "INSERT INTO server_outbox
+             (account_id, kind, state, message_id, source_folder, target_folder, created_unix)
+             VALUES (?1, 'move', 'pending', 'fixture@example.test', 'INBOX', 'Archive', 0)",
+                [account.as_str()],
+            )
+            .unwrap();
+        assert_eq!(store.queued_write_count(&account).unwrap(), 1);
+
+        // Reject the transaction at commit, after the file was installed.
+        fixture
+            .execute_batch(
+                "CREATE TABLE fixture_parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE fixture_child (id INTEGER REFERENCES fixture_parent(id)
+                                          DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER reject_opt_out AFTER UPDATE OF enabled ON write_back_accounts
+             WHEN NEW.enabled = 0 BEGIN INSERT INTO fixture_child VALUES (1); END;",
+            )
+            .unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        let (_, identity) = registry.get_with_identity(&account).unwrap().unwrap();
+        let error = set_account_write_back(&account, identity, false).unwrap_err();
+        assert!(error.contains("FOREIGN KEY"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert!(store.write_back(&account).unwrap());
+        assert_eq!(store.queued_write_count(&account).unwrap(), 1);
+        fixture
+            .execute_batch(
+                "DROP TRIGGER reject_opt_out; DROP TABLE fixture_child; DROP TABLE fixture_parent;",
+            )
+            .unwrap();
+
+        for enabled in [false, true] {
+            let (_, identity) = registry.get_with_identity(&account).unwrap().unwrap();
+            set_account_write_back(&account, identity, enabled).unwrap();
+            let saved = registry.get(&account).unwrap().unwrap();
+            assert_eq!(saved.write_back, enabled);
+            assert_eq!(saved.write_back_explicitly_disabled, !enabled);
+            assert_eq!(store.write_back(&account).unwrap(), enabled);
+            assert_eq!(store.queued_write_count(&account).unwrap(), 0);
+
+            registry.remove(&base, account.as_str(), false).unwrap();
+            let mut reconnect = registry.reconnect_config(&base, account.as_str()).unwrap();
+            stage_account_config(&mut reconnect, AccountSave::Reconnect)
+                .unwrap()
+                .publish()
+                .unwrap();
+            let saved = registry.get(&account).unwrap().unwrap();
+            assert_eq!(saved.write_back, enabled);
+            assert_eq!(saved.write_back_explicitly_disabled, !enabled);
+        }
+    }
 
     #[test]
     fn first_setup_records_the_original_id_with_a_broken_legacy_file() {

@@ -102,6 +102,7 @@ pub(super) struct View {
     page: Option<Page>,
     page_fade: Option<Transition>,
     accounts: Vec<AccountRow>,
+    saving_write_back: bool,
     held_actions: Option<(PathBuf, bool, Option<Glide>)>,
     removal: Option<AccountRow>,
     identities: Vec<Identity>,
@@ -171,6 +172,7 @@ struct AccountRow {
     removing: bool,
     disconnected: bool,
     held_changes: usize,
+    write_back: bool,
     kind: crate::model::settings::AccountRemovalKind,
 }
 
@@ -283,6 +285,7 @@ impl View {
             page: None,
             page_fade: None,
             accounts: Vec::new(),
+            saving_write_back: false,
             held_actions: None,
             removal: None,
             identities: account
@@ -378,6 +381,7 @@ impl View {
                 let removing = entry.config.is_ok() && removing(&id);
                 Some(AccountRow {
                     held_changes: statuses.get(&id).map_or(0, |status| status.2),
+                    write_back: entry.config.as_ref().is_ok_and(|config| config.write_back),
                     id,
                     path: entry.path.clone(),
                     file_identity: entry.file_identity,
@@ -426,6 +430,7 @@ impl View {
                 removing: removing(&pending.id),
                 disconnected: false,
                 held_changes: 0,
+                write_back: false,
                 kind: AccountRemovalKind::Interrupted {
                     can_restore: pending.can_restore,
                 },
@@ -450,6 +455,7 @@ impl View {
                 removing: removing(&kept.id),
                 disconnected: true,
                 held_changes: 0,
+                write_back: false,
                 kind: AccountRemovalKind::Disconnected,
             }
         }));
@@ -1041,6 +1047,47 @@ impl Inbox {
                         });
                     }
                 }
+            }
+            Request::ToggleWriteBack => {
+                if self.settings_view.saving_write_back {
+                    return;
+                }
+                let Some(account) = self
+                    .settings_view
+                    .accounts
+                    .iter()
+                    .find(|account| account.active)
+                    .filter(|account| account.can_edit_connection())
+                else {
+                    return;
+                };
+                let Some(expected) = account.file_identity else {
+                    return;
+                };
+                let id = fell_core::AccountId(account.id.clone());
+                let enabled = !account.write_back;
+                self.settings_view.saving_write_back = true;
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { mailbox::set_account_write_back(&id, expected, enabled) });
+                cx.spawn(async move |this, cx| {
+                    let result = result.await;
+                    let _ = this.update(cx, |inbox, cx| {
+                        inbox.settings_view.saving_write_back = false;
+                        match result {
+                            Ok(()) => {
+                                let text = if enabled {
+                                    "Server changes enabled"
+                                } else {
+                                    "Server changes off. Queued changes stay local."
+                                };
+                                inbox.settings_notice(text, false, cx);
+                            }
+                            Err(error) => inbox.settings_notice(error, true, cx),
+                        }
+                    });
+                })
+                .detach();
             }
             Request::EditAccount => {
                 if let Some(path) = self
@@ -1727,7 +1774,7 @@ fn reading_label_line_height(font_size: f32) -> f32 {
 fn section_row_height(row: Row, font_size: f32) -> f32 {
     match row {
         Row::Account(_) => ACCOUNT_ROW_HEIGHT,
-        Row::EditAccount | Row::ImportIdentities => 45.,
+        Row::WriteBack | Row::EditAccount | Row::ImportIdentities => 45.,
         _ if has_reading_note(row) => {
             2. * VALUE_ROW_PADDING + reading_label_line_height(font_size) + READING_NOTE_HEIGHT
         }
@@ -2204,6 +2251,22 @@ pub(super) fn card(
                         Row::AccountSetup => {
                             ("Add account", "Connect via Bridge or IMAP.", "›", false)
                         }
+                        Row::WriteBack => {
+                            let enabled = view
+                                .accounts
+                                .iter()
+                                .any(|account| account.active && account.write_back);
+                            (
+                                "Send changes to server",
+                                if enabled {
+                                    "Updates mail on the server."
+                                } else {
+                                    "Changes stay in Fell."
+                                },
+                                if enabled { "On" } else { "Off" },
+                                false,
+                            )
+                        }
                         Row::EditAccount => (
                             "Edit account file",
                             "Set display names and Markdown signatures.",
@@ -2280,7 +2343,10 @@ pub(super) fn card(
                     };
                     control = control
                         .when(
-                            matches!(setting, Row::EditAccount | Row::ImportIdentities),
+                            matches!(
+                                setting,
+                                Row::WriteBack | Row::EditAccount | Row::ImportIdentities
+                            ),
                             |row| row.pl(px(26.)),
                         )
                         .child(row_label(theme, label, Some(description), selected))
