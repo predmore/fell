@@ -508,11 +508,11 @@ impl Panel {
         }
         let busy = session.running()
             || session.checking_ask
-            || session.waiting_for_ask_harness
+            || session.waiting_for_harness
             || !matches!(session.state, HostState::Ready);
         if steer
             && session.running()
-            && (!session.waiting_for_ask_harness || session.deferred_ask_switch)
+            && (!session.waiting_for_harness || session.deferred_ask_switch)
         {
             // Stop the turn; whatever is typed or queued goes as a steer.
             if has_text {
@@ -544,8 +544,7 @@ impl Panel {
         let Some(session) = self.session_mut() else {
             return Vec::new();
         };
-        if session.queue.is_none()
-            || (session.waiting_for_ask_harness && !session.deferred_ask_switch)
+        if session.queue.is_none() || (session.waiting_for_harness && !session.deferred_ask_switch)
         {
             return Vec::new();
         }
@@ -568,6 +567,24 @@ impl Panel {
         }
     }
 
+    pub fn recall_queued_prompt(&mut self) -> bool {
+        let Some(mut queued) = self.session_mut().and_then(|session| {
+            let queued = session.queue.take()?;
+            session.steering = false;
+            Some(queued)
+        }) else {
+            return false;
+        };
+        self.prompt.cancel_composition();
+        if !self.prompt.is_empty() {
+            let draft = self.prompt.take();
+            queued.join(&draft, self.held_chips.take().unwrap_or_default());
+        }
+        self.prompt.restore(&queued.text);
+        self.held_chips = Some(queued.chips);
+        true
+    }
+
     /// A plain stop (`Ctrl-c`, `Space a c`, the stop button): never sends,
     /// even after a Send now that hasn't landed yet.
     pub fn stop(&mut self) -> Vec<Effect> {
@@ -586,7 +603,7 @@ impl Panel {
         let session = self.session_mut()?;
         if session.running()
             || session.checking_ask
-            || session.waiting_for_ask_harness
+            || session.waiting_for_harness
             || !matches!(session.state, HostState::Ready)
         {
             return None;
@@ -702,18 +719,9 @@ impl Panel {
             Key::Left => self.prompt.left(),
             Key::Right => self.prompt.right(),
             Key::Up => {
-                if self.prompt.is_empty()
-                    && let Some(queued) =
-                        self.session_mut().and_then(|session| session.queue.take())
+                if !(self.prompt.is_empty() && self.recall_queued_prompt())
+                    && !self.prompt.vertical(false)
                 {
-                    self.prompt.restore(&queued.text);
-                    self.held_chips = Some(queued.chips);
-                    // Taken back to edit: an earlier Send now no longer
-                    // applies to it.
-                    if let Some(session) = self.session_mut() {
-                        session.steering = false;
-                    }
-                } else if !self.prompt.vertical(false) {
                     return self.up_from_prompt(now);
                 }
             }

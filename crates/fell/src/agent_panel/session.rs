@@ -368,8 +368,8 @@ pub struct Session {
     pub steering: bool,
     /// An Ask prompt is waiting for its account and harness consent check.
     pub checking_ask: bool,
-    /// Prompts queue while Fell resolves the replacement Ask harness.
-    pub waiting_for_ask_harness: bool,
+    /// Prompts queue while Fell resolves or replaces the harness.
+    pub waiting_for_harness: bool,
     /// The current turn must finish before Ask can switch harnesses.
     pub deferred_ask_switch: bool,
     /// Permission cards still waiting.
@@ -439,7 +439,7 @@ impl Session {
             generation: 0,
             steering: false,
             checking_ask: false,
-            waiting_for_ask_harness: false,
+            waiting_for_harness: false,
             deferred_ask_switch: false,
             pending: 0,
             changed_from: None,

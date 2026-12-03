@@ -436,7 +436,7 @@ fn thread_ask_keeps_its_conversation_until_sent_or_removed() {
 fn an_ask_queued_while_switching_an_idle_harness_waits_for_the_new_session() {
     let now = Instant::now();
     let mut panel = ready_panel(now);
-    panel.session_mut().unwrap().waiting_for_ask_harness = true;
+    panel.session_mut().unwrap().waiting_for_harness = true;
     panel.attach_thread_ask("acct".into(), "thread".into(), "Lunch plans".into());
     type_text(&mut panel, "When are we meeting?", now);
 
@@ -503,7 +503,7 @@ fn stopping_a_turn_leaves_a_deferred_ask_for_an_explicit_send() {
     let mut panel = ready_panel(now);
     start_turn(&mut panel, now);
     let session = panel.session_mut().unwrap();
-    session.waiting_for_ask_harness = true;
+    session.waiting_for_harness = true;
     session.deferred_ask_switch = true;
     session.queue(
         "What about Thursday?",
