@@ -1032,13 +1032,7 @@ impl Store {
             action.id,
             triage_notice.is_none(),
         )?
-        .then_some(
-            if action.summary == crate::triage_suggestions::REPLY_OPENED {
-                "Reply draft kept · suggestion restored"
-            } else {
-                "Triage suggestion restored"
-            },
-        );
+        .then_some("Triage suggestion restored");
         tx.commit()?;
         Ok((
             action,

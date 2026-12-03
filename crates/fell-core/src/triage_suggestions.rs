@@ -814,10 +814,7 @@ mod tests {
         draft.body = "A person's reply".into();
         store.save_compose_text(&draft).unwrap();
         let (_, notice, _) = store.undo_with_note(&account).unwrap();
-        assert_eq!(
-            notice.as_deref(),
-            Some("Reply draft kept · suggestion restored")
-        );
+        assert_eq!(notice.as_deref(), Some("Triage suggestion restored"));
         assert_eq!(pending().unwrap().id, id);
         assert_eq!(
             store.load_compose(&draft.id).unwrap().unwrap().body,
