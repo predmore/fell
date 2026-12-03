@@ -239,6 +239,15 @@ labels as untrusted data. The harness reads the thread through the scoped
 `get_thread_context` tool and returns a proposal with the context hash from
 that read. Fell checks the hash before validating the proposal for storage.
 
+### Background triage
+
+Batch triage has a separate account opt-in and also requires the account's
+triage feature consent. The store reserves up to ten unread Inbox threads at
+a time, using activity since the most recent opt-in. Threads with a current
+proposal are skipped. The default budget is 100 threads per account per UTC
+day. A reservation uses one slot even if the task fails or is cancelled. Each
+thread can use one slot per day.
+
 ### Compose assistance
 
 Reply drafting names the thread and the message the draft replies to in the

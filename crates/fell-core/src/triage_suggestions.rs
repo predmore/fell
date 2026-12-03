@@ -1,5 +1,6 @@
 //! Locally stored classifications from an explicitly enabled triage feature.
 
+mod batch;
 mod reply;
 mod resolution;
 
@@ -8,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub use batch::TriageBatchSettings;
 pub use fell_api::ai::{TriageCategory, TriagePriority};
 pub use reply::TriageReply;
 pub(crate) use resolution::{REPLY_OPENED, undo_resolution, undo_snooze_resolution};
@@ -82,6 +84,7 @@ END;
 
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(batch::SCHEMA)?;
     if !crate::store::bodies::has_column(conn, "triage_suggestions", "details")?
         && let Err(err) = conn.execute("ALTER TABLE triage_suggestions ADD COLUMN details TEXT", [])
         && !crate::store::duplicate_column(&err)
