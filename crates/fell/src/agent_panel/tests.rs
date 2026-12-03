@@ -433,6 +433,38 @@ fn thread_ask_keeps_its_conversation_until_sent_or_removed() {
 }
 
 #[test]
+fn an_ask_queued_while_switching_an_idle_harness_waits_for_the_new_session() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    panel.session_mut().unwrap().waiting_for_ask_harness = true;
+    panel.attach_thread_ask("acct".into(), "thread".into(), "Lunch plans".into());
+    type_text(&mut panel, "When are we meeting?", now);
+
+    assert_eq!(press(&mut panel, enter(), now), Outcome::Handled(vec![]));
+    assert!(panel.has_thread_ask());
+    assert!(panel.send_now().is_empty());
+    assert!(panel.send_queue().is_none());
+
+    panel.begin_session(
+        Session::new("acct".into(), "goose".into(), "Goose".into(), never, now),
+        now,
+    );
+    assert!(panel.send_queue().is_none());
+    panel.session_mut().unwrap().state = HostState::Ready;
+    assert_eq!(
+        panel.send_queue(),
+        Some(Effect::Send {
+            text: "When are we meeting?".into(),
+            chips: vec![Chip::AskThread {
+                account: "acct".into(),
+                id: "thread".into(),
+                subject: "Lunch plans".into(),
+            }],
+        })
+    );
+}
+
+#[test]
 fn later_prompts_wait_for_the_ask_consent_check() {
     let now = Instant::now();
     let mut panel = ready_panel(now);

@@ -1010,23 +1010,20 @@ impl Inbox {
                     return;
                 }
                 session.checking_ask = false;
-                if approved.as_deref()
-                        != inbox
-                            .agent
-                            .harness
-                            .as_ref()
-                            .map(|harness| harness.id.as_str())
-                    || approved.is_none()
-                    || chips.iter().any(|chip| matches!(chip, Chip::AskThread { account: attached, .. } if attached != account.as_str()))
-                {
+                let harness = inbox.agent.harness.as_ref().map(|harness| harness.id.as_str());
+                let same_account = chips.iter().all(|chip| {
+                    !matches!(chip, Chip::AskThread { account: attached, .. } if attached != account.as_str())
+                });
+                let sent = if approved.is_some() && approved.as_deref() == harness && same_account {
+                    inbox.send_agent_prompt(account.as_str(), text, chips)
+                } else {
                     session.push_notice(Notice::TurnFailed(
                         "Ask needs consent for the current harness".into(),
                     ));
-                    if let Some(effect) = inbox.session.agent_panel.send_queue() {
-                        inbox.apply_agent_effects(vec![effect], cx);
-                    }
-                } else {
-                    inbox.send_agent_prompt(account.as_str(), text, chips);
+                    false
+                };
+                if !sent && let Some(effect) = inbox.session.agent_panel.send_queue() {
+                    inbox.apply_agent_effects(vec![effect], cx);
                 }
                 cx.notify();
             });
@@ -1034,7 +1031,7 @@ impl Inbox {
         .detach();
     }
 
-    fn send_agent_prompt(&mut self, account: &str, text: String, chips: Vec<Chip>) {
+    fn send_agent_prompt(&mut self, account: &str, text: String, chips: Vec<Chip>) -> bool {
         let context = chips
             .iter()
             .flat_map(|chip| context_refs(account, chip))
@@ -1047,6 +1044,7 @@ impl Inbox {
         if !sent {
             self.prompt_not_sent(account);
         }
+        sent
     }
 
     /// Work out the account's harness off the UI thread, then launch it.
@@ -1061,6 +1059,9 @@ impl Inbox {
             return;
         }
         let retry_account = retry.then(|| self.account_id.clone());
+        if let Some(session) = self.session.agent_panel.session_mut() {
+            session.waiting_for_ask_harness = preferred.is_some();
+        }
         self.agent.ask_launch_harness = preferred.clone();
         self.agent.launching = true;
         let task = cx
@@ -1096,6 +1097,9 @@ impl Inbox {
             };
             let _ = this.update(cx, |inbox, cx| {
                 inbox.agent.launching = false;
+                if let Some(session) = inbox.session.agent_panel.session_mut() {
+                    session.waiting_for_ask_harness = false;
+                }
                 if let Some(account) = retry_account {
                     if account != inbox.account_id {
                         if inbox.session.agent_panel.session().is_none() {
@@ -1107,6 +1111,10 @@ impl Inbox {
                         return;
                     };
                     if !session.state.can_retry() {
+                        if let Some(effect) = inbox.session.agent_panel.send_queue() {
+                            inbox.apply_agent_effects(vec![effect], cx);
+                        }
+                        cx.notify();
                         return;
                     }
                     if session.state == HostState::NotStarted
@@ -1177,12 +1185,7 @@ impl Inbox {
         self.agent.citation_chips.clear();
         self.agent.citation_landing = None;
         session.generation = generation;
-        let asking = self
-            .session
-            .agent_panel
-            .chips(&PanelContext::default())
-            .iter()
-            .any(|chip| matches!(chip, Chip::AskThread { .. }));
+        let asking = self.session.agent_panel.has_thread_ask();
         if !grant.enabled || (asking && !grant.read) {
             session.items.push(Item::Access);
         }

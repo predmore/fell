@@ -455,6 +455,19 @@ impl Panel {
         }
     }
 
+    pub fn has_thread_ask(&self) -> bool {
+        let queued = self
+            .session()
+            .and_then(|session| session.queue.as_ref())
+            .map_or(&[][..], |queue| queue.chips.as_slice());
+        self.held_chips
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .chain(queued)
+            .any(|chip| matches!(chip, Chip::AskThread { .. }))
+    }
+
     /// Send what the prompt holds: now, or queued behind a running turn or
     /// a starting harness.
     fn send(&mut self, context: &Context, steer: bool) -> Vec<Effect> {
@@ -476,9 +489,11 @@ impl Panel {
         let Some(session) = self.session_mut() else {
             return Vec::new();
         };
-        let busy =
-            session.running() || session.checking_ask || !matches!(session.state, HostState::Ready);
-        if steer && session.running() {
+        let busy = session.running()
+            || session.checking_ask
+            || session.waiting_for_ask_harness
+            || !matches!(session.state, HostState::Ready);
+        if steer && session.running() && !session.waiting_for_ask_harness {
             // Stop the turn; whatever is typed or queued goes as a steer.
             if has_text {
                 session.queue(&text, chips);
@@ -505,7 +520,7 @@ impl Panel {
         let Some(session) = self.session_mut() else {
             return Vec::new();
         };
-        if session.queue.is_none() {
+        if session.queue.is_none() || session.waiting_for_ask_harness {
             return Vec::new();
         }
         if session.running() {
@@ -540,7 +555,11 @@ impl Panel {
     /// harness starts).
     pub fn send_queue(&mut self) -> Option<Effect> {
         let session = self.session_mut()?;
-        if session.running() || session.checking_ask || !matches!(session.state, HostState::Ready) {
+        if session.running()
+            || session.checking_ask
+            || session.waiting_for_ask_harness
+            || !matches!(session.state, HostState::Ready)
+        {
             return None;
         }
         let queued = session.queue.take()?;

@@ -366,6 +366,8 @@ pub struct Session {
     pub steering: bool,
     /// An Ask prompt is waiting for its account and harness consent check.
     pub checking_ask: bool,
+    /// Prompts queue while Fell resolves the replacement Ask harness.
+    pub waiting_for_ask_harness: bool,
     /// Permission cards still waiting.
     pending: usize,
     /// The lowest item changed since the view last drew, so it re-measures
@@ -433,6 +435,7 @@ impl Session {
             generation: 0,
             steering: false,
             checking_ask: false,
+            waiting_for_ask_harness: false,
             pending: 0,
             changed_from: None,
             revision: 0,
