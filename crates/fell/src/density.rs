@@ -2,7 +2,7 @@
 //!
 //! Every density keeps the two lines docs/ux.md asks for, at the same text
 //! size and width, so switching never reshapes a row's text: only row
-//! heights, the unread bar and the gap between the lines change. A change
+//! heights and the gap between the lines change. A change
 //! interpolates [`Rows`] frame by frame while the list keeps the selected
 //! row where it was drawn.
 
@@ -80,7 +80,7 @@ const LINE_PX: f32 = 22.0;
 pub struct Rows {
     /// The row's height.
     pub height: f32,
-    /// The unread bar's height: the part of the row that holds ink.
+    /// The height of the central band that holds text and markers.
     pub ink: f32,
     /// The space between the two lines.
     pub gap: f32,
