@@ -131,16 +131,19 @@ impl Store {
         now_unix: i64,
     ) -> Result<Vec<ThreadId>> {
         let read = self.connection().unchecked_transaction()?;
-        let Some((enabled_since, daily_limit)) = self.active_triage_batch(account)? else {
+        let Some((since, daily_limit)) = self.active_triage_batch(account)? else {
             return Ok(Vec::new());
         };
-        // Correct a bad opt-in clock without bringing earlier mail into
-        // scope. Ordinary clock shifts keep the old cutoff.
-        let since = if enabled_since.saturating_sub(now_unix) > SECONDS_PER_DAY {
-            now_unix
-        } else {
-            enabled_since
-        };
+        // Either clock reading could be wrong. A reservation cannot expand
+        // the user's opt-in to earlier mail on the strength of a clock change.
+        if since > now_unix {
+            if since.saturating_sub(now_unix) > SECONDS_PER_DAY {
+                return Err(Error::Invalid(
+                    "Background triage opt-in is dated ahead of the system clock".into(),
+                ));
+            }
+            return Ok(Vec::new());
+        }
         let day = now_unix.div_euclid(SECONDS_PER_DAY);
         let reserved = read
             .prepare_cached(
@@ -168,10 +171,10 @@ impl Store {
             .collect()
         };
         read.commit()?;
-        if threads.is_empty() && since == enabled_since {
+        if threads.is_empty() {
             return Ok(threads);
         }
-        self.commit_triage_batch(account, day, enabled_since, since, threads)
+        self.commit_triage_batch(account, day, since, threads)
     }
 
     fn active_triage_batch(&self, account: &AccountId) -> Result<Option<(i64, usize)>> {
@@ -198,7 +201,6 @@ impl Store {
         &self,
         account: &AccountId,
         day: i64,
-        enabled_since: i64,
         since: i64,
         candidates: Vec<ThreadId>,
     ) -> Result<Vec<ThreadId>> {
@@ -206,14 +208,8 @@ impl Store {
         let Some((current_since, daily_limit)) = self.active_triage_batch(account)? else {
             return Ok(Vec::new());
         };
-        if enabled_since != current_since {
+        if since != current_since {
             return Ok(Vec::new());
-        }
-        if since != enabled_since {
-            tx.execute(
-                "UPDATE triage_batch_settings SET enabled_since = ?2 WHERE account_id = ?1",
-                params![account.as_str(), since],
-            )?;
         }
         let spent = tx.query_row(
             "SELECT count(*) FROM triage_batch_reservations WHERE account_id = ?1 AND utc_day = ?2",
@@ -479,11 +475,11 @@ mod tests {
     }
 
     #[test]
-    fn a_large_clock_correction_persists_the_new_cutoff_even_with_no_candidates() {
+    fn a_clock_rollback_cannot_extend_consent_to_older_unread_mail() {
         let store = Store::open_in_memory().unwrap();
         let account = seed_account(&store, "work");
         allow_triage(&store, &account, true);
-        let future = 4 * SECONDS_PER_DAY;
+        let opted_in = 30 * SECONDS_PER_DAY;
         store
             .set_triage_batch_settings(
                 &account,
@@ -491,36 +487,33 @@ mod tests {
                     enabled: true,
                     ..Default::default()
                 },
-                future,
+                opted_in,
             )
             .unwrap();
 
-        assert!(
-            store
-                .reserve_triage_batch(&account, future - 60)
-                .unwrap()
-                .is_empty()
+        message(
+            &store,
+            &account,
+            "backlog",
+            "INBOX",
+            5 * SECONDS_PER_DAY,
+            true,
         );
+        assert_eq!(
+            store.reserve_triage_batch(&account, opted_in - 60).unwrap(),
+            []
+        );
+        assert!(matches!(
+            store.reserve_triage_batch(&account, 0),
+            Err(Error::Invalid(_))
+        ));
         assert_eq!(
             store.active_triage_batch(&account).unwrap(),
-            Some((future, 100))
+            Some((opted_in, 100))
         );
-
-        let corrected = SECONDS_PER_DAY;
-        message(&store, &account, "old", "INBOX", corrected - 1, true);
-        assert!(
-            store
-                .reserve_triage_batch(&account, corrected)
-                .unwrap()
-                .is_empty()
-        );
+        message(&store, &account, "new", "INBOX", opted_in + 1, true);
         assert_eq!(
-            store.active_triage_batch(&account).unwrap(),
-            Some((corrected, 100))
-        );
-        message(&store, &account, "new", "INBOX", corrected + 1, true);
-        assert_eq!(
-            store.reserve_triage_batch(&account, corrected + 2).unwrap(),
+            store.reserve_triage_batch(&account, opted_in + 2).unwrap(),
             [ThreadId("new".into())]
         );
     }
@@ -546,7 +539,7 @@ mod tests {
         let claimed = ThreadId("claimed".into());
         assert_eq!(
             store
-                .commit_triage_batch(&account, 0, 100, 100, vec![claimed.clone()])
+                .commit_triage_batch(&account, 0, 100, vec![claimed.clone()])
                 .unwrap(),
             [claimed]
         );
@@ -577,7 +570,7 @@ mod tests {
             .collect();
         assert_eq!(
             store
-                .commit_triage_batch(&account, 0, 100, 100, candidates)
+                .commit_triage_batch(&account, 0, 100, candidates)
                 .unwrap(),
             [ThreadId("fresh".into())]
         );
