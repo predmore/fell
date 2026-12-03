@@ -201,6 +201,8 @@ returns an error so the task sees the whole assigned context or receives no mail
 The headless runner can attach this profile when the launch policy supplies
 the named harness and hash. It passes the hash to the MCP process and gives
 the prompt the thread ID. The harness reads the hash from the tool result.
+For the Claude Code preset, Fell supplies a session allow rule for that one
+named MCP read. Any permission request the harness sends still ends the task.
 
 The runner accepts a single JSON value in the harness's answer. It checks the
 byte limit and validates against the schema before and after removing control

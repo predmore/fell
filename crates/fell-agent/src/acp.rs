@@ -609,10 +609,21 @@ fn session_request(
         fell_server,
         ..
     } = config;
-    let meta = wire::Meta::from_iter([(
+    let mut meta = wire::Meta::from_iter([(
         "systemPrompt".into(),
         serde_json::json!({"append": &setup.rules}),
     )]);
+    if let Some(tool) = setup.mcp.as_ref().and_then(|mcp| mcp.claude_allowed_tool) {
+        meta.insert(
+            "claudeCode".into(),
+            serde_json::json!({
+                "options": {
+                    "allowedTools": [format!("mcp__{fell_server}__{tool}")],
+                    "allowDangerouslySkipPermissions": false,
+                },
+            }),
+        );
+    }
     let mut request = wire::NewSessionRequest::new(cwd).meta(meta);
     if standard_prompt {
         request = request.system_prompt(wire::SystemPrompt::new(vec![setup.rules.into()]));

@@ -9,8 +9,8 @@ use futures::future::{Either, select};
 use serde_json::json;
 
 use crate::{
-    AcpHost, AgentHost, HostError, HostEvent, HostEvents, LaunchSpec, McpSession, Prompt,
-    SessionMode, SessionSetup, SupervisorSpec, TurnEndReason,
+    AcpHost, AgentHost, HarnessId, HostError, HostEvent, HostEvents, LaunchSpec, McpSession,
+    Prompt, SessionMode, SessionSetup, SupervisorSpec, TurnEndReason,
 };
 
 use super::queue::TASK_QUEUE;
@@ -69,12 +69,15 @@ impl AiSummaryMcp {
         if self.uses_panel_harness {
             scope_args.extend(["--task-panel-harness".into(), self.harness_id.clone()]);
         }
+        let claude_allowed_tool =
+            (self.harness_id == HarnessId::ClaudeCode.id()).then_some("get_thread_context");
         Ok(McpSession {
             account: task.account.clone(),
             agent_id: self.harness_id,
             command: self.command,
             store: self.store,
             scope_args,
+            claude_allowed_tool,
         })
     }
 }

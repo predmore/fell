@@ -304,7 +304,7 @@ fn headless_summary_offers_only_its_scoped_fell_mcp_server() {
                     summary_mcp: Some(AiSummaryMcp {
                         command: root.join("fell-mcp"),
                         store: Some(root.join("mail store.db")),
-                        harness_id: "custom-harness".into(),
+                        harness_id: "claude-code".into(),
                         context_hash: context_hash.clone(),
                         uses_panel_harness: true,
                     }),
@@ -325,8 +325,16 @@ fn headless_summary_offers_only_its_scoped_fell_mcp_server() {
             let servers = session["mcpServers"].as_array().unwrap();
             assert_eq!(servers.len(), 1);
             let mcp = &servers[0];
-            assert!(mcp["name"].as_str().unwrap().starts_with("fell_"));
+            let name = mcp["name"].as_str().unwrap();
+            assert!(name.starts_with("fell_"));
             assert_eq!(mcp["command"], json!(root.join("fell-mcp")));
+            assert_eq!(
+                session["_meta"]["claudeCode"]["options"],
+                json!({
+                    "allowedTools": [format!("mcp__{name}__get_thread_context")],
+                    "allowDangerouslySkipPermissions": false,
+                })
+            );
             assert_eq!(
                 mcp["args"],
                 json!([
@@ -334,7 +342,7 @@ fn headless_summary_offers_only_its_scoped_fell_mcp_server() {
                     "--account",
                     "account-123",
                     "--agent",
-                    "custom-harness",
+                    "claude-code",
                     "--store",
                     root.join("mail store.db"),
                     "--task-scope",
@@ -344,7 +352,7 @@ fn headless_summary_offers_only_its_scoped_fell_mcp_server() {
                     "--task-context-hash",
                     context_hash,
                     "--task-panel-harness",
-                    "custom-harness",
+                    "claude-code",
                 ])
             );
             let prompt = fixture.records("prompt").pop().unwrap();
