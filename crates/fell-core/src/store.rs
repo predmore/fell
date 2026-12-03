@@ -57,7 +57,8 @@ const SYNC_WAL_CHECKPOINT_BYTES: u64 = WAL_BUDGET_BYTES / 2;
 pub(crate) use bodies::html_excerpt_text;
 pub use bodies::{BodyRequest, PartKinds, PartStamp};
 pub use embedding_indexes::{
-    EmbeddingIndexKey, EmbeddingIndexStatus, EmbeddingInput, IndexedPassages, LegacyEmbeddingImport,
+    EmbeddingIndexKey, EmbeddingIndexProblem, EmbeddingIndexState, EmbeddingIndexStatus,
+    EmbeddingInput, IndexedPassages, LegacyEmbeddingImport,
 };
 pub use intents::PendingFlags;
 pub(crate) use summaries::folder_names as message_folder_names;
@@ -776,6 +777,7 @@ impl Store {
         conn.execute_batch(embedding_indexes::SELECTION_SCHEMA)?;
         conn.execute_batch(embedding_indexes::RETIREMENT_SCHEMA)?;
         embedding_indexes::ensure_search_log(&conn)?;
+        embedding_indexes::ensure_progress(&conn)?;
         // Summaries first: every write transaction refreshes them on commit,
         // including the one that installs the threading triggers. Then the
         // threading tables, which the version 3 upgrade below already reads.

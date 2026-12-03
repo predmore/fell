@@ -14,14 +14,24 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use fell_agent::MailCitation;
+use fell_agent::{
+    MailCitation,
+    ai::{AiCancel, AiTaskSpec},
+};
+use fell_api::ai::{CachedThreadSummary, ThreadSummaryStatus};
 use fell_core::{
-    AccountId, ListKey, MessageId, Result as CoreResult, Store, ThreadId,
-    ai_policy::{AiFeature, AiFeatureSettings, AiPolicy},
+    AccountId, Error as CoreError, ListKey, MessageId, Result as CoreResult, Store, ThreadId,
+    ai_policy::{AiDenial, AiFeature, AiFeatureSettings, AiPolicy},
     diagnostic,
+    store::context::format_context_hash,
+    thread_summary::{
+        SummaryPreparation, SummaryRecordOutcome, SummaryTaskInput, summary_output_schema,
+    },
 };
 use futures::channel::{mpsc::UnboundedSender, oneshot};
 
+use crate::agent_config::{Config, Problem};
+use crate::thread_summary::{SummaryCancel, SummaryError, SummaryRequest, check_cancel};
 use crate::worker::{Restart, Worker, WorkerEvent};
 
 type Job = Box<dyn FnOnce(&Store) + Send>;
@@ -60,13 +70,13 @@ fn ask_harness_for(
 #[derive(Default)]
 struct BackgroundState {
     ready: AtomicBool,
-    open_error: OnceLock<Arc<fell_core::Error>>,
+    open_error: OnceLock<Arc<CoreError>>,
 }
 
 #[derive(Debug)]
 pub(crate) enum MaintenanceError {
     Canceled,
-    BackgroundUnavailable(Arc<fell_core::Error>),
+    BackgroundUnavailable(Arc<CoreError>),
 }
 
 impl std::fmt::Display for MaintenanceError {
@@ -123,7 +133,7 @@ impl StoreClient {
     fn spawn_with_background<T: Send + 'static>(
         open: impl Fn() -> (Store, T) + Send + 'static,
         notices: UnboundedSender<WorkerEvent>,
-        open_background: impl Fn(&Path) -> fell_core::Result<Store> + Send + 'static,
+        open_background: impl Fn(&Path) -> CoreResult<Store> + Send + 'static,
         retries: &'static [Duration],
     ) -> (Self, oneshot::Receiver<T>) {
         let (jobs, rx) = mpsc::channel::<Job>();
@@ -245,6 +255,12 @@ impl StoreClient {
             None,
         );
         async move { reply.await.unwrap_or(Err(AskHarnessError::Storage)) }
+    }
+
+    pub(crate) fn summaries(&self) -> SummaryStore {
+        SummaryStore {
+            lane: self.background_lane().clone(),
+        }
     }
 
     /// Resolve IDs only in the account that offered them.
@@ -426,6 +442,204 @@ impl StoreClient {
     }
 }
 
+/// The summary operations accepted by the mailbox worker.
+#[derive(Clone)]
+pub(crate) struct SummaryStore {
+    lane: mpsc::Sender<Job>,
+}
+
+pub(crate) enum PreparedSummary {
+    Cached(CachedThreadSummary),
+    Generate(SummaryWork),
+}
+
+/// Keeps the prepared mailbox context behind the typed worker interface.
+pub(crate) struct SummaryWork {
+    input: SummaryTaskInput,
+    pub path: Option<PathBuf>,
+    pub context_hash: String,
+}
+
+impl SummaryWork {
+    pub fn harness_id(&self) -> &str {
+        self.input.harness_id()
+    }
+
+    pub fn uses_panel_harness(&self) -> bool {
+        self.input.panel_harness().is_some()
+    }
+
+    pub fn task(&self, cancel: AiCancel) -> AiTaskSpec {
+        AiTaskSpec::thread_summary(
+            self.input.account().as_str().to_owned(),
+            self.input.thread().as_str().to_owned(),
+            summary_output_schema(),
+            cancel,
+        )
+    }
+}
+
+impl SummaryStore {
+    pub fn status(
+        &self,
+        account: fell_api::AccountId,
+        thread: fell_api::ThreadId,
+    ) -> oneshot::Receiver<Result<Option<ThreadSummaryStatus>, SummaryError>> {
+        send(
+            &self.lane,
+            move |store| {
+                store
+                    .thread_summary_status(
+                        &AccountId(account.into_string()),
+                        &ThreadId(thread.into_string()),
+                    )
+                    .map_err(|_| SummaryError::Storage)
+            },
+            None,
+        )
+    }
+
+    pub fn prepare(
+        &self,
+        request: &SummaryRequest,
+        config: Result<Config, Problem>,
+    ) -> oneshot::Receiver<Result<PreparedSummary, SummaryError>> {
+        let account = AccountId(request.account.as_str().to_owned());
+        let thread = ThreadId(request.thread.as_str().to_owned());
+        let refresh = request.refresh;
+        let cancel = request.cancel.clone();
+        send(
+            &self.lane,
+            move |store| {
+                check_cancel(&cancel)?;
+                let selected = config.as_ref().ok().and_then(Config::selected);
+                let prepared = store
+                    .prepare_thread_summary(&account, &thread, refresh, selected, |id| {
+                        config.as_ref().ok()?.locality(id)
+                    })
+                    .map_err(|_| SummaryError::Storage)?;
+                let input = match prepared {
+                    SummaryPreparation::Cached(cached) => {
+                        return Ok(PreparedSummary::Cached(cached));
+                    }
+                    SummaryPreparation::Denied(AiDenial::FeatureDisabled) => {
+                        return Err(SummaryError::Disabled);
+                    }
+                    SummaryPreparation::Denied(_) => {
+                        return Err(if config.is_err() {
+                            SummaryError::HarnessConfiguration
+                        } else {
+                            SummaryError::HarnessMissing
+                        });
+                    }
+                    SummaryPreparation::Generate(input) => input,
+                };
+                let grant = store
+                    .agent_grant(input.account(), input.harness_id())
+                    .map_err(|_| SummaryError::Storage)?;
+                if !grant.enabled || !grant.read {
+                    return Err(SummaryError::ReadAccess);
+                }
+                Ok(PreparedSummary::Generate(SummaryWork {
+                    context_hash: format_context_hash(input.context().content_hash()),
+                    path: store.db_path().map(ToOwned::to_owned),
+                    input,
+                }))
+            },
+            None,
+        )
+    }
+
+    pub fn authorize(
+        &self,
+        work: &SummaryWork,
+        config: Config,
+    ) -> oneshot::Receiver<Result<(), SummaryError>> {
+        let account = work.input.account().clone();
+        let harness = work.harness_id().to_owned();
+        let uses_panel = work.uses_panel_harness();
+        send(
+            &self.lane,
+            move |store| {
+                let settings = store
+                    .ai_feature_settings(&account, AiFeature::Summary)
+                    .map_err(|_| SummaryError::Storage)?;
+                if !summary_harness_allowed(&settings, &config, &harness, uses_panel) {
+                    return Err(SummaryError::PolicyChanged);
+                }
+                let grant = store
+                    .agent_grant(&account, &harness)
+                    .map_err(|_| SummaryError::Storage)?;
+                if !grant.enabled || !grant.read {
+                    return Err(SummaryError::ReadAccess);
+                }
+                Ok(())
+            },
+            None,
+        )
+    }
+
+    pub fn record(
+        &self,
+        work: SummaryWork,
+        value: serde_json::Value,
+        config: Config,
+        cancel: SummaryCancel,
+    ) -> oneshot::Receiver<Result<CachedThreadSummary, SummaryError>> {
+        send(
+            &self.lane,
+            move |store| {
+                check_cancel(&cancel)?;
+                let settings = store
+                    .ai_feature_settings(work.input.account(), AiFeature::Summary)
+                    .map_err(|_| SummaryError::Storage)?;
+                if !summary_harness_allowed(
+                    &settings,
+                    &config,
+                    work.harness_id(),
+                    work.uses_panel_harness(),
+                ) {
+                    return Err(SummaryError::PolicyChanged);
+                }
+                check_cancel(&cancel)?;
+                match store.record_thread_summary_if_active(
+                    &work.input,
+                    value,
+                    crate::present::now_unix(),
+                    || cancel.begin_commit(),
+                ) {
+                    Ok(SummaryRecordOutcome::Saved(row)) => Ok(*row),
+                    Ok(SummaryRecordOutcome::ContextChanged) => Err(SummaryError::ContextChanged),
+                    Ok(SummaryRecordOutcome::PolicyChanged) => Err(SummaryError::PolicyChanged),
+                    Ok(SummaryRecordOutcome::Purged) => Err(SummaryError::Purged),
+                    Ok(SummaryRecordOutcome::Cancelled) => {
+                        Err(SummaryError::Runner(fell_agent::ai::AiError::Cancelled))
+                    }
+                    Err(CoreError::Invalid(_)) => {
+                        Err(SummaryError::Runner(fell_agent::ai::AiError::InvalidOutput))
+                    }
+                    Err(_) => Err(SummaryError::Storage),
+                }
+            },
+            None,
+        )
+    }
+}
+
+fn summary_harness_allowed(
+    settings: &AiFeatureSettings,
+    config: &Config,
+    harness: &str,
+    uses_panel: bool,
+) -> bool {
+    // A task prepared with an override can't fall back to the panel while it waits.
+    let panel = config.selected().filter(|_| uses_panel);
+    matches!(
+        settings.policy(panel, |id| config.locality(id)),
+        AiPolicy::Allowed { harness_id, .. } if harness_id == harness
+    )
+}
+
 /// Recheck wall time on the store thread, including while offline or idle.
 fn run_interactive(
     store: &Store,
@@ -509,7 +723,7 @@ fn spawn_background(
     jobs: mpsc::Receiver<Job>,
     notices: UnboundedSender<WorkerEvent>,
     stop: Arc<AtomicBool>,
-    open: impl Fn(&Path) -> fell_core::Result<Store> + Send + 'static,
+    open: impl Fn(&Path) -> CoreResult<Store> + Send + 'static,
     retries: &'static [Duration],
 ) -> Option<JoinHandle<()>> {
     let lane = state.clone();
@@ -648,9 +862,13 @@ fn run_background(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use futures::StreamExt as _;
+
+    fn memory_store() -> Store {
+        Store::open_in_memory().unwrap()
+    }
 
     fn spawn<T: Send + 'static>(
         open: impl Fn() -> (Store, T) + Send + 'static,
@@ -722,12 +940,7 @@ mod tests {
 
     #[test]
     fn jobs_run_off_the_calling_thread_in_order() {
-        let (client, ready) = spawn(|| {
-            (
-                Store::open_in_memory().unwrap(),
-                std::thread::current().id(),
-            )
-        });
+        let (client, ready) = spawn(|| (memory_store(), std::thread::current().id()));
         let store_thread = futures::executor::block_on(ready).unwrap();
         assert_ne!(store_thread, std::thread::current().id());
         let first = client.call(|_| 1);
@@ -750,7 +963,7 @@ mod tests {
 
     #[test]
     fn an_in_memory_mailbox_runs_background_jobs_on_its_one_lane() {
-        let (client, ready) = spawn(|| (Store::open_in_memory().unwrap(), ()));
+        let (client, ready) = spawn(|| (memory_store(), ()));
         futures::executor::block_on(ready).unwrap();
         let answer = client.call_background(|store| store.db_path().is_none());
         assert!(futures::executor::block_on(answer).unwrap());
@@ -764,10 +977,7 @@ mod tests {
         let (release, start) = mpsc::channel();
         let (client, ready) = spawn(move || {
             start.recv().unwrap();
-            (
-                Store::open_in_memory().unwrap(),
-                std::thread::current().id(),
-            )
+            (memory_store(), std::thread::current().id())
         });
         let check_lane = |_: &Store| std::thread::current().id();
         let queued = client.call_maintenance(check_lane);
@@ -793,9 +1003,7 @@ mod tests {
             futures::channel::mpsc::unbounded().0,
             move |_| {
                 enter.send(()).unwrap();
-                Err(fell_core::Error::Invalid(
-                    "test background open failed".into(),
-                ))
+                Err(CoreError::Invalid("test background open failed".into()))
             },
             &[Duration::ZERO],
         );
@@ -819,7 +1027,7 @@ mod tests {
                 assert!(matches!(
                     result,
                     Err(MaintenanceError::BackgroundUnavailable(error))
-                        if matches!(&*error, fell_core::Error::Invalid(reason) if reason == "test background open failed")
+                        if matches!(&*error, CoreError::Invalid(reason) if reason == "test background open failed")
                 ));
             }
             assert_eq!(body.await.unwrap(), reader);
@@ -850,7 +1058,7 @@ mod tests {
             stopping: Arc::new(AtomicBool::new(false)),
             thread: Arc::new(Mutex::new(None)),
         };
-        let store = Store::open_in_memory().unwrap();
+        let store = memory_store();
 
         // The second connection is still opening and cannot take jobs yet.
         let search = client.call_search(|_| 1);
@@ -869,14 +1077,53 @@ mod tests {
         assert_eq!(futures::executor::block_on(search).unwrap(), 2);
     }
 
+    fn fixture_mailbox() -> (Store, AccountId) {
+        let store = memory_store();
+        let account = crate::fixtures::fixture_account();
+        crate::fixtures::seed_if_empty(&store, &account).unwrap();
+        (store, account.id)
+    }
+
+    pub(crate) fn summary_fixture(enabled: bool) -> (SummaryStore, SummaryRequest) {
+        let (client, request) = spawn(move || {
+            let (store, account) = fixture_mailbox();
+            let thread = store.list_threads(&account).unwrap()[0].thread_id.clone();
+            store
+                .set_ai_feature_settings(
+                    &account,
+                    AiFeature::Summary,
+                    &AiFeatureSettings {
+                        enabled,
+                        harness_override: None,
+                    },
+                )
+                .unwrap();
+            store
+                .set_agent_grant(
+                    &account,
+                    "goose",
+                    fell_core::AgentGrant::enabled(true, false, false),
+                )
+                .unwrap();
+            (
+                store,
+                SummaryRequest {
+                    account: fell_api::AccountId::new(account.as_str()),
+                    thread: fell_api::ThreadId::new(thread.as_str()),
+                    refresh: false,
+                    cancel: SummaryCancel::default(),
+                },
+            )
+        });
+        (
+            client.summaries(),
+            futures::executor::block_on(request).unwrap(),
+        )
+    }
+
     #[test]
     fn search_completion_works_with_one_connection() {
-        let (client, ready) = spawn(|| {
-            let store = Store::open_in_memory().unwrap();
-            let account = crate::fixtures::fixture_account();
-            crate::fixtures::seed_if_empty(&store, &account).unwrap();
-            (store, account.id)
-        });
+        let (client, ready) = spawn(fixture_mailbox);
         let account = futures::executor::block_on(ready).unwrap();
         let reply = client.call_search_completion(move |store| {
             store.search_suggestions(&account, fell_core::SearchField::Folder, "in", 4)
@@ -899,7 +1146,7 @@ mod tests {
             stopping: Arc::new(AtomicBool::new(false)),
             thread: Arc::new(Mutex::new(None)),
         };
-        let store = Store::open_in_memory().unwrap();
+        let store = memory_store();
 
         futures::executor::block_on(async {
             let mut completion = std::pin::pin!(client.call_search_completion(|_| 1));

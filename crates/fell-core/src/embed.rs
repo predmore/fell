@@ -38,8 +38,8 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::store::embedding_indexes::purge_retired_embedding_page;
-use crate::{Error, Result};
+use crate::store::embedding_indexes::{purge_retired_embedding_page, set_build_problem};
+use crate::{EmbeddingIndexProblem, Error, Result};
 
 mod keyed;
 pub(crate) mod model_files;
@@ -668,9 +668,18 @@ fn index_loop(path: &Path, stop: &Arc<AtomicBool>, pause: &AtomicBool, source: &
             sleep_unless_stopped(delay, stop);
             continue;
         }
+        // Attribute a load error only to the targets present when it started.
+        let load_targets = keyed::targets_without_load_error(&conn).unwrap_or_default();
         match source.load() {
             Ok(embedder) => break embedder,
             Err(_) => {
+                for index_id in load_targets {
+                    let _ = set_build_problem(
+                        &conn,
+                        index_id,
+                        Some(EmbeddingIndexProblem::ModelLoadFailed),
+                    );
+                }
                 #[cfg(unix)]
                 crate::diagnostic!(
                     WARN,
@@ -3126,12 +3135,27 @@ mod tests {
             b"not an onnx graph".to_vec(),
             super::onnx::testing::TINY_VOCAB.as_bytes().to_vec(),
         );
+        let account = account("a1").id;
+        let provider = crate::ProviderId {
+            kind: crate::ProviderKind::Local,
+            model: model.id.model.into(),
+            revision: model.id.version.into(),
+            dims: 3,
+        };
+        let store = Store::open_for_part_fetch(&path).unwrap();
+        store
+            .select_embedding_index(&account, Some(&provider), None)
+            .unwrap();
+        drop(store);
         testing_model_source(Some((root, model)));
         testing_start_indexer_paused(false);
         let store = Store::open(&path).unwrap();
         wait_until(|| store.embedding_indexer_running());
-        // Several load retries, and far longer than rewriting five rows takes.
-        std::thread::sleep(Duration::from_millis(400));
+        wait_until(|| {
+            let status = store.embedding_index_status(&account).unwrap().unwrap();
+            status.state == crate::EmbeddingIndexState::Error
+                && status.last_error == Some(EmbeddingIndexProblem::ModelLoadFailed)
+        });
         assert_eq!(
             model_counts(&store),
             vec![("test-double".into(), "7".into(), 3, 5)],
@@ -3340,8 +3364,8 @@ mod tests {
 
     #[test]
     fn keyed_rebuild_stays_pending_when_the_local_model_fails_its_probe() {
-        struct Broken;
-        impl BodyEmbedder for Broken {
+        struct Recovering(Cell<bool>);
+        impl BodyEmbedder for Recovering {
             fn id(&self) -> EmbedderId {
                 EmbedderId {
                     model: "broken",
@@ -3354,25 +3378,58 @@ mod tests {
             }
 
             fn embed(&self, _body: &str) -> std::result::Result<Vec<f32>, ModelError> {
-                Err(ModelError::Inference("model fails on all inputs".into()))
+                if self.0.get() {
+                    Ok(vec![1.0, 0.0])
+                } else {
+                    Err(ModelError::Inference("model fails on all inputs".into()))
+                }
             }
         }
 
         let store = open(&["a1"]);
         upsert_many(&store, 2);
-        let key = keyed::local_key(&account("a1").id, &Broken);
+        let model = Recovering(Cell::new(false));
+        let key = keyed::local_key(&account("a1").id, &model);
         store
             .select_embedding_index(&key.account, Some(&key.provider), None)
             .unwrap();
         let mut worker = keyed::Worker::default();
+        let stop = AtomicBool::new(false);
+        assert!(!worker.step(&store.conn, &LocalHashV1, &stop).unwrap());
+        let status = store.embedding_index_status(&key.account).unwrap().unwrap();
+        assert_eq!(status.state, crate::EmbeddingIndexState::Paused);
+        assert_eq!(
+            status.last_error,
+            Some(EmbeddingIndexProblem::ProviderUnavailable)
+        );
         for _ in 0..9 {
-            worker
-                .step(&store.conn, &Broken, &AtomicBool::new(false))
-                .unwrap();
+            worker.step(&store.conn, &model, &stop).unwrap();
         }
         let status = store.embedding_index_status(&key.account).unwrap().unwrap();
         assert_eq!(status.indexed, 0);
         assert!(status.active_key.is_none());
+        assert_eq!(status.state, crate::EmbeddingIndexState::Error);
+        assert_eq!(
+            status.last_error,
+            Some(EmbeddingIndexProblem::InferenceFailed)
+        );
+
+        model.0.set(true);
+        for _ in 0..4 {
+            worker.testing_make_retries_due();
+            worker.step(&store.conn, &model, &stop).unwrap();
+        }
+        let status = store.embedding_index_status(&key.account).unwrap().unwrap();
+        assert_eq!((status.indexed, status.total), (2, 2));
+        assert_eq!(status.active_key.as_ref(), Some(&key));
+        assert_eq!(status.state, crate::EmbeddingIndexState::Ready);
+        assert_eq!(status.last_error, None);
+
+        assert!(!worker.step(&store.conn, &LocalHashV1, &stop).unwrap());
+        let status = store.embedding_index_status(&key.account).unwrap().unwrap();
+        assert_eq!(status.state, crate::EmbeddingIndexState::Paused);
+        assert!(status.building_key.is_none());
+        assert_eq!((status.indexed, status.total), (2, 2));
     }
 
     /// Step a fresh scan until it is idle. Panics if it does not settle.

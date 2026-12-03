@@ -1197,6 +1197,9 @@ impl Session {
     pub fn discovers(&self, action: Action) -> bool {
         match action {
             Action::AgentMode => !self.all_inboxes && self.agent_panel.mode_session().is_some(),
+            Action::SummarizeThread => {
+                self.pane == Pane::Conversation && !self.agent_focused && !self.all_inboxes
+            }
             Action::Setting(row) => self.settings_nav.availability.shows(row),
             Action::AccountPicker => self.account_choices.len() > 1,
             Action::AllInboxes => self
@@ -4117,7 +4120,8 @@ impl Session {
                     ..Step::default()
                 };
             }
-            Action::CopySelection
+            Action::SummarizeThread
+            | Action::CopySelection
             | Action::CopySenderAddress
             | Action::CopyRecipients
             | Action::CopySubject

@@ -353,7 +353,7 @@ impl Inbox {
                 ScrollAnchor::capture_message(
                     &self.conv_scroll,
                     self.session.message_cursor,
-                    usize::from(self.conv_note_slot),
+                    self.conv_message_start,
                 )
             })
             .flatten();
@@ -381,7 +381,7 @@ impl Inbox {
                 } else if self.conv_layout_current
                     && let Some(bounds) = self
                         .conv_scroll
-                        .bounds_for_item(index + usize::from(self.conv_note_slot))
+                        .bounds_for_item(index + self.conv_message_start)
                 {
                     let gap = if old.expanded { MESSAGE_GAP_PX } else { 0. };
                     departing

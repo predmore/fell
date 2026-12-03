@@ -146,6 +146,7 @@ pub enum Action {
     NewAgentSession,
     AgentGrants,
     AgentMode,
+    SummarizeThread,
 }
 
 impl Action {
@@ -254,6 +255,7 @@ impl Action {
             Self::ThreadsWithSuggestions => "Threads with suggestions",
             Self::AgentPanel => "Agent panel",
             Self::AskThread => "Ask about conversation",
+            Self::SummarizeThread => "Summarize conversation",
             Self::StopAgent => "Stop agent",
             Self::NewAgentSession => "New agent session",
             Self::AgentGrants => "Agent mail access",
@@ -383,6 +385,7 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::NewAgentSession,
             Action::AgentGrants,
             Action::AgentMode,
+            Action::SummarizeThread,
             Action::Agents,
             Action::ReopenReview,
             Action::AgentActivity,
@@ -599,6 +602,11 @@ fn default_bindings() -> Vec<Binding> {
     bind(&[KeyId::Right], Action::PanWebRight, None);
     bind(&[KeyId::Char('a')], Action::FocusAttachments, None);
     bind(&[KeyId::Char('S')], Action::SaveAttachment, None);
+    bind(
+        &[KeyId::Char('g'), KeyId::Char('S')],
+        Action::SummarizeThread,
+        None,
+    );
     bind(&[KeyId::Char('m')], Action::Move, None);
     bind(&[KeyId::Char('e')], Action::Archive, None);
     bind(&[KeyId::Char('b')], Action::Snooze, None);

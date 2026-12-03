@@ -197,16 +197,17 @@ impl Inbox {
         .detach();
     }
 
-    fn open_citation_thread(
+    pub(in crate::view) fn open_citation_thread(
         &mut self,
         thread: ThreadId,
         message: Option<String>,
         location: Option<(String, ListKey)>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let before = self.before_step();
-        if let Some(step) = self.session.open_thread_from_agent(thread.as_str()) {
+        if let Some(mut step) = self.session.open_thread_from_agent(thread.as_str()) {
+            step.reload_messages = self.open_thread.as_deref() != Some(thread.as_str());
             self.agent.citation_landing = message.map(|id| (thread, id));
             window.focus(&self.focus);
             self.apply_step(step, before, cx);
@@ -229,7 +230,9 @@ impl Inbox {
         } else {
             self.session
                 .show_toast("That citation is no longer available", false);
+            return false;
         }
+        true
     }
 
     pub(in crate::view) fn reveal_or_refresh_agent_citation(&mut self, cx: &mut Context<Self>) {

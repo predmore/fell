@@ -1,6 +1,10 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{EmbeddingIndexKey, Store, immediate_transaction, register_index};
+use super::status::progress;
+use super::{
+    EmbeddingIndexKey, EmbeddingIndexProblem, EmbeddingIndexState, EmbeddingIndexStatus, Store,
+    immediate_transaction, register_index,
+};
 use crate::{AccountId, Error, ProviderId, ProviderKind, Result};
 
 pub(crate) const PROMOTION_WINDOW: i64 = 2_000;
@@ -82,17 +86,6 @@ pub(crate) fn search_selection(conn: &Connection, account: &AccountId) -> Result
         })
         .optional()?
         .unwrap_or(SearchSelection::Legacy))
-}
-
-/// Progress for the selected provider. During a rebuild the active key may
-/// refer to an authorized previous provider. A build can keep filling its
-/// index after that index has become active.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EmbeddingIndexStatus {
-    pub active_key: Option<EmbeddingIndexKey>,
-    pub building_key: Option<EmbeddingIndexKey>,
-    pub indexed: u64,
-    pub total: u64,
 }
 
 impl Store {
@@ -181,11 +174,18 @@ impl Store {
         let active_key = active_id
             .map(|id| read_key_id(&tx, account, id))
             .transpose()?;
-        let (indexed, total) = coverage(&tx, account, target_id)?;
-        let building_key = if active_id == Some(target_id) && indexed == total {
+        let (indexed, total, last_error) = progress(&tx, account, target_id)?;
+        let ready = active_id == Some(target_id) && indexed == total;
+        let building_key = if ready {
             None
         } else {
             Some(read_key_id(&tx, account, target_id)?)
+        };
+        let state = match last_error {
+            Some(EmbeddingIndexProblem::ProviderUnavailable) => EmbeddingIndexState::Paused,
+            Some(_) => EmbeddingIndexState::Error,
+            None if ready => EmbeddingIndexState::Ready,
+            None => EmbeddingIndexState::Building,
         };
         tx.commit()?;
         Ok(Some(EmbeddingIndexStatus {
@@ -193,6 +193,8 @@ impl Store {
             building_key,
             indexed,
             total,
+            state,
+            last_error,
         }))
     }
 
@@ -219,7 +221,7 @@ impl Store {
         if !newest_complete(&tx, &key.account, target_id)? {
             return Ok(false);
         }
-        let (indexed, total) = coverage(&tx, &key.account, target_id)?;
+        let (indexed, total, _) = progress(&tx, &key.account, target_id)?;
         if indexed < total.div_ceil(5) {
             return Ok(false);
         }
@@ -250,22 +252,20 @@ fn key_id(conn: &Connection, key: &EmbeddingIndexKey) -> Result<Option<i64>> {
 }
 
 fn selected_ids(conn: &Connection, account: &AccountId) -> Result<Option<(i64, Option<i64>)>> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT target_id, active_id FROM embedding_index_selection WHERE account_id = ?1",
-        [account.as_str()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
+    )?
+    .query_row([account.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
     .optional()
     .map_err(Into::into)
 }
 
 fn read_key_id(conn: &Connection, account: &AccountId, id: i64) -> Result<EmbeddingIndexKey> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT provider_kind, model, dims, revision FROM embedding_index_keys
          WHERE id = ?1 AND account_id = ?2",
-        params![id, account.as_str()],
-        |row| read_key(row, account),
-    )
+    )?
+    .query_row(params![id, account.as_str()], |row| read_key(row, account))
     .map_err(Into::into)
 }
 
@@ -287,21 +287,6 @@ fn read_key(row: &rusqlite::Row<'_>, account: &AccountId) -> rusqlite::Result<Em
             revision: row.get(3)?,
         },
     })
-}
-
-fn coverage(conn: &Connection, account: &AccountId, index_id: i64) -> Result<(u64, u64)> {
-    conn.query_row(
-        "SELECT (SELECT count(*) FROM embedding_index_messages WHERE index_id = ?1),
-                (SELECT count(*) FROM messages WHERE account_id = ?2)",
-        params![index_id, account.as_str()],
-        |row| {
-            // SQLite returns nonnegative counts as signed integers.
-            let indexed: i64 = row.get(0)?;
-            let total: i64 = row.get(1)?;
-            Ok((indexed as u64, total as u64))
-        },
-    )
-    .map_err(Into::into)
 }
 
 fn newest_complete(conn: &Connection, account: &AccountId, index_id: i64) -> Result<bool> {
