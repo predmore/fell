@@ -757,7 +757,8 @@ mod tests {
     }
 
     fn draw(app: &mut TestAppContext, window: WindowHandle<Inbox>) {
-        window
+        let handle: AnyWindowHandle = window.into();
+        handle
             .update(app, |_, window, cx| window.draw(cx).clear())
             .unwrap();
     }
