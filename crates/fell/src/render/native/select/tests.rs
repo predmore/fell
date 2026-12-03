@@ -306,6 +306,7 @@ fn leaf_bounds(state: &ReaderSelection) -> Vec<Bounds<Pixels>> {
         .borrow()
         .leaves
         .iter()
+        .filter(|leaf| !leaf.is_object())
         .map(|leaf| leaf.bounds)
         .collect()
 }
@@ -319,7 +320,12 @@ fn x_of(
 ) -> Pixels {
     window.update(|window, _| {
         let state = state.0.borrow();
-        let leaf = &state.leaves[at];
+        let leaf = state
+            .leaves
+            .iter()
+            .filter(|leaf| !leaf.is_object())
+            .nth(at)
+            .unwrap();
         let (shaped, origin) = leaf.shape(0, window);
         origin.x + shaped.layout().x_for_index(offset)
     })
@@ -4385,14 +4391,14 @@ fn paging_moves_the_head_by_distance_on_screen() {
     let leaves = leaf_bounds(&state);
     // As far as the third paragraph is below the first.
     let distance = leaves[2].top() - leaves[0].top();
-    let moved = window.update(|window, _| state.visual_page(distance, window));
+    let moved = window.update(|window, _| state.visual_page(distance, whole(), window));
     let (before, after) = moved.unwrap();
     assert_eq!(before.top(), leaves[0].top());
     assert_eq!(after.top(), leaves[2].top());
     // Past the end: the last line, not nothing.
-    let moved = window.update(|window, _| state.visual_page(px(10_000.), window));
+    let moved = window.update(|window, _| state.visual_page(px(10_000.), whole(), window));
     assert_eq!(moved.map(|(_, after)| after.top()), Some(leaves[4].top()));
-    let moved = window.update(|window, _| state.visual_page(px(-10_000.), window));
+    let moved = window.update(|window, _| state.visual_page(px(-10_000.), whole(), window));
     assert_eq!(moved.map(|(_, after)| after.top()), Some(leaves[0].top()));
 }
 
@@ -4545,6 +4551,97 @@ fn an_adjacent_table_cells_text_is_not_part_of_the_starting_gap() {
 }
 
 #[test]
+fn visual_block_selects_the_overlapping_edge_of_a_tall_image() {
+    use base64::Engine as _;
+
+    let data = base64::engine::general_purpose::STANDARD.encode(png_bytes(60, 900));
+    let html = format!(
+        "<table><tr><td>Left</td><td><img src='data:image/png;base64,{data}' alt='Chart'>         </td><td>Right</td></tr></table>"
+    );
+    let (_app, mut window, state) = reader(&html);
+    let leaves = leaf_bounds(&state);
+    let (image, bounds) = state
+        .0
+        .borrow()
+        .leaves
+        .iter()
+        .enumerate()
+        .find_map(|(at, leaf)| leaf.is_object().then_some((at, leaf.bounds)))
+        .unwrap();
+    assert!(leaves.iter().all(|leaf| leaf.bottom() < bounds.center().y));
+    assert!(leaves.iter().any(|leaf| leaf.bottom() > bounds.top()));
+    let start = point(x_of(&mut window, &state, 0, 1), leaves[0].center().y);
+    let end = point(x_of(&mut window, &state, 1, 2), leaves[1].center().y);
+    assert!(start.x < bounds.left() && end.x > bounds.right());
+
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    window.simulate_mouse_down(start, MouseButton::Left, alt);
+    window.simulate_mouse_move(end, Some(MouseButton::Left), alt);
+    window.simulate_mouse_up(end, MouseButton::Left, alt);
+
+    assert_eq!(state.visual(), Some(VisualKind::Block));
+    assert_eq!(state.text().unwrap().matches("Chart").count(), 1);
+    let state = state.0.borrow();
+    assert!(
+        state
+            .current_block
+            .as_ref()
+            .unwrap()
+            .ranges
+            .contains_key(&image)
+    );
+}
+
+#[test]
+fn a_blocked_image_is_one_visual_stop_and_copies_only_its_alt_text() {
+    for (image, expected) in [
+        (
+            "<img src='https://example.test/map.png' alt='Trail map'>",
+            Some("Trail map"),
+        ),
+        ("<img src='https://example.test/map.png'>", None),
+        (
+            concat!(
+                "<p><img src='https://example.test/map.png' alt='Trail map'>",
+                "<img src='https://example.test/route.png' alt='Route'></p>",
+            ),
+            Some("Trail map, Route"),
+        ),
+    ] {
+        let html = format!("<p>Before</p>{image}<p>After</p>");
+        let (_app, mut window, state) = reader(&html);
+        assert_eq!(state.leaf_texts(), ["Before", "After"]);
+        assert!(state.start_visual("message", whole()));
+        moved(&mut window, &state, Move::Down, 1);
+        assert!(state.head_is_object());
+        moved(&mut window, &state, Move::Down, 1);
+        assert!(!state.head_is_object());
+        moved(&mut window, &state, Move::Up, 1);
+        assert!(state.head_is_object());
+
+        state.end_visual();
+        assert!(state.start_visual("message", whole()));
+        assert!(state.head_is_object());
+        assert_eq!(state.text().as_deref(), expected);
+        state.set_visual_kind(VisualKind::Line);
+        assert_eq!(state.text().as_deref(), expected);
+        assert!(state.reply_excerpt().is_none());
+    }
+}
+
+#[test]
+fn a_visual_yank_keeps_an_inline_images_alt_with_its_list_item() {
+    let (_app, mut window, state) =
+        reader("<ul><li>See<img src='https://example.test/chart.png' alt='Chart'>below</li></ul>");
+    assert!(state.start_visual("message", whole()));
+    moved(&mut window, &state, Move::MessageEnd, 1);
+    assert_eq!(state.text().as_deref(), Some("• See\n  Chart\n  below"));
+}
+
+#[test]
 fn a_drag_beside_a_short_inline_image_does_not_start_selecting() {
     // A 12 × 4 PNG leaves the total gap shorter than 28 px.
     let (_app, mut window, state) = reader(concat!(
@@ -4614,11 +4711,53 @@ fn paging_down_a_grid_table_keeps_to_the_column() {
     moved(&mut window, &state, Move::WordNext, 2);
     assert_eq!(state.text().as_deref(), Some("Left 0\tR"));
     let row = leaves[right + 2].top() - leaves[right].top();
-    let moved = window.update(|window, _| state.visual_page(row * 2., window));
+    let moved = window.update(|window, _| state.visual_page(row * 2., whole(), window));
     assert!(moved.is_some());
     // Two rows down, still in the right column.
     let text = state.text().unwrap();
     assert!(text.ends_with("Left 2\tR"), "{text:?}");
+}
+
+#[test]
+fn paging_keeps_the_column_when_an_image_shares_the_target_row() {
+    use base64::Engine as _;
+
+    let data = base64::engine::general_purpose::STANDARD.encode(png_bytes(64, 400));
+    let html = format!(
+        "<table><tr><td>Left</td><td>Before</td></tr>\
+         <tr><td><img src='data:image/png;base64,{data}' alt='Chart'></td><td>After</td></tr></table>"
+    );
+    let (_app, mut window, state) = reader(&html);
+    let before = window.update(|window, _| state.point_in_text("Before", 1, window).unwrap());
+    click(&mut window, before, 1);
+    assert!(state.start_visual("message", whole()));
+    assert_eq!(state.text().as_deref(), Some("e"));
+
+    let target = {
+        let mut state = state.0.borrow_mut();
+        let after = state
+            .leaves
+            .iter()
+            .find(|leaf| leaf.text.as_str() == "After")
+            .unwrap();
+        let target = after.bounds.center().y;
+        let image = state
+            .leaves
+            .iter_mut()
+            .find(|leaf| leaf.is_object())
+            .unwrap();
+        assert!(target >= image.bounds.top() && target < image.bounds.bottom());
+        assert!(before.x > image.bounds.right());
+        // Exercise the same geometry without the grid's cell guard.
+        image.ctx.cell = None;
+        target
+    };
+    let distance = target - state.head_line().unwrap().top();
+    window
+        .update(|window, _| state.visual_page(distance, whole(), window))
+        .unwrap();
+    assert!(!state.head_is_object());
+    assert_eq!(state.head_line().unwrap().center().y, target);
 }
 
 #[test]
@@ -4640,7 +4779,7 @@ fn paging_to_a_staggered_table_row_checks_columns_on_both_sides_of_the_target() 
     assert!(right > second, "left {second:?}, right {right:?}");
     let distance = (right + second) / 2. - at;
     let (_, after) = window
-        .update(|window, _| state.visual_page(distance, window))
+        .update(|window, _| state.visual_page(distance, whole(), window))
         .unwrap();
     assert_eq!(after.top(), second);
     assert_eq!(state.text().as_deref(), Some("One\nT"));

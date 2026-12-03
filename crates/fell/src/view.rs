@@ -22644,8 +22644,17 @@ mod tests {
             paged < start,
             "the page scrolls over the image: {start} to {paged}"
         );
+        let on_image = |app: &mut gpui::TestAppContext| {
+            inbox
+                .update(app, |inbox, _, _| inbox.reader_selection.head_is_object())
+                .unwrap()
+        };
+        assert!(on_image(&mut app));
         type_reader_keys(&mut app, inbox, "^f");
         let typed = reader_offset(&mut app, inbox);
+        assert!(on_image(&mut app));
+        type_reader_keys(&mut app, inbox, "^b");
+        assert!(on_image(&mut app));
         // Paging on reaches the text after the image, and the head with it.
         for _ in 0..12 {
             type_reader_keys(&mut app, inbox, "^f");
@@ -22659,6 +22668,37 @@ mod tests {
         );
 
         assert!(typed < paged, "a second page scrolls on");
+    }
+
+    #[test]
+    fn half_pages_move_the_viewport_across_a_single_image_stop() {
+        let (mut app, inbox) = tall_image_reader();
+        let assert_on_image = |app: &mut gpui::TestAppContext| {
+            inbox
+                .update(app, |inbox, _, _| {
+                    assert!(inbox.reader_selection.head_is_object())
+                })
+                .unwrap();
+        };
+        type_reader_keys(&mut app, inbox, "v^d");
+        assert_on_image(&mut app);
+        let first = reader_offset(&mut app, inbox);
+        type_reader_keys(&mut app, inbox, "^d");
+        assert_on_image(&mut app);
+        let second = reader_offset(&mut app, inbox);
+        assert!(second < first);
+        type_reader_keys(&mut app, inbox, "^u");
+        assert_on_image(&mut app);
+        assert!(reader_offset(&mut app, inbox) > second);
+
+        for _ in 0..12 {
+            type_reader_keys(&mut app, inbox, "^d");
+        }
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(!inbox.reader_selection.head_is_object());
+            })
+            .unwrap();
     }
 
     #[test]
@@ -22780,7 +22820,10 @@ mod tests {
         let first_top = inbox
             .update(&mut app, |inbox, _, _| {
                 let view = inbox.conv_scroll.bounds();
-                let (first_top, _) = inbox.reader_selection.message_extent().unwrap();
+                let (first_top, _) = inbox
+                    .reader_selection
+                    .message_extent(view.size.height)
+                    .unwrap();
                 first_top - view.top()
             })
             .unwrap();

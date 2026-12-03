@@ -1083,10 +1083,19 @@ impl Inbox {
         if let KeyId::Ctrl(half @ ('d' | 'u')) = key {
             self.visual_input_mut().count = 0;
             let pages = count.min(MAX_VISUAL_PAGES) as f32;
-            let half_page = self.visual_viewport().size.height / 2. * pages;
+            let viewport = self.visual_viewport();
+            let half_page = viewport.size.height / 2. * pages;
             let distance = if half == 'd' { half_page } else { -half_page };
-            if let Some((before, after)) = selection.visual_page(distance, window) {
-                self.scroll_reader_with_head(after.top() - before.top(), after);
+            let from_object = selection.head_is_object();
+            if let Some((before, after)) = selection.visual_page(distance, viewport, window) {
+                let moved = if selection.head_is_object() {
+                    distance
+                } else if from_object {
+                    after.top() - viewport.top().clamp(before.top(), before.bottom())
+                } else {
+                    after.top() - before.top()
+                };
+                self.scroll_reader_with_head(moved, after);
             }
             cx.notify();
             return true;
@@ -1109,7 +1118,9 @@ impl Inbox {
                 } else {
                     -page_height
                 } * pages as f32;
-                if let Some((_, line)) = selection.visual_page(distance, window) {
+                if let Some((_, line)) =
+                    selection.visual_page(distance, self.agent_viewport(), window)
+                {
                     self.reveal_agent_line(line, distance);
                 }
             } else {
@@ -1223,10 +1234,17 @@ impl Inbox {
         let Some(head) = self.reader_selection.head_line() else {
             return;
         };
-        let Some((first_top, last_top)) = self.reader_selection.message_extent() else {
+        let Some((first_top, last_top)) = self.reader_selection.message_extent(view.size.height)
+        else {
             return;
         };
-        let step = (view.size.height - head.size.height * 2.).max(view.size.height / 2.);
+        let object = self.reader_selection.head_is_object();
+        let row_height = if object {
+            head.size.height.min(px(24.))
+        } else {
+            head.size.height
+        };
+        let step = (view.size.height - row_height * 2.).max(view.size.height / 2.);
         // The offset goes on from where a glide is headed; positions are as
         // the last frame drew them, partway along it.
         // A glide under way is drawn partway: page on from where it goes,
@@ -1254,11 +1272,27 @@ impl Inbox {
         }
         .clamp(-max, 0.);
         // Where the viewport will be, in the last frame's coordinates.
-        let shown = gpui::Bounds {
+        let mut shown = gpui::Bounds {
             origin: gpui::point(view.left(), view.top() + px(drawn - target)),
             size: view.size,
         };
-        if head.top() < shown.top() || head.bottom() > shown.bottom() {
+        // At the scroll limit, let the head leave the image for any text
+        // now visible beyond it in the paging direction.
+        if object && target == offset {
+            if forward {
+                let top = shown.top().max(head.bottom());
+                shown.size.height = (shown.bottom() - top).max(px(0.));
+                shown.origin.y = top;
+            } else {
+                shown.size.height = (shown.size.height.min(head.top() - shown.top())).max(px(0.));
+            }
+        }
+        let head_visible = if object {
+            crate::render::ReaderSelection::image_on_screen(head, shown)
+        } else {
+            head.top() >= shown.top() && head.bottom() <= shown.bottom()
+        };
+        if !head_visible {
             let place = if forward {
                 SelectionOnScreen::Top
             } else {
@@ -1436,7 +1470,13 @@ impl Inbox {
             f32::from(view.top() + margin),
             f32::from(view.bottom() - margin),
         );
-        if bottom > high {
+        if self.reader_selection.head_is_object() && bottom - top > high - low {
+            if bottom <= low {
+                target += low - bottom;
+            } else if top >= high {
+                target -= top - high;
+            }
+        } else if bottom > high {
             target -= bottom - high;
         } else if top < low {
             target += low - top;
@@ -1468,7 +1508,17 @@ impl Inbox {
         self.release_landing();
         let view = self.conv_scroll.bounds();
         let margin = px(REVEAL_MARGIN_PX).min(view.size.height / 4.);
-        let mut delta = if line.bottom() > view.bottom() - margin {
+        let mut delta = if self.reader_selection.head_is_object()
+            && line.size.height > view.size.height - margin * 2.
+        {
+            if crate::render::ReaderSelection::image_on_screen(line, view) {
+                px(0.)
+            } else if line.top() >= view.top() {
+                line.top() - view.top() - margin
+            } else {
+                line.bottom() - view.bottom() + margin
+            }
+        } else if line.bottom() > view.bottom() - margin {
             line.bottom() - (view.bottom() - margin)
         } else if line.top() < view.top() + margin {
             line.top() - (view.top() + margin)

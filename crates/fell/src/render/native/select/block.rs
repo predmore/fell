@@ -80,6 +80,7 @@ impl LeafGeometry {
                 },
             ) => font == next_font && font_size == next_size && a == b && self.text == leaf.text,
             (Lines::Header { layout: a, .. }, Lines::Header { layout: b, .. }) => Arc::ptr_eq(a, b),
+            (Lines::Object(a), Lines::Object(b)) => a == b,
             _ => false,
         }
     }
@@ -214,14 +215,27 @@ impl Block {
                 text: leaf.text.clone(),
                 lines: leaf.lines.clone(),
             });
-            let height = f32::from(leaf.line_height);
-            let centre = leaf.bounds.top() + leaf.line_height / 2.;
-            let start = (f32::from(top - centre) / height).ceil() as usize;
-            let end = ((f32::from(bottom - centre) / height).floor() + 1.) as usize;
+            let (start, end) = if leaf.is_object() {
+                // An image is atomic. Even a rectangle over its visible edge
+                // selects it when the rest extends beyond the viewport.
+                let overlaps = leaf.bounds.bottom() > top
+                    && leaf.bounds.top() < bottom
+                    && leaf.bounds.right() > left
+                    && right.is_none_or(|right| leaf.bounds.left() < right);
+                (0, usize::from(overlaps))
+            } else {
+                let height = f32::from(leaf.line_height);
+                let centre = leaf.bounds.top() + leaf.line_height / 2.;
+                let start = (f32::from(top - centre) / height).ceil() as usize;
+                let end = ((f32::from(bottom - centre) / height).floor() + 1.) as usize;
+                (start, end)
+            };
             let mut highlights = Vec::new();
             for row in start..end.min(leaf.line_count()) {
                 let range = leaf.line_range(row);
-                let (piece_left, selected) = if range.is_empty() {
+                let (piece_left, selected) = if leaf.is_object() {
+                    (leaf.bounds.left(), vec![range])
+                } else if range.is_empty() {
                     (leaf.bounds.left(), Vec::new())
                 } else {
                     let (shaped, origin) = leaf.shape(row, window);
@@ -353,6 +367,9 @@ impl Block {
             let mut screen_row = row.lines.is_empty();
             for line in &row.lines {
                 let leaf = &state.leaves[line.at];
+                if matches!(&leaf.lines, Lines::Object(alt) if alt.is_empty() || quoting) {
+                    continue;
+                }
                 if let Some((table, index, column)) = leaf.ctx.cell
                     && let Some((_, table_row)) = table_lines.get_mut(&(table, index))
                 {
@@ -360,7 +377,10 @@ impl Block {
                         let piece: String = line
                             .ranges
                             .iter()
-                            .map(|range| clean(&leaf.text, range.clone(), &leaf.skip))
+                            .map(|range| {
+                                let piece = leaf.copy_piece(range.clone());
+                                clean(piece.text, piece.range, piece.skip)
+                            })
                             .collect();
                         table_row.push(column as usize, &piece, leaf.ctx.quote);
                     }
@@ -471,6 +491,9 @@ fn block_ranges(
 
 impl Leaf {
     pub(super) fn glyph_edges(&self, offset: usize, window: &Window) -> (Pixels, Pixels) {
+        if self.is_object() {
+            return (self.bounds.left(), self.bounds.right());
+        }
         let (line, range) = self.line_of(offset);
         if range.is_empty() {
             return (self.bounds.left(), self.bounds.left());

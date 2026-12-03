@@ -1028,7 +1028,7 @@ const STACKED_LINE_GAP: f32 = 2.;
 /// A block that paints as one dimmed `Image blocked` line.
 fn blocked_line(block: &Block, allow_remote: bool, gallery: &ImageGallery) -> bool {
     placeholder_caption(block, allow_remote, gallery)
-        || matches!(block, Block::Paragraph { inlines } if blocked_image_line(inlines, allow_remote).is_some())
+        || matches!(block, Block::Paragraph { inlines } if blocked_image_alts(inlines, allow_remote).is_some())
 }
 
 /// Space above `block`, as a share of the column's gap. A heading sits
@@ -2552,12 +2552,29 @@ fn render_inlines(
         ..
     } = context;
     let blocked_alpha = || layout.remote_images.map_or(1., |images| images.progress);
-    if let Some(line) = blocked_image_line(inlines, allow_remote) {
-        return vec![
+    let blocked = |at: usize, alts: &[&str], ctx: TextCtx| {
+        let alt = alts
+            .iter()
+            .copied()
+            .filter(|alt| !alt.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        visual_media(
+            BlockColumn {
+                select: ctx,
+                ..layout
+            },
+            inlines[at..].as_ptr() as usize,
+            &alt,
             layout
-                .prose(div().child(dimmed_line(line, palette).opacity(blocked_alpha())))
+                .prose(
+                    div().child(dimmed_line(blocked_text(alts), palette).opacity(blocked_alpha())),
+                )
                 .into_any_element(),
-        ];
+        )
+    };
+    if let Some(alts) = blocked_image_alts(inlines, allow_remote) {
+        return vec![blocked(0, &alts, layout.select)];
     }
     let mut out = Vec::new();
     let mut text = String::new();
@@ -2572,15 +2589,12 @@ fn render_inlines(
             && alts.len() >= 2
         {
             flush_text(&mut text, &mut ranges, context, layout, source, &mut out);
-            out.push(
-                layout
-                    .prose(
-                        div().child(
-                            dimmed_line(blocked_text(&alts), palette).opacity(blocked_alpha()),
-                        ),
-                    )
-                    .into_any_element(),
-            );
+            let ctx = if out.is_empty() {
+                layout.select
+            } else {
+                layout.select.then(Lead::Line)
+            };
+            out.push(blocked(at, &alts, ctx));
             at = end;
             continue;
         }
@@ -2670,7 +2684,7 @@ fn walk_inlines(
                     context.palette,
                     context.allow_remote,
                     context.gallery,
-                    layout,
+                    later(layout, out.len(), Lead::Line),
                 ));
             }
         }
@@ -3798,7 +3812,7 @@ pub(crate) fn image_run(inlines: &[Inline], at: usize) -> Option<(usize, Vec<&st
 /// A paragraph that is only blocked remote images (a row of social icons,
 /// each perhaps in a link) reads as one line: `Images blocked · Mastodon,
 /// Photos, RSS`. `None` for anything else.
-fn blocked_image_line(inlines: &[Inline], allow_remote: bool) -> Option<String> {
+fn blocked_image_alts(inlines: &[Inline], allow_remote: bool) -> Option<Vec<&str>> {
     fn collect<'a>(inlines: &'a [Inline], alts: &mut Vec<&'a str>) -> bool {
         inlines.iter().all(|inline| match inline {
             Inline::Image { source, alt } if summarizes_blocked_image(source) => {
@@ -3818,7 +3832,7 @@ fn blocked_image_line(inlines: &[Inline], allow_remote: bool) -> Option<String> 
     if !collect(inlines, &mut alts) || alts.len() < 2 {
         return None;
     }
-    Some(blocked_text(&alts))
+    Some(alts)
 }
 
 /// How far a wrapped `pre` line's continuation sits in from its start, so
@@ -4242,6 +4256,14 @@ fn highlight(mark: &Mark, palette: &Palette) -> Option<HighlightStyle> {
     })
 }
 
+fn visual_media(layout: BlockColumn, source: usize, alt: &str, child: AnyElement) -> AnyElement {
+    if layout.links {
+        select::visual_object(source, alt, layout.select, child)
+    } else {
+        select::non_text(child)
+    }
+}
+
 fn image_el(
     source: &ImageSource,
     alt: &str,
@@ -4250,10 +4272,11 @@ fn image_el(
     gallery: &ImageGallery,
     layout: BlockColumn,
 ) -> AnyElement {
+    let image = |child| visual_media(layout, source as *const ImageSource as usize, alt, child);
     if let ImageSource::Remote { url, width, height } = source
         && let Some(remote) = layout.remote_images
     {
-        return select::non_text(remote_image_el(
+        return image(remote_image_el(
             (url, alt),
             (*width, *height),
             palette,
@@ -4296,7 +4319,7 @@ fn image_el(
             ),
             None => frame.w(px(shown_width)),
         };
-        return select::non_text(frame.into_any_element());
+        return image(frame.into_any_element());
     }
     let label = match source {
         ImageSource::Remote { .. } if !allow_remote => {
@@ -4333,7 +4356,7 @@ fn image_el(
         .child(label);
     let mut placeholder = layout.prose(placeholder);
     placeholder.style().align_self = Some(gpui::AlignItems::FlexStart);
-    select::non_text(placeholder.into_any_element())
+    image(placeholder.into_any_element())
 }
 
 fn remote_image_el(
@@ -5812,9 +5835,9 @@ mod decode_tests {
             .iter()
             .find_map(|block| match block {
                 fell_render::Block::Paragraph { inlines }
-                    if blocked_image_line(inlines, false).is_some() =>
+                    if blocked_image_alts(inlines, false).is_some() =>
                 {
-                    blocked_image_line(inlines, false)
+                    blocked_image_alts(inlines, false).map(|alts| blocked_text(&alts))
                 }
                 _ => None,
             })
