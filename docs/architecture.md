@@ -132,6 +132,15 @@ mailbox and the newest 2,000 messages, or all messages in a smaller mailbox.
 The build continues after that point. Turning embeddings off or purging the
 build target clears the account's search selection immediately.
 
+`Store::embedding_index_status` reads the active and building keys, indexed
+and total message counts, and state in one snapshot. Counts are updated in
+the same transactions as mailbox and index changes. A skipped input with
+zero passages still counts as indexed. A completed, promoted index is
+ready. While work remains it is building, paused for an unavailable local
+provider, or in error when the local model fails to load or fails inference
+on a synthetic probe. The error field holds a fixed code and the worker
+clears it after recovery. An account with no selected key has no status.
+
 Once the replacement index is active and covers the whole mailbox, the
 worker queues that account's previous keys for removal. It removes up to 128
 messages and their passages per transaction. Cleanup resumes after reopen.

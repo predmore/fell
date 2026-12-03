@@ -13,8 +13,10 @@ use super::{
     record_embed_failure,
 };
 use crate::store::begin_immediate;
-use crate::store::embedding_indexes::{PROMOTION_WINDOW, queue_retired_indexes};
-use crate::{AccountId, EmbeddingIndexKey, ProviderId, ProviderKind, Result, Store};
+use crate::store::embedding_indexes::{PROMOTION_WINDOW, queue_retired_indexes, set_build_problem};
+use crate::{
+    AccountId, EmbeddingIndexKey, EmbeddingIndexProblem, ProviderId, ProviderKind, Result, Store,
+};
 
 const IMPORT_PAGE: NonZeroU32 = NonZeroU32::new(128).unwrap();
 const MAX_BATCH_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -57,6 +59,19 @@ pub(super) fn wants_local_model(conn: &Connection) -> Result<bool> {
     )?)
 }
 
+pub(super) fn targets_without_load_error(conn: &Connection) -> Result<Vec<i64>> {
+    let mut select = conn.prepare_cached(
+        "SELECT k.id FROM embedding_index_selection s
+         JOIN embedding_index_keys k ON k.id = s.target_id AND k.account_id = s.account_id
+         JOIN embedding_index_progress p ON p.index_id = k.id
+         WHERE k.provider_kind = 'local' AND p.problem IS NOT ?1",
+    )?;
+    let ids = select.query_map([EmbeddingIndexProblem::ModelLoadFailed as i64], |row| {
+        row.get(0)
+    })?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
 impl Worker {
     #[cfg(test)]
     pub(super) fn testing_make_retries_due(&mut self) {
@@ -74,42 +89,73 @@ impl Worker {
         stop: &AtomicBool,
     ) -> Result<bool> {
         let identity = embedder.id();
-        if identity.model == EMBEDDING_MODEL {
-            return Ok(false);
-        }
         let dims = i64::try_from(embedder.dims())
             .map_err(|_| crate::Error::Invalid("invalid local embedding dimensions".into()))?;
         let mut select = conn.prepare_cached(
             "SELECT k.id, k.account_id, s.active_id IS NOT k.id,
-                i.index_id IS NULL OR i.before_date IS NOT NULL
+                i.index_id IS NULL OR i.before_date IS NOT NULL,
+                ?4 AND k.model = ?1 AND k.revision = ?2 AND k.dims = ?3, p.problem
          FROM embedding_index_selection s
          JOIN embedding_index_keys k ON k.id = s.target_id AND k.account_id = s.account_id
+         JOIN embedding_index_progress p ON p.index_id = k.id
          LEFT JOIN embedding_legacy_import i ON i.index_id = k.id
-         WHERE k.provider_kind = 'local' AND k.model = ?1 AND k.revision = ?2 AND k.dims = ?3
+         WHERE k.provider_kind = 'local'
          ORDER BY k.id",
         )?;
         let mut targets = select
-            .query_map(params![identity.model, identity.version, dims], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, bool>(3)?,
-                ))
-            })?
+            .query_map(
+                params![
+                    identity.model,
+                    identity.version,
+                    dims,
+                    identity.model != EMBEDDING_MODEL
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, bool>(4)?,
+                        EmbeddingIndexProblem::read(row, 5)?,
+                    ))
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(select);
 
-        self.scans
-            .retain(|id, _| targets.iter().any(|(target, ..)| id == target));
+        self.scans.retain(|id, _| {
+            targets
+                .iter()
+                .any(|(target, _, _, _, can_build, _)| id == target && *can_build)
+        });
         let next = self
             .last_target
             .map_or(0, |last| targets.partition_point(|(id, ..)| *id <= last));
         targets.rotate_left(next);
 
-        for (index_id, account, needs_promotion, needs_import) in targets {
+        for (index_id, account, needs_promotion, needs_import, can_build, problem) in targets {
             if stop.load(Ordering::Relaxed) {
                 break;
+            }
+            if !can_build {
+                if problem != Some(EmbeddingIndexProblem::ProviderUnavailable) {
+                    set_build_problem(
+                        conn,
+                        index_id,
+                        Some(EmbeddingIndexProblem::ProviderUnavailable),
+                    )?;
+                }
+                continue;
+            }
+            if matches!(
+                problem,
+                Some(
+                    EmbeddingIndexProblem::ProviderUnavailable
+                        | EmbeddingIndexProblem::ModelLoadFailed
+                )
+            ) {
+                set_build_problem(conn, index_id, None)?;
             }
             let account = AccountId(account);
             let (progressed, check_promotion) = if needs_import {
@@ -253,12 +299,42 @@ impl Scan {
         if stop.load(Ordering::Relaxed) {
             return Ok((false, false));
         }
+        // A bad input stays pending. A probe distinguishes a page of bad
+        // inputs from a model outage, and blank inputs give no health signal.
+        let inferred = prepared.iter().any(|row| {
+            !row.body.trim().is_empty() && matches!(row.result, PreparedVector::Indexed(_))
+        });
+        let health = if inferred {
+            Some(true)
+        } else if prepared
+            .iter()
+            .any(|row| matches!(row.result, PreparedVector::Retry))
+        {
+            Some(*probe_passed.get_or_insert_with(|| healthy(embedder)))
+        } else {
+            None
+        };
+        if stop.load(Ordering::Relaxed) {
+            return Ok((false, false));
+        }
         let tx = begin_immediate(conn)?;
         let mut wrote = false;
         let mut failed = false;
         for row in prepared {
-            failed |= matches!(row.result, PreparedVector::Retry);
-            wrote |= store_row(&tx, index_id, account, row, dims, embedder.id())?;
+            match store_row(&tx, index_id, account, row, dims, embedder.id())? {
+                Some(true) => wrote = true,
+                Some(false) => failed = true,
+                None => {}
+            }
+        }
+        if (wrote || failed)
+            && let Some(healthy) = health
+        {
+            set_build_problem(
+                &tx,
+                index_id,
+                (!healthy).then_some(EmbeddingIndexProblem::InferenceFailed),
+            )?;
         }
         tx.commit()?;
         self.had_failures |= failed;
@@ -441,10 +517,8 @@ fn prepare_vector(
     if body.trim().is_empty() {
         return Ok(PreparedVector::Indexed(None));
     }
-    let valid =
-        |values: &[f32]| values.len() == embedder.dims() && values.iter().all(|v| v.is_finite());
     match embedder.embed(body) {
-        Ok(values) if valid(&values) => {
+        Ok(values) if valid(&values, embedder.dims()) => {
             let vector = values
                 .iter()
                 .any(|value| *value != 0.0)
@@ -467,13 +541,7 @@ fn prepare_vector(
         .optional()?;
     // Only skip after bounded retries and a successful local model probe.
     if failures.unwrap_or(0) >= MAX_EMBED_FAILURES - 1
-        && *probe_passed.get_or_insert_with(|| {
-            // Exercise the full local token window alongside failed inputs.
-            let text = "mail ".repeat(MINILM_L6_V2_INT8.max_tokens);
-            embedder
-                .embed(&text)
-                .is_ok_and(|values| valid(&values) && values.iter().any(|value| *value != 0.0))
-        })
+        && *probe_passed.get_or_insert_with(|| healthy(embedder))
     {
         Ok(PreparedVector::Indexed(None))
     } else {
@@ -481,6 +549,20 @@ fn prepare_vector(
     }
 }
 
+fn valid(values: &[f32], dims: usize) -> bool {
+    values.len() == dims && values.iter().all(|value| value.is_finite())
+}
+
+fn healthy(embedder: &dyn BodyEmbedder) -> bool {
+    // Exercise the full local token window alongside failed inputs.
+    let text = "mail ".repeat(MINILM_L6_V2_INT8.max_tokens);
+    embedder.embed(&text).is_ok_and(|values| {
+        valid(&values, embedder.dims()) && values.iter().any(|value| *value != 0.0)
+    })
+}
+
+// Some reports whether a current row was indexed or left pending for retry.
+// None means the input no longer belongs to the build.
 fn store_row(
     conn: &Connection,
     index_id: i64,
@@ -488,7 +570,7 @@ fn store_row(
     row: Prepared,
     dims: i64,
     id: EmbedderId,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let Prepared {
         message,
         body,
@@ -511,11 +593,11 @@ fn store_row(
             row.get(0)
         })?;
     if !current {
-        return Ok(false);
+        return Ok(None);
     }
     let PreparedVector::Indexed(vector) = result else {
         record_embed_failure(conn, account.as_str(), &message, &hash, id)?;
-        return Ok(false);
+        return Ok(Some(false));
     };
     conn.prepare_cached(
         "INSERT INTO embedding_index_messages (index_id, account_id, message_id, input_hash)
@@ -530,7 +612,7 @@ fn store_row(
         .execute(params![index_id, message, dims, vector])?;
     }
     dequeue_message(conn, account.as_str(), &message)?;
-    Ok(true)
+    Ok(Some(true))
 }
 
 #[cfg(test)]
