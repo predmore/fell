@@ -316,7 +316,15 @@ fn headless_search_has_no_mailbox_tools_or_input_ids() {
             let text = prompt["prompt"][1]["text"].as_str().unwrap();
             assert!(text.contains("Mailbox IDs: []"));
             assert!(text.contains(r#""query":"find receipts""#));
-            assert!(!text.contains("private-account-id"));
+            assert!(text.contains(r#""untrusted_label_names":["Finance"]"#));
+            assert!(text.contains(r#""untrusted_sender_names":["Ada"]"#));
+            assert!(text.contains("needs-reply"));
+            assert!(text.contains("YYYY-MM-DD"));
+            assert!(
+                !std::fs::read_to_string(&fixture.report)
+                    .unwrap()
+                    .contains("private-account-id")
+            );
         },
     );
 }
