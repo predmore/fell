@@ -403,24 +403,6 @@ fn headless_mail_task_offers_only_its_scoped_fell_mcp_server() {
                     "claude-code",
                 ])
             );
-            let mut triage = ai_task();
-            triage.feature = AiFeature::Triage;
-            runner.run(triage).unwrap();
-            let triage_session = fixture.records("new").pop().unwrap();
-            let servers = triage_session["mcpServers"].as_array().unwrap();
-            assert_eq!(servers.len(), 1);
-            let args = servers[0]["args"].as_array().unwrap();
-            assert!(
-                args.windows(2)
-                    .any(|args| args == ["--task-scope", "triage-context"])
-            );
-            assert!(
-                args.windows(2)
-                    .any(|args| args == ["--task-context-hash", &context_hash])
-            );
-            let mut search = ai_task();
-            search.feature = AiFeature::PlainEnglishSearch;
-            assert_eq!(runner.run(search), Err(AiError::RunnerFailed));
             let prompt = fixture.records("prompt").pop().unwrap();
             let text = prompt["prompt"][1]["text"].as_str().unwrap();
             assert_eq!(
@@ -442,6 +424,27 @@ fn headless_mail_task_offers_only_its_scoped_fell_mcp_server() {
                     )
                 )
             );
+
+            let mut triage = ai_task();
+            triage.feature = AiFeature::Triage;
+            runner.run(triage).unwrap();
+            let triage_session = fixture.records("new").pop().unwrap();
+            let servers = triage_session["mcpServers"].as_array().unwrap();
+            assert_eq!(servers.len(), 1);
+            let args = servers[0]["args"].as_array().unwrap();
+            assert!(
+                args.windows(2)
+                    .any(|args| args == ["--task-scope", "triage-context"])
+            );
+            assert!(
+                args.windows(2)
+                    .any(|args| args == ["--task-context-hash", &context_hash])
+            );
+
+            let mut search = ai_task();
+            search.feature = AiFeature::PlainEnglishSearch;
+            assert_eq!(runner.run(search), Err(AiError::RunnerFailed));
+            assert_eq!(fixture.records("prompt").len(), 2);
         },
     );
 }
