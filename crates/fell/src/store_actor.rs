@@ -15,7 +15,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use fell_agent::MailCitation;
-use fell_core::{AccountId, ListKey, MessageId, Result as CoreResult, Store, ThreadId, diagnostic};
+use fell_core::{
+    AccountId, ListKey, MessageId, Result as CoreResult, Store, ThreadId,
+    ai_policy::{AiFeature, AiPolicy},
+    diagnostic,
+};
 use futures::channel::{mpsc::UnboundedSender, oneshot};
 
 use crate::worker::{Restart, Worker, WorkerEvent};
@@ -193,6 +197,30 @@ impl StoreClient {
         } else {
             &self.interactive
         }
+    }
+
+    pub(crate) fn ask_harness(
+        &self,
+        account: AccountId,
+    ) -> oneshot::Receiver<CoreResult<Option<String>>> {
+        send(
+            self.background_lane(),
+            move |store| {
+                let settings = store.ai_feature_settings(&account, AiFeature::Ask)?;
+                if !settings.enabled {
+                    return Ok(None);
+                }
+                let Ok(config) = crate::agent_config::current() else {
+                    return Ok(None);
+                };
+                let policy = settings.policy(config.selected(), |id| config.locality(id));
+                Ok(match policy {
+                    AiPolicy::Allowed { harness_id, .. } => Some(harness_id),
+                    AiPolicy::Denied(_) => None,
+                })
+            },
+            None,
+        )
     }
 
     /// Resolve IDs only in the account that offered them.

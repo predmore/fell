@@ -57,6 +57,11 @@ impl HostState {
 /// Which context a message carried, as the chip showed it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Chip {
+    AskThread {
+        account: String,
+        id: String,
+        subject: String,
+    },
     Draft {
         id: String,
         subject: String,
@@ -74,6 +79,10 @@ pub enum Chip {
 impl Chip {
     pub fn label(&self) -> String {
         match self {
+            Self::AskThread { subject, .. } if subject.trim().is_empty() => {
+                "About this conversation".into()
+            }
+            Self::AskThread { subject, .. } => format!("About: {subject}"),
             Self::Draft { subject, .. } if subject.trim().is_empty() => "Draft".into(),
             Self::Draft { subject, .. } => format!("Draft · {subject}"),
             Self::Thread { subject, .. } => subject.clone(),
@@ -355,6 +364,8 @@ pub struct Session {
     pub generation: u64,
     /// The running turn is being stopped to send the queue (a steer).
     pub steering: bool,
+    /// An Ask prompt is waiting for its account and harness consent check.
+    pub checking_ask: bool,
     /// Permission cards still waiting.
     pending: usize,
     /// The lowest item changed since the view last drew, so it re-measures
@@ -421,6 +432,7 @@ impl Session {
             ever_ready: false,
             generation: 0,
             steering: false,
+            checking_ask: false,
             pending: 0,
             changed_from: None,
             revision: 0,

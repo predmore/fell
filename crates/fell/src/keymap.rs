@@ -141,6 +141,7 @@ pub enum Action {
     AcceptAgentSuggestion,
     ThreadsWithSuggestions,
     AgentPanel,
+    AskThread,
     StopAgent,
     NewAgentSession,
     AgentGrants,
@@ -252,6 +253,7 @@ impl Action {
             Self::AcceptAgentSuggestion => "Accept first agent suggestion",
             Self::ThreadsWithSuggestions => "Threads with suggestions",
             Self::AgentPanel => "Agent panel",
+            Self::AskThread => "Ask about conversation",
             Self::StopAgent => "Stop agent",
             Self::NewAgentSession => "New agent session",
             Self::AgentGrants => "Agent mail access",
@@ -376,6 +378,7 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
         "Agents",
         &[
             Action::AgentPanel,
+            Action::AskThread,
             Action::StopAgent,
             Action::NewAgentSession,
             Action::AgentGrants,
@@ -520,6 +523,7 @@ fn default_bindings() -> Vec<Binding> {
     bind(&[KeyId::Char('/')], Action::Search, None);
     bind(&[KeyId::Char('n')], Action::NextHit, None);
     bind(&[KeyId::Char('N')], Action::PreviousHit, None);
+    bind(&[KeyId::Char('A')], Action::AskThread, None);
     bind(
         &[KeyId::Char('g'), KeyId::Char('i')],
         Action::Inbox,

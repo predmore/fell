@@ -396,6 +396,56 @@ fn shift_enter_adds_a_line_and_the_chip_rides_along() {
 }
 
 #[test]
+fn thread_ask_keeps_its_conversation_until_sent_or_removed() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    panel.attach_thread_ask("acct".into(), "original".into(), "Lunch plans".into());
+    let context = Context {
+        chip: Some(Chip::Thread {
+            id: "new".into(),
+            subject: "New conversation".into(),
+        }),
+        ..Context::default()
+    };
+    assert_eq!(panel.cursor, Some(Cursor::Prompt));
+    assert_eq!(
+        panel.chip_label(&context).as_deref(),
+        Some("About: Lunch plans")
+    );
+    type_text(&mut panel, "When are we meeting?", now);
+    let Outcome::Handled(effects) = panel.key(enter(), &context, now) else {
+        panic!("sent Ask prompt");
+    };
+    assert_eq!(
+        effects,
+        [Effect::Send {
+            text: "When are we meeting?".into(),
+            chips: vec![Chip::AskThread {
+                account: "acct".into(),
+                id: "original".into(),
+                subject: "Lunch plans".into(),
+            }],
+        }]
+    );
+    panel.attach_thread_ask("acct".into(), "original".into(), "Lunch plans".into());
+    panel.key(Key::Backspace, &context, now);
+    assert!(panel.chip_label(&context).is_none());
+}
+
+#[test]
+fn later_prompts_wait_for_the_ask_consent_check() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    panel.session_mut().unwrap().checking_ask = true;
+    type_text(&mut panel, "And what about Wednesday?", now);
+    panel.key(enter(), &Context::default(), now);
+    assert!(panel.session().unwrap().queue.is_some());
+    assert!(panel.send_queue().is_none());
+    panel.session_mut().unwrap().checking_ask = false;
+    assert!(matches!(panel.send_queue(), Some(Effect::Send { .. })));
+}
+
+#[test]
 fn backspace_on_an_empty_prompt_drops_the_chip_for_one_message() {
     let now = Instant::now();
     let mut panel = ready_panel(now);

@@ -133,6 +133,7 @@ See [Compose](ux.md#compose-styled-markdown-you-edit-as-plain-text) for editor c
 | Action | Keys |
 | --- | --- |
 | Agent panel | `space a p` |
+| Ask about conversation | `A` |
 | Stop agent | `space a c` |
 | New agent session | `space a +` |
 | Agent mail access | `space a g` |

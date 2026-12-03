@@ -74,6 +74,7 @@ pub enum Cursor {
 pub enum Effect {
     /// Launch the account's harness.
     Start,
+    AskThread,
     Send {
         text: String,
         chips: Vec<Chip>,
@@ -425,7 +426,7 @@ impl Panel {
         let mut labels = Vec::new();
         for chip in chips {
             match chip {
-                Chip::Thread { .. } => threads += 1,
+                Chip::Thread { .. } | Chip::AskThread { .. } => threads += 1,
                 Chip::Threads { ids, .. } => threads += ids.len(),
                 Chip::Draft { .. } => labels.push(chip.label()),
             }
@@ -440,6 +441,18 @@ impl Panel {
     pub fn drop_chip(&mut self) {
         self.chip_dropped = true;
         self.held_chips = None;
+    }
+
+    pub fn attach_thread_ask(&mut self, account: String, id: String, subject: String) {
+        self.held_chips = Some(vec![Chip::AskThread {
+            account,
+            id,
+            subject,
+        }]);
+        self.chip_dropped = false;
+        if self.waiting_card().is_none() {
+            self.focus_prompt_insert();
+        }
     }
 
     /// Send what the prompt holds: now, or queued behind a running turn or
@@ -463,7 +476,8 @@ impl Panel {
         let Some(session) = self.session_mut() else {
             return Vec::new();
         };
-        let busy = session.running() || !matches!(session.state, HostState::Ready);
+        let busy =
+            session.running() || session.checking_ask || !matches!(session.state, HostState::Ready);
         if steer && session.running() {
             // Stop the turn; whatever is typed or queued goes as a steer.
             if has_text {
@@ -526,7 +540,7 @@ impl Panel {
     /// harness starts).
     pub fn send_queue(&mut self) -> Option<Effect> {
         let session = self.session_mut()?;
-        if session.running() || !matches!(session.state, HostState::Ready) {
+        if session.running() || session.checking_ask || !matches!(session.state, HostState::Ready) {
             return None;
         }
         let queued = session.queue.take()?;

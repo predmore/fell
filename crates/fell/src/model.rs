@@ -4037,6 +4037,12 @@ impl Session {
                 self.count.clear();
                 self.toggle_agent_panel();
             }
+            Action::AskThread => {
+                self.count.clear();
+                if self.pane == Pane::Conversation && !self.all_inboxes {
+                    step.agent.push(crate::agent_panel::Effect::AskThread);
+                }
+            }
             Action::StopAgent => {
                 self.count.clear();
                 step.agent.extend(self.agent_panel.stop());
