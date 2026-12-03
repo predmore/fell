@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 pub use fell_api::ai::{TriageCategory, TriagePriority};
 pub use reply::TriageReply;
-pub(crate) use resolution::{undo_resolution, undo_snooze_resolution};
+pub(crate) use resolution::{REPLY_OPENED, undo_resolution, undo_snooze_resolution};
 
 use crate::notes::{Suggestion, display_safe};
 use crate::store::{WriteTx, immediate_transaction, label_names};
@@ -731,6 +731,105 @@ mod tests {
                 .is_none()
         );
         assert!(store.undo(&account).is_err());
+    }
+
+    #[test]
+    fn accepting_a_triage_reply_saves_a_personal_draft_atomically() {
+        use crate::compose::{DraftFields, ReplyParts, StoredCompose};
+
+        let store = Store::open_in_memory().unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO accounts VALUES ('a', 'One', 'a@example.test', 'bridge')",
+                [],
+            )
+            .unwrap();
+        message(&store, "a", "first", "t");
+        message(&store, "a", "other", "other");
+        let account = AccountId("a".into());
+        let thread = ThreadId("t".into());
+        let input = store.triage_task_input(&account, &thread).unwrap().unwrap();
+        let reply = serde_json::json!({
+            "category": "work",
+            "priority": "normal",
+            "needs_reply": true,
+            "actions": ["reply", "archive"],
+            "explanation": "The sender asked a question.",
+            "citations": ["m1"]
+        });
+        let id = store
+            .record_triage_reply(&input, reply, "fixture", 100)
+            .unwrap()
+            .unwrap()
+            .id;
+        let mut draft = StoredCompose {
+            id: "c129".into(),
+            account_id: account.clone(),
+            fields: DraftFields {
+                from: "a@example.test".into(),
+                to: vec!["sender@example.test".into()],
+                subject: "Re: Notes".into(),
+                in_reply_to: Some("first".into()),
+                ..Default::default()
+            },
+            body: String::new(),
+            files: Vec::new(),
+            identities: Vec::new(),
+            managed_signature: None,
+            owner: String::new(),
+            reply: ReplyParts::default(),
+        };
+        let pending = || store.pending_triage_suggestion(&account, &thread).unwrap();
+        assert!(store.save_triage_reply(&draft, &thread, id, 1).is_err());
+        let mut wrong = draft.clone();
+        wrong.fields.in_reply_to = Some("other".into());
+        assert!(store.save_triage_reply(&wrong, &thread, id, 0).is_err());
+
+        store
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER refuse_reply_save BEFORE INSERT ON compose_drafts BEGIN
+                SELECT RAISE(ABORT, 'fixture failed save');
+             END;",
+            )
+            .unwrap();
+        assert!(store.save_triage_reply(&draft, &thread, id, 0).is_err());
+        assert!(store.load_compose(&draft.id).unwrap().is_none());
+        assert_eq!(pending().unwrap().id, id);
+        assert!(store.undo(&account).is_err());
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER refuse_reply_save")
+            .unwrap();
+
+        let opening = store.save_triage_reply(&draft, &thread, id, 0).unwrap();
+        assert!(pending().is_none());
+        assert_eq!(store.load_compose(&draft.id).unwrap().unwrap(), draft);
+        store.rollback_triage_reply(opening).unwrap();
+        assert!(store.load_compose(&draft.id).unwrap().is_none());
+        assert_eq!(pending().unwrap().id, id);
+
+        let opened = store.save_triage_reply(&draft, &thread, id, 0).unwrap();
+        draft.body = "A person's reply".into();
+        store.save_compose_text(&draft).unwrap();
+        let (_, notice, _) = store.undo_with_note(&account).unwrap();
+        assert_eq!(
+            notice.as_deref(),
+            Some("Reply draft kept · suggestion restored")
+        );
+        assert_eq!(pending().unwrap().id, id);
+        assert_eq!(
+            store.load_compose(&draft.id).unwrap().unwrap().body,
+            draft.body
+        );
+        store.rollback_triage_reply(opened).unwrap();
+        assert!(store.save_triage_reply(&draft, &thread, id, 0).is_err());
+        assert_eq!(
+            store.load_compose(&draft.id).unwrap().unwrap().body,
+            draft.body
+        );
+        assert!(store.outbox(&account).unwrap().is_empty());
     }
 
     #[test]

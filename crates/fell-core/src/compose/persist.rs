@@ -12,7 +12,7 @@ use fs4::fs_std::FileExt;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::store::Store;
-use crate::{AccountId, Result};
+use crate::{AccountId, Error, MessageId, Result, ThreadId};
 
 use super::frontmatter::{AttachmentRef, DraftFields, write_draft};
 use super::mime::ResolvedFile;
@@ -45,6 +45,13 @@ impl StoredCompose {
         // reopened editor reconstructs from the locally stored draft.
         super::digest::sha256(write_draft(&self.fields, &self.body).as_bytes())
     }
+}
+
+/// Identifies the new draft to roll back if opening its editor fails.
+pub struct TriageReplyDraft {
+    account: AccountId,
+    id: String,
+    action: i64,
 }
 
 /// One compose draft as the inbox's drafts list shows it.
@@ -489,6 +496,78 @@ impl Store {
         self.seal_private_files()?;
         tx.commit()?;
         Ok(action)
+    }
+
+    /// Save a person's new reply draft and accept the exact triage proposal.
+    pub fn save_triage_reply(
+        &self,
+        draft: &StoredCompose,
+        thread: &ThreadId,
+        proposal: i64,
+        position: usize,
+    ) -> Result<TriageReplyDraft> {
+        let tx = crate::store::begin_immediate(&self.conn)?;
+        let unavailable = || Error::Action("The reply target is unavailable".into());
+        let parent = draft
+            .fields
+            .in_reply_to
+            .as_ref()
+            .map(MessageId::new)
+            .ok_or_else(unavailable)?;
+        if !draft.owner.is_empty()
+            || self
+                .thread_for_message(&draft.account_id, &parent)?
+                .as_ref()
+                != Some(thread)
+        {
+            return Err(unavailable());
+        }
+        let exists = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM compose_drafts WHERE id = ?1)",
+            [&draft.id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if exists {
+            return Err(Error::Action("The reply draft already exists".into()));
+        }
+        let action =
+            self.accept_triage_reply_in(&tx, &draft.account_id, thread, proposal, position)?;
+        save_compose_in(&tx, draft, Some(&draft.files), None)?;
+        self.seal_private_files()?;
+        tx.commit()?;
+        Ok(TriageReplyDraft {
+            account: draft.account_id.clone(),
+            id: draft.id.clone(),
+            action,
+        })
+    }
+
+    /// Roll back a reply whose editor failed to open.
+    pub fn rollback_triage_reply(&self, draft: TriageReplyDraft) -> Result<()> {
+        let tx = crate::store::begin_immediate(&self.conn)?;
+        let changed = tx.execute(
+            "UPDATE local_actions SET undone = 1
+             WHERE id = ?1 AND account_id = ?2 AND kind = 'accept_suggestion'
+               AND summary = ?3 AND undone = 0",
+            params![
+                draft.action,
+                draft.account.as_str(),
+                crate::triage_suggestions::REPLY_OPENED
+            ],
+        )?;
+        if changed != 0 {
+            crate::triage_suggestions::undo_resolution(&tx, &draft.account, draft.action, true)?;
+            let belongs_to_account = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM compose_drafts WHERE id = ?1 AND account_id = ?2)",
+                params![draft.id, draft.account.as_str()],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if belongs_to_account {
+                delete_compose_in(&tx, &draft.id)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Remove a reply that failed to open and restore its exact suggestion.

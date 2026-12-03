@@ -8,6 +8,8 @@ use crate::notes::Suggestion;
 use crate::store::{label_names, local_action_transaction};
 use crate::{AccountId, Error, LocalAction, Result, Store, ThreadId};
 
+pub(crate) const REPLY_OPENED: &str = "Triage reply opened";
+
 impl Store {
     /// Apply one action from the current proposal and resolve it atomically.
     pub fn accept_triage_suggestion(
@@ -83,6 +85,25 @@ impl Store {
         resolve(&tx, id, action.id, "dismissed")?;
         tx.commit()?;
         Ok(action)
+    }
+
+    pub(crate) fn accept_triage_reply_in(
+        &self,
+        conn: &Connection,
+        account: &AccountId,
+        thread: &ThreadId,
+        id: i64,
+        position: usize,
+    ) -> Result<i64> {
+        let proposal = self.exact_pending_triage_suggestion(account, thread, id)?;
+        if proposal.actions.get(position) != Some(&Suggestion::Reply) {
+            return Err(proposal_changed());
+        }
+        ensure_action_schema(conn)?;
+        let action =
+            insert_local_action(conn, account, ActionKind::AcceptSuggestion, REPLY_OPENED)?;
+        resolve(conn, id, action.id, "accepted")?;
+        Ok(action.id)
     }
 
     fn exact_pending_triage_suggestion(
