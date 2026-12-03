@@ -773,6 +773,7 @@ impl Store {
         crate::embed::ensure_embedding_schema(&conn)?;
         conn.execute_batch(embedding_indexes::SCHEMA)?;
         conn.execute_batch(embedding_indexes::SELECTION_SCHEMA)?;
+        conn.execute_batch(embedding_indexes::RETIREMENT_SCHEMA)?;
         embedding_indexes::ensure_search_log(&conn)?;
         // Summaries first: every write transaction refreshes them on commit,
         // including the one that installs the threading triggers. Then the
