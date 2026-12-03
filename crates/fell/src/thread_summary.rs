@@ -3,6 +3,8 @@
 //! pinned context through its scoped Fell MCP server.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use fell_agent::ai::{
     AcpRunner, AiCancel, AiContextMcp, AiError, AiLaunch, AiRunner, AiTaskOutput, AiTaskSpec,
@@ -17,7 +19,55 @@ pub(crate) struct SummaryRequest {
     pub account: AccountId,
     pub thread: ThreadId,
     pub refresh: bool,
-    pub cancel: AiCancel,
+    pub cancel: SummaryCancel,
+}
+
+/// The reader can cancel a running task or its uncommitted cache write.
+#[derive(Clone, Default)]
+pub(crate) struct SummaryCancel {
+    runner: AiCancel,
+    state: Arc<AtomicU8>,
+}
+
+impl SummaryCancel {
+    const RUNNING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const COMMITTING: u8 = 2;
+
+    pub fn cancel(&self) -> bool {
+        if self
+            .state
+            .compare_exchange(
+                Self::RUNNING,
+                Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        self.runner.cancel();
+        true
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::CANCELLED || self.runner.is_cancelled()
+    }
+
+    /// Give cancellation and the final commit a single decision point.
+    pub fn begin_commit(&self) -> bool {
+        !self.is_cancelled()
+            && self
+                .state
+                .compare_exchange(
+                    Self::RUNNING,
+                    Self::COMMITTING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,15 +129,15 @@ fn summarize(
             PreparedSummary::Generate(work) => work,
         };
     check_cancel(&request.cancel)?;
-    let result =
-        run(store, &work, work.task(request.cancel.clone())).map_err(SummaryError::Runner)?;
+    let result = run(store, &work, work.task(request.cancel.runner.clone()))
+        .map_err(SummaryError::Runner)?;
     check_cancel(&request.cancel)?;
     let config = config().map_err(|_| SummaryError::PolicyChanged)?;
     block_on(store.record(work, result.into_json(), config, request.cancel))
         .map_err(|_| SummaryError::Storage)?
 }
 
-pub(crate) fn check_cancel(cancel: &AiCancel) -> Result<(), SummaryError> {
+pub(crate) fn check_cancel(cancel: &SummaryCancel) -> Result<(), SummaryError> {
     if cancel.is_cancelled() {
         Err(SummaryError::Runner(AiError::Cancelled))
     } else {
@@ -178,7 +228,7 @@ mod tests {
             account: account.clone(),
             thread: thread.clone(),
             refresh,
-            cancel: AiCancel::default(),
+            cancel: SummaryCancel::default(),
         };
         assert_eq!(
             summarize(&store, request(false), config, |_, _, _| {
@@ -193,6 +243,19 @@ mod tests {
         );
         let cached = block_on(store.status(account, thread)).unwrap().unwrap();
         assert_eq!(cached.map(|status| status.cached), Some(saved));
+    }
+
+    #[test]
+    fn cancel_and_commit_cannot_both_start() {
+        let cancelled = SummaryCancel::default();
+        assert!(cancelled.cancel());
+        assert!(!cancelled.begin_commit());
+        assert!(cancelled.runner.is_cancelled());
+
+        let committing = SummaryCancel::default();
+        assert!(committing.begin_commit());
+        assert!(!committing.cancel());
+        assert!(!committing.is_cancelled());
     }
 
     #[test]

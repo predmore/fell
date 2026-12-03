@@ -7722,6 +7722,10 @@ impl Render for Inbox {
                 reader_current && preview_current && self.session.pane == Pane::Conversation
             })
             .and_then(|thread| self.summary.frame(thread, cx));
+        let scroll_to_summary = panes.1
+            && !picker_holds_reader
+            && matches!(summary, Some(thread_summary::Frame::Summary { .. }))
+            && std::mem::take(&mut self.summary.scroll_to_card);
         self.conv_message_start = usize::from(note_slot) + usize::from(summary.is_some());
         let opening_title = self.active_opening_reader();
         // The pane transition already provides the narrow reader's title fade.
@@ -7763,6 +7767,7 @@ impl Render for Inbox {
                     && self.conv_layout_current
                     && !viewing_note
                     && !reveal_attachment
+                    && !scroll_to_summary
                     && reflow.is_none()
                     && (!scrolling_to_target
                         || self.reveal == (Reveal::Reading { selected: false })),
@@ -7794,6 +7799,7 @@ impl Render for Inbox {
             feedback,
             agent_note,
             summary,
+            reveal_summary: scroll_to_summary,
             pin,
             note_details_only,
             note_expanded_in_band: !self.session.agent_notes.collapsed,
@@ -7811,7 +7817,11 @@ impl Render for Inbox {
             outgoing_placeholders: self.motion.body_placeholders(),
             tail_padding,
             disclosures: self.motion.disclosures(&self.session, now),
-            anchor: returning.map(|(anchor, _)| anchor).or(anchor),
+            anchor: if scroll_to_summary {
+                None
+            } else {
+                returning.map(|(anchor, _)| anchor).or(anchor)
+            },
             frames: self.frames.clone(),
             attachment_download: self.attachment_download.clone(),
             attachment_metadata: self.attachment_metadata.frame(
@@ -8478,6 +8488,7 @@ struct ConvFrame {
     body_scroll: Option<BodyScrollHold>,
     agent_note: Option<agent_notes::NoteFrame>,
     summary: Option<thread_summary::Frame>,
+    reveal_summary: bool,
     pin: Option<agent_notes::PinnedFrame>,
     note_details_only: bool,
     note_expanded_in_band: bool,
@@ -12912,6 +12923,7 @@ fn conversation(
         |(reader, _)| reader.arrival,
     );
     let chip_probe = (live.0 && frame.reveal_attachment).then(LayoutSlot::default);
+    let summary_probe = (live.0 && frame.reveal_summary).then(LayoutSlot::default);
     let hold = frame
         .anchor
         .filter(|_| leaving.is_none() && scroll.is_some() && chip_probe.is_none())
@@ -13279,21 +13291,28 @@ fn conversation(
                     })
                     .map(IntoElement::into_any_element);
                 let summary = frame.summary.as_ref().map(|summary| {
-                    thread_summary::render(summary, theme, columns, live, window, cx)
+                    let inner = thread_summary::render(summary, theme, columns, live, window, cx);
+                    match &summary_probe {
+                        Some(slot) => LayoutProbe {
+                            inner,
+                            slot: slot.clone(),
+                        }
+                        .into_any_element(),
+                        None => inner,
+                    }
                 });
                 let body = conversation_body(
                     note.into_iter().chain(summary).chain(messages),
                     scroll.clone(),
                     hold,
                     (
-                        leaving
-                            .is_none()
-                            .then(|| {
+                        summary_probe
+                            .map(BodyLanding::Summary)
+                            .or_else(|| {
                                 frame.web.values().find_map(|web| {
                                     web.continuation.clone().map(BodyLanding::Continuation)
                                 })
                             })
-                            .flatten()
                             .or_else(|| chip_probe.map(BodyLanding::Attachment)),
                         frame.body_scroll.clone(),
                     ),
@@ -13435,6 +13454,7 @@ fn message_cursor_mark(theme: &Theme, cursor: f32, inset: f32, top: f32) -> gpui
 }
 
 enum BodyLanding {
+    Summary(LayoutSlot),
     Attachment(LayoutSlot),
     Continuation(Continuation),
 }
@@ -13479,6 +13499,11 @@ fn conversation_body(
         return body;
     };
     let mut landing = match (hold, landing) {
+        (_, Some(BodyLanding::Summary(probe))) => {
+            let mut landing = LandingHold::reveal(body, scroll, probe, frames);
+            landing.y = Some(px(0.));
+            landing
+        }
         (_, Some(BodyLanding::Continuation(continuation))) => {
             LandingHold::continue_body(body, scroll, continuation, frames)
         }

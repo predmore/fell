@@ -92,8 +92,8 @@ In the reader, `gS` opens a conversation summary or collapses it. Summary
 generation needs account consent, a configured harness, and its Read
 scope. The card shows the harness and time and marks a saved summary
 stale when its context changes. With the card focused, `r` regenerates and
-`Esc` collapses it. Cancel stops a running request and leaves any saved
-summary in place. Use `Tab` and `Enter` to open a cited message. A message
+`Esc` collapses it. Cancel stops a request before its cache commit and
+leaves any saved summary in place. Use `Tab` and `Enter` to open a cited message. A message
 in earlier related mail opens its conversation. Press `Backspace` or choose
 Back to summary to return.
 Fell shows the summary as plain text.

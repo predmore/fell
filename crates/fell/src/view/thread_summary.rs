@@ -3,22 +3,19 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use fell_agent::{
-    MailCitation,
-    ai::{AiCancel, AiError},
-};
+use fell_agent::{MailCitation, ai::AiError};
 use fell_api::{
     AccountId, ThreadId,
     ai::{CitedSummaryText, SummaryCitation, ThreadSummaryStatus},
 };
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, FocusHandle, FontWeight, Window, div, point,
-    prelude::*, px, rgb,
+    AnyElement, App, Context, ElementId, Entity, FocusHandle, FontWeight, Window, div, prelude::*,
+    px, rgb,
 };
 
 use crate::model::Overlay;
 use crate::present::Pane;
-use crate::thread_summary::{SummaryError, SummaryRequest, summarize_thread};
+use crate::thread_summary::{SummaryCancel, SummaryError, SummaryRequest, summarize_thread};
 
 use super::{Inbox, InboxWindow, Live, MESSAGE_PAD_PX, ReaderColumns, Theme, accounts};
 
@@ -27,6 +24,7 @@ pub(super) struct View {
     card: Option<Card>,
     related: Option<ThreadId>,
     generation: u64,
+    pub(super) scroll_to_card: bool,
 }
 
 struct Card {
@@ -34,7 +32,7 @@ struct Card {
     focus: FocusHandle,
     buttons: HashMap<Control, FocusHandle>,
     saved: Option<Rc<ThreadSummaryStatus>>,
-    pending: Option<AiCancel>,
+    pending: Option<SummaryCancel>,
     error: Option<SummaryError>,
 }
 
@@ -125,6 +123,7 @@ impl View {
         if self.related.as_ref().is_none_or(|id| id.as_str() != thread) {
             self.card = None;
             self.related = None;
+            self.scroll_to_card = false;
         }
         false
     }
@@ -156,6 +155,7 @@ impl Inbox {
         {
             self.summary.card = None;
             self.summary.related = None;
+            self.summary.scroll_to_card = false;
         } else {
             let focus = cx.focus_handle().tab_stop(true);
             self.summary.card = Some(Card {
@@ -198,7 +198,7 @@ impl Inbox {
     pub(super) fn scroll_to_summary(&mut self) {
         self.reader_took_over(false);
         self.motion.conv_glide = None;
-        self.conv_scroll.set_offset(point(px(0.), px(0.)));
+        self.summary.scroll_to_card = true;
     }
 
     fn run_summary(&mut self, refresh: bool, cx: &mut Context<Self>) {
@@ -212,7 +212,7 @@ impl Inbox {
         self.summary.generation += 1;
         let generation = self.summary.generation;
         let conversation_revision = self.conversation_revision;
-        let cancel = AiCancel::default();
+        let cancel = SummaryCancel::default();
         card.pending = Some(cancel.clone());
         card.error = None;
         let request = SummaryRequest {
@@ -553,9 +553,9 @@ pub(super) fn render(
                                 &inbox,
                                 |inbox, window, cx| {
                                     if let Some(card) = &mut inbox.summary.card
-                                        && let Some(cancel) = card.pending.take()
+                                        && card.pending.as_ref().is_some_and(SummaryCancel::cancel)
                                     {
-                                        cancel.cancel();
+                                        card.pending = None;
                                         inbox.summary.generation += 1;
                                         if card.saved.is_none() {
                                             card.error =
@@ -828,6 +828,44 @@ mod tests {
                     .unwrap();
                 inbox.toggle_summary(cx);
                 assert!(cancel.is_cancelled());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn opening_a_summary_scrolls_past_the_agent_note() {
+        let (mut app, window) = reader();
+        app.simulate_window_resize(window.into(), gpui::size(px(840.), px(215.)));
+        window
+            .update(&mut app, |inbox, _, cx| {
+                inbox.motion.motion = crate::motion::Motion::new(false);
+                let mut note = super::super::agent_notes::tests::note(1, true);
+                note.summary = "A line of notes for this conversation.\n".repeat(12);
+                inbox
+                    .session
+                    .agent_notes
+                    .update(inbox.open_thread.clone(), vec![note]);
+                cx.notify();
+            })
+            .unwrap();
+        draw(&mut app, window);
+        window
+            .update(&mut app, |inbox, _, cx| {
+                let scroll = &inbox.conv_scroll;
+                assert_eq!(inbox.conv_message_start, 1);
+                assert_eq!(scroll.offset().y, px(0.));
+                assert!(scroll.bounds_for_item(0).unwrap().bottom() > scroll.bounds().bottom());
+                inbox.toggle_summary(cx);
+            })
+            .unwrap();
+        draw(&mut app, window);
+        window
+            .update(&mut app, |inbox, _, _| {
+                let scroll = &inbox.conv_scroll;
+                assert_eq!(inbox.conv_message_start, 2);
+                let (item, top) = scroll.logical_scroll_top();
+                assert_eq!(item, 1);
+                assert!(top.abs() <= px(1.));
             })
             .unwrap();
     }

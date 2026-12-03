@@ -58,6 +58,7 @@ pub enum SummaryRecordOutcome {
     ContextChanged,
     PolicyChanged,
     Purged,
+    Cancelled,
 }
 
 impl Store {
@@ -105,6 +106,17 @@ impl Store {
         value: Value,
         generated_unix: i64,
     ) -> Result<SummaryRecordOutcome> {
+        self.record_thread_summary_if_active(input, value, generated_unix, || true)
+    }
+
+    /// If the caller cannot start the commit, roll back the prepared write.
+    pub fn record_thread_summary_if_active(
+        &self,
+        input: &SummaryTaskInput,
+        value: Value,
+        generated_unix: i64,
+        begin_commit: impl FnOnce() -> bool,
+    ) -> Result<SummaryRecordOutcome> {
         let summary = parse_summary_reply(value, input.context())?;
         let context_hash = input.context().content_hash();
         let account = input.account();
@@ -133,6 +145,9 @@ impl Store {
         };
         write_thread_summary(&tx, account, thread, &row)?;
         self.seal_private_files()?;
+        if !begin_commit() {
+            return Ok(SummaryRecordOutcome::Cancelled);
+        }
         tx.commit()?;
         Ok(SummaryRecordOutcome::Saved(Box::new(row)))
     }
@@ -538,6 +553,16 @@ mod tests {
             store
                 .record_thread_summary(&original, serde_json::json!({}), 21)
                 .is_err()
+        );
+        assert_eq!(
+            store
+                .record_thread_summary_if_active(&original, valid_reply(&original), 22, || false)
+                .unwrap(),
+            SummaryRecordOutcome::Cancelled
+        );
+        assert_eq!(
+            store.cached_thread_summary(&account.id, &thread).unwrap(),
+            Some((*saved).clone())
         );
         insert_mail(&store, &account.id, &thread, "reply", 30);
         assert_eq!(

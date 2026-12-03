@@ -31,7 +31,7 @@ use fell_core::{
 use futures::channel::{mpsc::UnboundedSender, oneshot};
 
 use crate::agent_config::{Config, Problem};
-use crate::thread_summary::{SummaryError, SummaryRequest, check_cancel};
+use crate::thread_summary::{SummaryCancel, SummaryError, SummaryRequest, check_cancel};
 use crate::worker::{Restart, Worker, WorkerEvent};
 
 type Job = Box<dyn FnOnce(&Store) + Send>;
@@ -536,7 +536,7 @@ impl SummaryStore {
         work: SummaryWork,
         value: serde_json::Value,
         config: Config,
-        cancel: AiCancel,
+        cancel: SummaryCancel,
     ) -> oneshot::Receiver<Result<CachedThreadSummary, SummaryError>> {
         send(
             &self.lane,
@@ -554,11 +554,19 @@ impl SummaryStore {
                     return Err(SummaryError::PolicyChanged);
                 }
                 check_cancel(&cancel)?;
-                match store.record_thread_summary(&work.input, value, crate::present::now_unix()) {
+                match store.record_thread_summary_if_active(
+                    &work.input,
+                    value,
+                    crate::present::now_unix(),
+                    || cancel.begin_commit(),
+                ) {
                     Ok(SummaryRecordOutcome::Saved(row)) => Ok(*row),
                     Ok(SummaryRecordOutcome::ContextChanged) => Err(SummaryError::ContextChanged),
                     Ok(SummaryRecordOutcome::PolicyChanged) => Err(SummaryError::PolicyChanged),
                     Ok(SummaryRecordOutcome::Purged) => Err(SummaryError::Purged),
+                    Ok(SummaryRecordOutcome::Cancelled) => {
+                        Err(SummaryError::Runner(fell_agent::ai::AiError::Cancelled))
+                    }
                     Err(CoreError::Invalid(_)) => {
                         Err(SummaryError::Runner(fell_agent::ai::AiError::InvalidOutput))
                     }
@@ -1035,7 +1043,7 @@ pub(crate) mod tests {
                     account: fell_api::AccountId::new(account.as_str()),
                     thread: fell_api::ThreadId::new(thread.as_str()),
                     refresh: false,
-                    cancel: AiCancel::default(),
+                    cancel: SummaryCancel::default(),
                 },
             )
         });

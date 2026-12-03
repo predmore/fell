@@ -1286,11 +1286,11 @@ impl Inbox {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use gpui::{AppContext, TestAppContext};
 
-    fn note(id: i64, seen: bool) -> ThreadNote {
+    pub(in crate::view) fn note(id: i64, seen: bool) -> ThreadNote {
         ThreadNote {
             id,
             seen,
