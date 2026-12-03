@@ -24,8 +24,14 @@ CREATE TABLE IF NOT EXISTS ai_thread_summaries (
 );
 CREATE TABLE IF NOT EXISTS ai_summary_purge (
     account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-    revision INTEGER NOT NULL
+    revision BLOB NOT NULL CHECK (length(revision) = 16)
 );
+CREATE TRIGGER IF NOT EXISTS ai_summary_purge_account_insert AFTER INSERT ON accounts BEGIN
+    INSERT INTO ai_summary_purge (account_id, revision) VALUES (new.id, randomblob(16));
+END;
+INSERT INTO ai_summary_purge (account_id, revision)
+SELECT id, randomblob(16) FROM accounts a
+WHERE NOT EXISTS (SELECT 1 FROM ai_summary_purge WHERE account_id = a.id);
 CREATE TRIGGER IF NOT EXISTS ai_thread_summaries_message_delete AFTER DELETE ON messages BEGIN
     DELETE FROM ai_thread_summaries
     WHERE account_id = old.account_id AND thread_id = old.thread_id AND NOT EXISTS (
@@ -126,7 +132,7 @@ impl Store {
         if matches!(policy, AiPolicy::Denied(_)) {
             return Ok(SummaryRecordOutcome::PolicyChanged);
         }
-        if purge_revision(&tx, account)? != input.purge_revision() {
+        if purge_revision(&tx, account)? != Some(input.purge_revision()) {
             return Ok(SummaryRecordOutcome::Purged);
         }
         match ContextBuilder::new(self).build_for_summary_in(&tx, account, thread) {
@@ -156,8 +162,8 @@ impl Store {
         )?;
         tx.execute(
             "INSERT INTO ai_summary_purge (account_id, revision)
-             SELECT id, 1 FROM accounts WHERE id = ?1
-             ON CONFLICT(account_id) DO UPDATE SET revision = revision + 1",
+             SELECT id, randomblob(16) FROM accounts WHERE id = ?1
+             ON CONFLICT(account_id) DO UPDATE SET revision = excluded.revision",
             [account.as_str()],
         )?;
         self.seal_private_files()?;
@@ -166,15 +172,14 @@ impl Store {
     }
 }
 
-fn purge_revision(conn: &Connection, account: &AccountId) -> Result<i64> {
+fn purge_revision(conn: &Connection, account: &AccountId) -> Result<Option<[u8; 16]>> {
     Ok(conn
         .query_row(
             "SELECT revision FROM ai_summary_purge WHERE account_id = ?1",
             [account.as_str()],
             |row| row.get(0),
         )
-        .optional()?
-        .unwrap_or_default())
+        .optional()?)
 }
 
 fn write_thread_summary(
@@ -605,6 +610,45 @@ mod tests {
         assert!(matches!(
             store
                 .record_thread_summary(&fresh, valid_reply(&fresh), 40)
+                .unwrap(),
+            SummaryRecordOutcome::Saved(_)
+        ));
+    }
+
+    #[test]
+    fn recording_rejects_a_reply_for_a_recreated_account() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account("work");
+        let thread = ThreadId("thread".into());
+        store.upsert_account(&account).unwrap();
+        enable_summary(&store, &account.id);
+        seed_thread(&store, &account.id, &thread);
+        let pending = prepare_run(&store, &account.id, &thread);
+
+        store
+            .delete_message(&account.id, &crate::MessageId("message".into()))
+            .unwrap();
+        store
+            .conn
+            .execute("DELETE FROM accounts WHERE id = ?1", [account.id.as_str()])
+            .unwrap();
+        store.upsert_account(&account).unwrap();
+        enable_summary(&store, &account.id);
+        seed_thread(&store, &account.id, &thread);
+        let fresh = prepare_run(&store, &account.id, &thread);
+        assert_eq!(
+            pending.context().content_hash(),
+            fresh.context().content_hash()
+        );
+        assert_eq!(
+            store
+                .record_thread_summary(&pending, valid_reply(&pending), 20)
+                .unwrap(),
+            SummaryRecordOutcome::Purged
+        );
+        assert!(matches!(
+            store
+                .record_thread_summary(&fresh, valid_reply(&fresh), 30)
                 .unwrap(),
             SummaryRecordOutcome::Saved(_)
         ));

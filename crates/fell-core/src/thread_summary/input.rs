@@ -2,7 +2,7 @@
 
 use super::{CachedThreadSummary, purge_revision};
 use crate::ai_policy::{AiDenial, AiFeature, AiPolicy, Locality};
-use crate::{AccountId, AiContext, ContextBuilder, Result, Store, ThreadId};
+use crate::{AccountId, AiContext, ContextBuilder, Error, Result, Store, ThreadId};
 
 pub enum SummaryPreparation {
     Denied(AiDenial),
@@ -17,7 +17,7 @@ pub struct SummaryTaskInput {
     harness_id: String,
     locality: Locality,
     uses_panel_default: bool,
-    purge_revision: i64,
+    purge_revision: [u8; 16],
     context: AiContext,
 }
 
@@ -47,7 +47,7 @@ impl SummaryTaskInput {
         &self.context
     }
 
-    pub(super) fn purge_revision(&self) -> i64 {
+    pub(super) fn purge_revision(&self) -> [u8; 16] {
         self.purge_revision
     }
 }
@@ -91,7 +91,8 @@ impl Store {
             harness_id,
             locality,
             uses_panel_default: policy.harness_override.is_none(),
-            purge_revision: purge_revision(&read, account)?,
+            purge_revision: purge_revision(&read, account)?
+                .ok_or_else(|| Error::Invalid("Missing summary purge revision".into()))?,
             context,
         }))
     }
