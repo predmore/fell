@@ -3,6 +3,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::{EmbeddingIndexKey, Store, immediate_transaction, register_index};
 use crate::{AccountId, Error, ProviderId, ProviderKind, Result};
 
+pub(crate) const PROMOTION_WINDOW: i64 = 2_000;
+
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS embedding_index_selection (
     account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
@@ -193,7 +195,14 @@ impl Store {
     /// Promote a build after it covers at least 20 percent and all of the
     /// newest 2,000 messages. Returns true if this key is now active.
     pub fn promote_embedding_index(&self, key: &EmbeddingIndexKey) -> Result<bool> {
-        let tx = immediate_transaction(&self.conn)?;
+        Self::promote_embedding_index_on(&self.conn, key)
+    }
+
+    pub(crate) fn promote_embedding_index_on(
+        conn: &Connection,
+        key: &EmbeddingIndexKey,
+    ) -> Result<bool> {
+        let tx = immediate_transaction(conn)?;
         let Some((target_id, active_id)) = selected_ids(&tx, &key.account)? else {
             return Ok(false);
         };
@@ -203,8 +212,11 @@ impl Store {
         if active_id == Some(target_id) {
             return Ok(true);
         }
+        if !newest_complete(&tx, &key.account, target_id)? {
+            return Ok(false);
+        }
         let (indexed, total) = coverage(&tx, &key.account, target_id)?;
-        if indexed < total.div_ceil(5) || !newest_complete(&tx, &key.account, target_id)? {
+        if indexed < total.div_ceil(5) {
             return Ok(false);
         }
         tx.execute(
@@ -293,14 +305,14 @@ fn newest_complete(conn: &Connection, account: &AccountId, index_id: i64) -> Res
         "SELECT NOT EXISTS (
             SELECT 1 FROM (
                 SELECT message_id FROM messages WHERE account_id = ?1
-                ORDER BY date_unix DESC, rowid DESC LIMIT 2000
+                ORDER BY date_unix DESC, rowid DESC LIMIT ?3
             ) newest
             WHERE NOT EXISTS (
                 SELECT 1 FROM embedding_index_messages e
                 WHERE e.index_id = ?2 AND e.message_id = newest.message_id
             )
          )",
-        params![account.as_str(), index_id],
+        params![account.as_str(), index_id, PROMOTION_WINDOW],
         |row| row.get(0),
     )
     .map_err(Into::into)
