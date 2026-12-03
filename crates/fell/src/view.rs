@@ -2833,7 +2833,7 @@ impl Inbox {
                     } else {
                         width
                     };
-                    let text_width = row_text_width(list_width);
+                    let layout = ThreadRowLayout::new(list_width, 0.0);
                     let row_theme = theme.clone();
                     let entity = cx.entity();
                     // Built where the list builds its rows, in prepaint, so they
@@ -2859,9 +2859,7 @@ impl Inbox {
                                         attachment_alpha: 1.0,
                                         rows: metrics,
                                     };
-                                    thread_row(
-                                        &row_theme, &row, index, &look, text_width, window, cx,
-                                    )
+                                    thread_row(&row_theme, &row, index, &look, layout, window, cx)
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -8700,7 +8698,7 @@ fn shell(
                 &theme,
                 session,
                 false,
-                width,
+                (width, entry.dx),
                 list_scroll.clone(),
                 ListContent {
                     banner: list.banner.clone(),
@@ -8900,7 +8898,11 @@ fn shell(
                         &theme,
                         session,
                         beside,
-                        if beside { list_width } else { width },
+                        if beside {
+                            (list_width, 0.0)
+                        } else {
+                            (width, list_entry.dx)
+                        },
                         list_scroll,
                         list,
                         cx,
@@ -9637,13 +9639,14 @@ fn thread_list(
     theme: &Theme,
     session: &Session,
     beside: bool,
-    list_width: f32,
+    (list_width, pane_dx): (f32, f32),
     scroll: UniformListScrollHandle,
     content: ListContent,
     cx: &mut Context<Inbox>,
 ) -> gpui::Stateful<gpui::Div> {
     let metrics = content.rows;
     let row_px = metrics.height;
+    let layout = ThreadRowLayout::new(list_width, pane_dx);
     let mut pane = div()
         .id("thread-list")
         .flex()
@@ -9683,9 +9686,9 @@ fn thread_list(
             .inset_0()
             .opacity(opacity)
     });
-    let leaving_rows = content.leaving.map(|(rows, opacity)| {
-        leaving_list_rows(theme.clone(), rows, opacity, row_text_width(list_width), cx)
-    });
+    let leaving_rows = content
+        .leaving
+        .map(|(rows, opacity)| leaving_list_rows(theme.clone(), rows, opacity, layout, cx));
     let folder_arriving = content.folder_arriving.unwrap_or(1.0);
     // Handle wheel input in capture, before the uniform list consumes the
     // event in bubble. The scroll handle and GPUI's normal delta stay live.
@@ -9759,7 +9762,6 @@ fn thread_list(
                     return Vec::new();
                 }
                 let highlighted = inbox.session.highlighted();
-                let text_width = row_text_width(list_width);
                 let date_slot = inbox.session.all_inboxes.then(|| {
                     let now = now_unix();
                     let style = conversation_line_style(
@@ -9988,7 +9990,7 @@ fn thread_list(
                                             row,
                                             outside,
                                             &look,
-                                            text_width,
+                                            layout,
                                             window,
                                             cx,
                                         ),
@@ -10008,7 +10010,7 @@ fn thread_list(
                                 .is_some_and(|shift| shift.in_place_arrival(&row.id));
                         look.content_only |= batch_arrival;
                         let element = (folder_arriving > 0.0).then(|| {
-                            thread_row(&theme_for_rows, &row, index, &look, text_width, window, cx)
+                            thread_row(&theme_for_rows, &row, index, &look, layout, window, cx)
                         });
                         let ink_above_slider = batch_arrival
                             && moving.opacity > 0.0
@@ -10054,7 +10056,7 @@ fn thread_list(
                                 ghost_row(
                                     &theme_for_rows,
                                     ghost,
-                                    text_width,
+                                    layout,
                                     (inbox.session.list_label.clone(), date_slot, metrics),
                                     GhostLayer::Row { cover: batch },
                                     window,
@@ -10094,7 +10096,7 @@ fn thread_list(
                                     previous,
                                     index,
                                     &old_look,
-                                    text_width,
+                                    layout,
                                     window,
                                     cx,
                                 )))
@@ -10185,7 +10187,7 @@ fn thread_list(
                                         ghost_row(
                                             &theme_for_rows,
                                             (ghost, top - anchor, alpha),
-                                            text_width,
+                                            layout,
                                             (inbox.session.list_label.clone(), date_slot, metrics),
                                             GhostLayer::Ink { over_slider },
                                             window,
@@ -10414,7 +10416,7 @@ fn leaving_list_rows(
     theme: Theme,
     rows: Arc<[LeavingRow]>,
     opacity: f32,
-    text_width: f32,
+    layout: ThreadRowLayout,
     cx: &Context<Inbox>,
 ) -> gpui::Canvas<gpui::AnyElement> {
     let entity = cx.entity();
@@ -10437,15 +10439,8 @@ fn leaving_list_rows(
                             ghost: true,
                             ..frame.look.clone()
                         };
-                        let element = thread_row(
-                            &theme,
-                            &frame.row,
-                            frame.index,
-                            &look,
-                            text_width,
-                            window,
-                            cx,
-                        );
+                        let element =
+                            thread_row(&theme, &frame.row, frame.index, &look, layout, window, cx);
                         Some(moving_row_layer(
                             frame.top,
                             frame.motion,
@@ -10479,11 +10474,6 @@ fn leaving_list_rows(
 /// The list's width beside the conversation in a window `width` wide.
 fn list_width(width: f32, split: f32) -> f32 {
     (width * split).clamp(280.0, (width - 400.0).max(280.0))
-}
-
-/// The width left for text after the list border and row padding.
-fn row_text_width(list_width: f32) -> f32 {
-    (list_width - LIST_BORDER_PX - THREAD_ROW_LEFT_PAD - THREAD_ROW_RIGHT_PAD).max(48.0)
 }
 
 /// One layer of a row slot while the list animates: a row `height` tall
@@ -10584,7 +10574,7 @@ enum GhostLayer {
 fn ghost_row(
     theme: &Theme,
     (ThreadGhost { row, selected }, top, opacity): (ThreadGhost, f32, f32),
-    text_width: f32,
+    layout: ThreadRowLayout,
     (label_scope, date_slot, rows): (Option<String>, Option<f32>, Rows),
     layer: GhostLayer,
     window: &Window,
@@ -10621,7 +10611,7 @@ fn ghost_row(
             &row,
             0,
             &look,
-            text_width,
+            layout,
             window,
             cx,
         ),
@@ -10680,14 +10670,38 @@ const LIST_BORDER_PX: f32 = 2.0;
 const THREAD_ROW_LEFT_PAD: f32 = 15.0;
 const THREAD_ROW_RIGHT_PAD: f32 = 12.0;
 const THREAD_LINE_PX: f32 = 22.0;
+const UNREAD_DOT_INSET: f32 = 4.0;
 const UNREAD_DOT_PX: f32 = 6.0;
+
+#[derive(Clone, Copy)]
+struct ThreadRowLayout {
+    text_width: f32,
+    dot_left: f32,
+    dot_size: f32,
+}
+
+impl ThreadRowLayout {
+    fn new(list_width: f32, pane_dx: f32) -> Self {
+        // Use the same rounding as entering(). Hold the dot on the visible
+        // edge while the narrow pane slides, sizing it to the visible gutter
+        // so the first letters stay clear.
+        let dot_left = UNREAD_DOT_INSET.max(-pane_dx.round() - LIST_BORDER_PX);
+        let dot_size = (THREAD_ROW_LEFT_PAD - dot_left).clamp(0.0, UNREAD_DOT_PX);
+        Self {
+            text_width: (list_width - LIST_BORDER_PX - THREAD_ROW_LEFT_PAD - THREAD_ROW_RIGHT_PAD)
+                .max(48.0),
+            dot_left,
+            dot_size,
+        }
+    }
+}
 
 fn thread_row(
     theme: &Theme,
     row: &ThreadRow,
     index: usize,
     look: &RowLook,
-    text_width: f32,
+    layout: ThreadRowLayout,
     window: &Window,
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
@@ -10729,7 +10743,7 @@ fn thread_row(
                 }),
             )
         })
-        .when(frame.unread > 0.0, |row| {
+        .when(frame.unread > 0.0 && layout.dot_size > 0.0, |row| {
             let fill = if selected {
                 theme.on_selection_accent
             } else {
@@ -10739,9 +10753,9 @@ fn thread_row(
             row.child(
                 div()
                     .absolute()
-                    .left(px(4.))
-                    .top(px((first_line_center - UNREAD_DOT_PX / 2.0).round()))
-                    .size(px(UNREAD_DOT_PX))
+                    .left(px(layout.dot_left))
+                    .top(px((first_line_center - layout.dot_size / 2.0).round()))
+                    .size(px(layout.dot_size))
                     .rounded_full()
                     .bg(rgb(fill))
                     .opacity(frame.unread),
@@ -10763,7 +10777,7 @@ fn thread_row(
                     row,
                     (frame, background),
                     selected,
-                    text_width,
+                    layout.text_width,
                     look,
                     window,
                 ))
@@ -10772,7 +10786,7 @@ fn thread_row(
                     row,
                     (frame, background),
                     selected,
-                    text_width,
+                    layout.text_width,
                     window,
                 )),
         )
@@ -19271,7 +19285,7 @@ mod tests {
                         &inbox.theme,
                         &inbox.session,
                         true,
-                        340.,
+                        (340., 0.0),
                         inbox.list_scroll.clone(),
                         super::ListContent {
                             folder_arriving: Some(
@@ -25108,6 +25122,29 @@ mod tests {
             assert_eq!(split.prose.width, split.card.width);
             assert!(split.wide.width > split.card.width);
         }
+    }
+
+    #[test]
+    fn unread_dots_stay_visible_and_clear_of_text_during_list_entrance() {
+        use super::{LIST_BORDER_PX, THREAD_ROW_LEFT_PAD, ThreadRowLayout, UNREAD_DOT_PX};
+
+        let resting = ThreadRowLayout::new(760.0, 0.0);
+        assert_eq!(resting.dot_left, 4.0);
+        assert_eq!(resting.dot_size, UNREAD_DOT_PX);
+
+        for quarter_pixel in 0..=(motion::LIST_ENTRY_PX * 4.0) as u32 {
+            let pane_dx = -(quarter_pixel as f32) / 4.0;
+            let layout = ThreadRowLayout::new(760.0, pane_dx);
+            let row_left = pane_dx.round() + LIST_BORDER_PX;
+            let natural_dot_left = row_left + resting.dot_left;
+            assert_eq!(row_left + layout.dot_left, natural_dot_left.max(0.0));
+            assert!(layout.dot_size > 0.0);
+            assert!(layout.dot_left + layout.dot_size <= THREAD_ROW_LEFT_PAD);
+            assert_eq!(layout.text_width, resting.text_width);
+        }
+
+        let leaving = ThreadRowLayout::new(760.0, -motion::PANE_SLIDE_PX);
+        assert_eq!(leaving.dot_size, 0.0);
     }
 
     #[test]
