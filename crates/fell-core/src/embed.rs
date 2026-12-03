@@ -2717,6 +2717,9 @@ mod tests {
         store
             .upsert_message(&message("a1", "new@x", "an unindexed body"))
             .unwrap();
+        let mut header_only = message("a1", "header-only@x", "");
+        header_only.body_text = None;
+        store.upsert_message(&header_only).unwrap();
         let provider = crate::ProviderId {
             kind: crate::ProviderKind::Local,
             model: model.id().model.into(),
@@ -2749,6 +2752,25 @@ mod tests {
             vec![model.embed("an unindexed body").unwrap()]
         );
         assert_eq!(embedding_count(&store), 1);
+        assert!(
+            store
+                .indexed_passages(&key, &header_only.headers.message_id)
+                .unwrap()
+                .unwrap()
+                .vectors
+                .is_empty()
+        );
+
+        let hydrated_body = "the body just arrived";
+        header_only.body_text = Some(hydrated_body.into());
+        store.upsert_message(&header_only).unwrap();
+        let expected = vec![model.embed(hydrated_body).unwrap()];
+        wait_until(|| {
+            store
+                .indexed_passages(&key, &header_only.headers.message_id)
+                .unwrap()
+                .is_some_and(|indexed| indexed.vectors == expected)
+        });
     }
 
     #[test]

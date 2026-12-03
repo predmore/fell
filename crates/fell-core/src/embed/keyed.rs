@@ -28,8 +28,14 @@ struct Scan {
     before: Option<MailKey>,
     version: Option<i64>,
     recent_version: Option<i64>,
+    recent: Option<RecentScan>,
     idle_version: Option<i64>,
     had_failures: bool,
+}
+
+struct RecentScan {
+    version: i64,
+    before: Option<MailKey>,
 }
 
 pub(super) fn wants_local_model(conn: &Connection) -> Result<bool> {
@@ -152,11 +158,16 @@ impl Scan {
         let start_version = *self.version.get_or_insert(version);
         let mut recent = Vec::new();
         if let Some(before) = self.before
-            && self.recent_version.unwrap_or(start_version) != version
+            && (self.recent.is_some() || self.recent_version.unwrap_or(start_version) != version)
         {
-            recent = recent_page(conn, index_id, account, before, embedder.id())?;
+            let scan = self.recent.get_or_insert(RecentScan {
+                version,
+                before: None,
+            });
+            recent = recent_page(conn, index_id, account, before, scan.before, embedder.id())?;
             if recent.is_empty() {
-                self.recent_version = Some(version);
+                self.recent_version = Some(scan.version);
+                self.recent = None;
             }
         }
         let prioritizing_recent = !recent.is_empty();
@@ -179,14 +190,16 @@ impl Scan {
 
         let mut prepared = Vec::with_capacity(candidates.len());
         let mut body_bytes = 0usize;
-        let mut before = self.before;
+        let mut last = None;
         let mut probe_passed = None;
         for (key, message) in candidates {
             if stop.load(Ordering::Relaxed) {
                 return Ok((false, false));
             }
+            // An existing message always has at least its snippet. Absence
+            // here means the row disappeared after the candidate read.
             let Some(body) = message_body(conn, account.as_str(), &message)? else {
-                before = Some(key);
+                last = Some(key);
                 continue;
             };
             if !prepared.is_empty() && body_bytes.saturating_add(body.len()) > MAX_BATCH_BODY_BYTES
@@ -210,7 +223,7 @@ impl Scan {
                 hash,
                 result,
             });
-            before = Some(key);
+            last = Some(key);
         }
         if stop.load(Ordering::Relaxed) {
             return Ok((false, false));
@@ -222,12 +235,12 @@ impl Scan {
             wrote |= store_row(&tx, index_id, account, row, dims, embedder.id())?;
         }
         tx.commit()?;
-        if prioritizing_recent {
-            if !wrote {
-                self.recent_version = Some(version);
+        if let Some(last) = last {
+            if let Some(scan) = self.recent.as_mut() {
+                scan.before = Some(last);
+            } else {
+                self.before = Some(last);
             }
-        } else {
-            self.before = before;
         }
         Ok((wrote, wrote))
     }
@@ -276,37 +289,57 @@ fn recent_page(
     conn: &Connection,
     index_id: i64,
     account: &AccountId,
-    before: MailKey,
+    after: MailKey,
+    before: Option<MailKey>,
     embedder: EmbedderId,
 ) -> Result<Vec<(MailKey, String)>> {
-    // A sync commit can add messages above the historical cursor. Check
-    // the bounded promotion window without rewalking the full prefix.
+    // A sync commit can add messages anywhere above the historical cursor.
+    // Give that range its own cursor so each page continues below the last.
     // Failed bodies wait for the next pass, even if sync keeps writing.
-    let mut select = conn.prepare_cached(
-        "SELECT m.date_unix, m.rowid, m.message_id FROM (
-            SELECT date_unix, rowid, message_id FROM messages WHERE account_id = ?1
-            ORDER BY date_unix DESC, rowid DESC LIMIT 2000
-         ) m
-         WHERE (m.date_unix, m.rowid) > (?4, ?5)
+    let bound = if before.is_some() {
+        "AND (m.date_unix, m.rowid) < (?8, ?9)"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT m.date_unix, m.rowid, m.message_id FROM messages m
+         WHERE m.account_id = ?1 AND (m.date_unix, m.rowid) > (?4, ?5) {bound}
            AND NOT EXISTS (SELECT 1 FROM embedding_index_messages e
                            WHERE e.index_id = ?2 AND e.message_id = m.message_id)
            AND NOT EXISTS (SELECT 1 FROM embedding_queue q
                            WHERE q.account_id = ?1 AND q.message_id = m.message_id
                              AND q.failures > 0 AND q.failed_model = ?6 AND q.failed_version = ?7)
          ORDER BY m.date_unix DESC, m.rowid DESC LIMIT ?3",
-    )?;
-    let rows = select.query_map(
-        params![
-            account.as_str(),
-            index_id,
-            INDEX_BATCH as i64,
-            before.date_unix,
-            before.rowid,
-            embedder.model,
-            embedder.version
-        ],
-        read_candidate,
-    )?;
+    );
+    let mut select = conn.prepare_cached(&sql)?;
+    let rows = match before {
+        Some(key) => select.query_map(
+            params![
+                account.as_str(),
+                index_id,
+                INDEX_BATCH as i64,
+                after.date_unix,
+                after.rowid,
+                embedder.model,
+                embedder.version,
+                key.date_unix,
+                key.rowid,
+            ],
+            read_candidate,
+        )?,
+        None => select.query_map(
+            params![
+                account.as_str(),
+                index_id,
+                INDEX_BATCH as i64,
+                after.date_unix,
+                after.rowid,
+                embedder.model,
+                embedder.version,
+            ],
+            read_candidate,
+        )?,
+    };
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -341,6 +374,9 @@ fn prepare_vector(
     embedder: &dyn BodyEmbedder,
     probe_passed: &mut Option<bool>,
 ) -> Result<PreparedVector> {
+    if body.trim().is_empty() {
+        return Ok(PreparedVector::Indexed(None));
+    }
     let valid =
         |values: &[f32]| values.len() == embedder.dims() && values.iter().all(|v| v.is_finite());
     match embedder.embed(body) {
@@ -431,4 +467,42 @@ fn store_row(
     }
     dequeue_message(conn, account.as_str(), &message)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catch_up_pages_newer_work_outside_the_top_two_thousand() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (account_id TEXT, date_unix INTEGER, message_id TEXT);
+             CREATE TABLE embedding_index_messages (index_id INTEGER, message_id TEXT);
+             CREATE TABLE embedding_queue (account_id TEXT, message_id TEXT, failures INTEGER,
+                                           failed_model TEXT, failed_version TEXT);
+             WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n < 2042)
+             INSERT INTO messages SELECT 'a', n, printf('m%d', n) FROM numbers;
+             INSERT INTO embedding_index_messages SELECT 1, message_id FROM messages WHERE date_unix > 40;
+             INSERT INTO embedding_queue VALUES ('a', 'm39', 1, 'test', '1');",
+        ).unwrap();
+        let account = AccountId("a".into());
+        let model = EmbedderId {
+            model: "test",
+            version: "1",
+        };
+        let after = MailKey {
+            date_unix: 1,
+            rowid: 1,
+        };
+        let first = recent_page(&conn, 1, &account, after, None, model).unwrap();
+        assert_eq!(first.len(), INDEX_BATCH);
+        assert_eq!(first[0].1, "m40");
+        assert_eq!(first[1].1, "m38");
+
+        let last = first.last().unwrap().0;
+        let second = recent_page(&conn, 1, &account, after, Some(last), model).unwrap();
+        assert_eq!(second.len(), 6);
+        assert_eq!(second.last().unwrap().1, "m2");
+    }
 }
