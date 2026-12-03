@@ -9,12 +9,12 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Context, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
-use crate::keymap::{self, Action, Binding};
-use crate::model::Session;
+use crate::keymap::{self, Action, Binding, SeqMatch};
+use crate::model::{Overlay, Session};
 
 use super::{
     CONVERSATION_PAD_PX, Inbox, Live, MESSAGE_PAD_PX, ReaderColumns, Theme,
@@ -32,11 +32,13 @@ pub(super) struct ReplyBar {
     /// still catching up with the selection or shows a stale search
     /// preview: the field stays, empty, so nothing shifts.
     target: Option<ReplyTarget>,
+    keys_active: bool,
     reply_key_claimed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct ReplyTarget {
+    thread: String,
     id: String,
     sender: String,
 }
@@ -48,22 +50,34 @@ impl Inbox {
         self.session
             .cursor_thread()
             .filter(|row| row.draft.is_none())?;
-        let current = preview_current
-            && self.open_thread.is_some()
-            && self.open_thread == self.session.cursor_id;
-        let target = current
-            .then(|| self.session.reply_target_at(self.reply_bar_cursor()))
-            .flatten()
-            .map(|message| ReplyTarget {
-                id: message.id.clone(),
-                sender: message.sender.clone(),
+        let target = self
+            .open_thread
+            .as_ref()
+            .filter(|thread| preview_current && Some(*thread) == self.session.cursor_id.as_ref())
+            .and_then(|thread| {
+                let message = self.session.reply_target_at(self.reply_bar_cursor())?;
+                Some(ReplyTarget {
+                    thread: thread.clone(),
+                    id: message.id.clone(),
+                    sender: message.sender.clone(),
+                })
             });
-        let reply_key_claimed = target.is_some()
+        let keys_active = target.is_some()
+            && self.session.overlay == Overlay::None
+            && self.session.chord.is_empty()
+            && !self.session.agent_focused
+            && !self.session.visual
+            && self.session.focused_attachment().is_none()
+            && self.reader_selection.visual().is_none();
+        // A visible suggestion can claim Reply. Leave the hint off while
+        // that suggestion is open, even when it scrolls out of view.
+        let reply_key_claimed = keys_active
             && first_binding(&self.session, Action::Reply).is_some_and(|binding| {
-                matches!(binding.keys.as_slice(), [key] if self.session.note_takes_key(*key, self.note_in_view()))
+                matches!(binding.keys.as_slice(), [key] if self.session.note_takes_key(*key, true))
             });
         Some(ReplyBar {
             target,
+            keys_active,
             reply_key_claimed,
         })
     }
@@ -83,19 +97,19 @@ impl Inbox {
     fn reply_from_bar(
         &mut self,
         action: Action,
-        id: &str,
+        (thread, id): (&str, &str),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let cursor = self.reply_bar_cursor();
         let still_named = self.search_conversation_live()
-            && self.open_thread.is_some()
+            && self.open_thread.as_deref() == Some(thread)
             && self.open_thread == self.session.cursor_id
             && self
                 .session
                 .reply_target_at(cursor)
                 .is_some_and(|message| message.id == id);
-        if !still_named || self.session.overlay != crate::model::Overlay::None {
+        if !still_named || self.session.overlay != Overlay::None {
             cx.notify();
             return;
         }
@@ -112,11 +126,12 @@ impl Inbox {
 }
 
 fn first_binding(session: &Session, action: Action) -> Option<&Binding> {
-    session
-        .keymap
-        .bindings
-        .iter()
-        .find(|binding| binding.action == action)
+    let keymap = &session.keymap;
+    keymap.bindings.iter().find(|binding| {
+        binding.action == action
+            && binding.keys.first() != Some(&keymap.leader)
+            && keymap::match_seq(keymap, &binding.keys) == SeqMatch::Action(action)
+    })
 }
 
 /// The first key bound to `action`, as which-key writes it.
@@ -166,26 +181,29 @@ pub(super) fn render(
     let width = columns.card.width + 2. * MESSAGE_PAD_PX;
     let room = width - 2. * FIELD_PAD_PX;
 
+    let key = |action| {
+        bar.keys_active
+            .then(|| first_key(session, action))
+            .flatten()
+    };
     let reply_key = (!bar.reply_key_claimed)
-        .then(|| first_key(session, Action::Reply))
+        .then(|| key(Action::Reply))
         .flatten();
-    let others: Vec<(Action, &'static str, String)> = [
-        (Action::ReplyAll, "Reply all"),
-        (Action::Forward, "Forward"),
-    ]
-    .into_iter()
-    .filter_map(|(action, word)| Some((action, word, first_key(session, action)?)))
-    .collect();
+    let others = [
+        (Action::ReplyAll, "Reply all", key(Action::ReplyAll)),
+        (Action::Forward, "Forward", key(Action::Forward)),
+    ];
     let hint_width = |words: bool| {
         others
             .iter()
-            .map(|(_, word, key)| {
-                let key = measure(key, FontWeight::SEMIBOLD);
-                if words {
-                    key + KEY_GAP_PX + measure(word, FontWeight::NORMAL)
-                } else {
-                    key
+            .map(|(_, word, key)| match key {
+                Some(key) if words => {
+                    measure(key, FontWeight::SEMIBOLD)
+                        + KEY_GAP_PX
+                        + measure(word, FontWeight::NORMAL)
                 }
+                Some(key) => measure(key, FontWeight::SEMIBOLD),
+                None => measure(word, FontWeight::NORMAL),
             })
             .map(|width| width + HINT_GAP_PX)
             .sum::<f32>()
@@ -195,9 +213,7 @@ pub(super) fn render(
         .as_deref()
         .map_or(0., |key| measure(key, FontWeight::SEMIBOLD) + KEY_GAP_PX)
         + measure("Reply to …", FontWeight::NORMAL);
-    let hints = if others.is_empty() {
-        Hints::None
-    } else if room - hint_width(true) >= main_min {
+    let hints = if room - hint_width(true) >= main_min {
         Hints::Words
     } else if room - hint_width(false) >= main_min {
         Hints::Keys
@@ -212,8 +228,14 @@ pub(super) fn render(
                    key: Option<String>,
                    word: Option<SharedString>,
                    cx: &mut Context<Inbox>| {
+        // Preserve a press only while this same action still names the
+        // same message. GPUI uses element identity to match down and up.
+        let id = ElementId::from(name);
+        let id = target.map_or(id.clone(), |target| {
+            ElementId::from((id, target.id.clone()))
+        });
         div()
-            .id(name)
+            .id(id)
             .h_full()
             .flex()
             .items_center()
@@ -236,12 +258,13 @@ pub(super) fn render(
             }))
             .when_some(target.filter(|_| clickable), |segment, target| {
                 let id = target.id.clone();
+                let thread = target.thread.clone();
                 segment
                     .cursor_pointer()
                     .hover(|style| style.text_color(rgb(theme.foreground)))
                     .on_click(cx.listener(move |inbox, _, window, cx| {
                         cx.stop_propagation();
-                        inbox.reply_from_bar(action, &id, window, cx);
+                        inbox.reply_from_bar(action, (&thread, &id), window, cx);
                     }))
             })
     };
@@ -265,8 +288,9 @@ pub(super) fn render(
                     } else {
                         "reply-bar-reply-all"
                     };
-                    let word = (hints == Hints::Words).then(|| SharedString::from(*word));
-                    segment(name, *action, Some(key.clone()), word, cx)
+                    let word =
+                        (hints == Hints::Words || key.is_none()).then(|| SharedString::from(*word));
+                    segment(name, *action, key.clone(), word, cx)
                         .flex_none()
                         .ml(px(HINT_GAP_PX))
                 })
@@ -281,8 +305,12 @@ pub(super) fn render(
             .children(rest.into_iter().flatten())
     });
 
+    let bar_id = ElementId::from("reply-bar");
+    let bar_id = target.map_or(bar_id.clone(), |target| {
+        ElementId::from((bar_id, target.thread.clone()))
+    });
     div()
-        .id("reply-bar")
+        .id(bar_id)
         .flex_none()
         .pt(px(6.))
         .pb(px(12.))
@@ -311,11 +339,13 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::super::tests::pending_inbox;
-    use super::{ReplyBar, ReplyTarget, label};
+    use super::{Action, ReplyBar, ReplyTarget, first_key, label};
+    use crate::keymap::KeyId;
     use crate::present::Pane;
 
-    fn target(id: &str, sender: &str) -> ReplyTarget {
+    fn target(thread: &str, id: &str, sender: &str) -> ReplyTarget {
         ReplyTarget {
+            thread: thread.into(),
             id: id.into(),
             sender: sender.into(),
         }
@@ -331,9 +361,10 @@ mod tests {
                 reply.sender = "Grace".into();
                 inbox.session.messages.truncate(1);
                 inbox.session.messages.push(reply);
+                let thread = inbox.open_thread.as_deref().unwrap();
                 let first = &inbox.session.messages[0];
-                let first = target(&first.id, &first.sender);
-                let last = target("<reply@example.test>", "Grace");
+                let first = target(thread, &first.id, &first.sender);
+                let last = target(thread, "<reply@example.test>", "Grace");
 
                 // From the list, `r` answers the latest message.
                 inbox.session.pane = Pane::List;
@@ -341,6 +372,7 @@ mod tests {
                     inbox.reply_bar_frame(true),
                     Some(ReplyBar {
                         target: Some(last),
+                        keys_active: true,
                         ..ReplyBar::default()
                     })
                 );
@@ -351,6 +383,10 @@ mod tests {
                     inbox.reply_bar_frame(true).and_then(|bar| bar.target),
                     Some(first)
                 );
+
+                // A leader collision must never show a shortcut for which-key.
+                inbox.session.keymap.leader = KeyId::Char('r');
+                assert!(first_key(&inbox.session, Action::Reply).is_none());
 
                 // A stale search preview keeps the field and names nobody.
                 assert_eq!(inbox.reply_bar_frame(false), Some(ReplyBar::default()));
@@ -368,7 +404,7 @@ mod tests {
 
     #[test]
     fn the_label_names_the_sender_for_incoming_mail() {
-        assert_eq!(label(&target("a", "Ada")), "Reply to Ada…");
-        assert_eq!(label(&target("a", "me")), "Reply…");
+        assert_eq!(label(&target("thread", "a", "Ada")), "Reply to Ada…");
+        assert_eq!(label(&target("thread", "a", "me")), "Reply…");
     }
 }
