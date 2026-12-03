@@ -3421,9 +3421,15 @@ mod tests {
         }
         let status = store.embedding_index_status(&key.account).unwrap().unwrap();
         assert_eq!((status.indexed, status.total), (2, 2));
-        assert_eq!(status.active_key, Some(key));
+        assert_eq!(status.active_key.as_ref(), Some(&key));
         assert_eq!(status.state, crate::EmbeddingIndexState::Ready);
         assert_eq!(status.last_error, None);
+
+        assert!(!worker.step(&store.conn, &LocalHashV1, &stop).unwrap());
+        let status = store.embedding_index_status(&key.account).unwrap().unwrap();
+        assert_eq!(status.state, crate::EmbeddingIndexState::Paused);
+        assert!(status.building_key.is_none());
+        assert_eq!((status.indexed, status.total), (2, 2));
     }
 
     /// Step a fresh scan until it is idle. Panics if it does not settle.
