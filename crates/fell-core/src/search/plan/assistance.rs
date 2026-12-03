@@ -3,16 +3,14 @@
 use std::collections::HashSet;
 
 use fell_api::ai::is_text_shaping_control;
-use rusqlite::params;
 use serde_json::{Value, json};
 
-use super::{MAX_FILTER_VALUE_BYTES, MAX_FILTERS, MAX_TEXT_BYTES, OPERATORS, QueryPlan};
+use super::{MAX_FILTER_VALUE_CHARS, MAX_FILTERS, MAX_TEXT_CHARS, OPERATORS, QueryPlan};
 use crate::notes::display_safe_character;
 use crate::{AccountId, Error, Result, Store};
 
 const MAX_HINTS: usize = 32;
 const MAX_HINT_BYTES: usize = 80;
-const MAX_SENDER_CANDIDATES: usize = 4 * MAX_HINTS;
 
 /// Names that can be supplied to an opted-in translation task.
 pub struct SearchPlanHints {
@@ -35,7 +33,7 @@ impl QueryPlan {
             "properties": {
                 "text": {
                     "type": "string",
-                    "maxLength": MAX_TEXT_BYTES
+                    "maxLength": MAX_TEXT_CHARS
                 },
                 "filters": {
                     "type": "array",
@@ -49,7 +47,7 @@ impl QueryPlan {
                             "value": {
                                 "type": "string",
                                 "minLength": 1,
-                                "maxLength": MAX_FILTER_VALUE_BYTES
+                                "maxLength": MAX_FILTER_VALUE_CHARS
                             }
                         }
                     }
@@ -79,38 +77,44 @@ impl Store {
     /// Read existing labels in name order and sender names ranked by received mail count.
     pub fn search_plan_hints(&self, account: &AccountId) -> Result<SearchPlanHints> {
         let read = self.connection().unchecked_transaction()?;
-        let labels = bounded_names(crate::store::label_names(&read, account)?);
+        let labels = bounded_names(
+            crate::store::label_names(&read, account)?
+                .into_iter()
+                .map(Ok),
+        )?;
         let senders = {
             let mut query = read.prepare_cached(
                 "SELECT name FROM correspondents
                  WHERE account_id = ?1 AND received_from > 0 AND name IS NOT NULL
-                 ORDER BY received_from DESC, last_contacted DESC, address LIMIT ?2",
+                 ORDER BY received_from DESC, last_contacted DESC, address",
             )?;
-            let names = query
-                .query_map(
-                    params![account.as_str(), MAX_SENDER_CANDIDATES as i64],
-                    |row| row.get(0),
-                )?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
-            bounded_names(names)
+            let names = query.query_map([account.as_str()], |row| row.get(0))?;
+            bounded_names(names)?
         };
         read.commit()?;
         Ok(SearchPlanHints { labels, senders })
     }
 }
 
-fn bounded_names(names: Vec<String>) -> Vec<String> {
+fn bounded_names(
+    names: impl IntoIterator<Item = rusqlite::Result<String>>,
+) -> rusqlite::Result<Vec<String>> {
     let mut seen = HashSet::new();
-    names
-        .into_iter()
-        .filter(|name| {
-            name.len() <= MAX_HINT_BYTES
-                && has_search_text(name)
-                && safe_search_text(name)
-                && seen.insert(name.to_lowercase())
-        })
-        .take(MAX_HINTS)
-        .collect()
+    let mut selected = Vec::new();
+    for name in names {
+        let name = name?;
+        if name.len() <= MAX_HINT_BYTES
+            && has_search_text(&name)
+            && safe_search_text(&name)
+            && seen.insert(name.to_lowercase())
+        {
+            selected.push(name);
+            if selected.len() == MAX_HINTS {
+                break;
+            }
+        }
+    }
+    Ok(selected)
 }
 
 fn has_search_text(text: &str) -> bool {
@@ -129,6 +133,8 @@ fn invalid_translation() -> Error {
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::params;
+
     use super::*;
 
     #[test]
@@ -162,6 +168,20 @@ mod tests {
     }
 
     #[test]
+    fn search_translation_counts_characters_in_multibyte_fields() {
+        let text = "信".repeat(MAX_TEXT_CHARS);
+        let value = "🚀".repeat(MAX_FILTER_VALUE_CHARS);
+        let valid = json!({"text": text, "filters": [{"operator": "subject", "value": value}]});
+        QueryPlan::from_translation(valid.clone()).unwrap();
+        let mut long_text = valid.clone();
+        long_text["text"] = json!("信".repeat(MAX_TEXT_CHARS + 1));
+        assert!(QueryPlan::from_translation(long_text).is_err());
+        let mut long_value = valid;
+        long_value["filters"][0]["value"] = json!("🚀".repeat(MAX_FILTER_VALUE_CHARS + 1));
+        assert!(QueryPlan::from_translation(long_value).is_err());
+    }
+
+    #[test]
     fn search_translation_preserves_text_shaping() {
         let text = "نامه\u{200c}ها ❤\u{fe0f}";
         let sender = "علی\u{200c}رضا";
@@ -172,7 +192,7 @@ mod tests {
         .unwrap();
         assert_eq!(plan.text, text);
         assert_eq!(plan.to_string().parse::<QueryPlan>().unwrap(), plan);
-        assert_eq!(bounded_names(vec![sender.into()]), [sender]);
+        assert_eq!(bounded_names([Ok(sender.into())]).unwrap(), [sender]);
     }
 
     #[test]
@@ -199,6 +219,15 @@ mod tests {
                  'Different mail text', 'Travel', 'INBOX');",
             )
             .unwrap();
+        for n in 0..130 {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO correspondents VALUES ('a', ?1, ?1, 'ADA', 0, 0, 3, 1)",
+                    [format!("duplicate{n}@one.test")],
+                )
+                .unwrap();
+        }
         for n in 0..MAX_HINTS + 2 {
             let name = format!("Name {n:02}");
             store
@@ -219,11 +248,12 @@ mod tests {
                 .all(|name| name.starts_with("Name "))
         );
         assert_eq!(
-            bounded_names(vec![
-                "\u{200b}hidden".into(),
-                "x".repeat(MAX_HINT_BYTES + 1),
-                "Safe".into()
-            ]),
+            bounded_names([
+                Ok("\u{200b}hidden".into()),
+                Ok("x".repeat(MAX_HINT_BYTES + 1)),
+                Ok("Safe".into())
+            ])
+            .unwrap(),
             ["Safe"]
         );
     }

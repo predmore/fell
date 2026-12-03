@@ -115,9 +115,17 @@ fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, AiError> {
 fn sanitize(value: &mut Value, feature: Option<AiFeature>) -> Result<(), AiError> {
     let search_plan = feature.filter(|feature| *feature == AiFeature::PlainEnglishSearch);
     match value {
-        Value::String(text) => text.retain(|ch| {
-            safe_character(ch) || (search_plan.is_some() && is_text_shaping_control(ch))
-        }),
+        Value::String(text) if search_plan.is_some() => {
+            *text = text
+                .chars()
+                .filter(|&ch| safe_character(ch) || is_text_shaping_control(ch))
+                .map(|ch| match ch {
+                    '\n' | '\t' => ' ',
+                    _ => ch,
+                })
+                .collect();
+        }
+        Value::String(text) => text.retain(safe_character),
         Value::Array(items) => items
             .iter_mut()
             .try_for_each(|item| sanitize(item, search_plan))?,
@@ -376,12 +384,12 @@ mod tests {
         task.input_ids.clear();
         task.max_output_bytes = 512;
         let runner = ScriptedRunner::new([ScriptedResponse::json(json!({
-            "text": "نامه\u{200c}ها ❤\u{fe0f}\u{202e}",
-            "filters": [{"operator": "from", "value": "علی\u{200c}رضا"}]
+            "text": "نامه\u{200c}ها\n❤\u{fe0f}\u{202e}",
+            "filters": [{"operator": "from", "value": "علی\u{200c}رضا\tمیرزایی"}]
         }))]);
         let answer = runner.run(task).unwrap().into_json();
         assert_eq!(answer["text"], "نامه\u{200c}ها ❤\u{fe0f}");
-        assert_eq!(answer["filters"][0]["value"], "علی\u{200c}رضا");
+        assert_eq!(answer["filters"][0]["value"], "علی\u{200c}رضا میرزایی");
     }
 
     #[test]
