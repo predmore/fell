@@ -199,6 +199,9 @@ through cleanup.
 serves read tools. The `read-annotate` profile adds `annotate_thread` for
 suggestions. The `thread-context` profile serves `get_thread_context` for one
 named thread with related mail excluded.
+The `triage-context` profile uses a fixed same-thread snapshot and its hash,
+with related mail excluded. It checks the account’s current triage consent
+and the selected harness before returning text.
 Each call also checks the current agent grant.
 
 The `summary-context` profile serves `get_thread_context` for the thread
@@ -228,6 +231,20 @@ Schema references resolve offline. Replies stay untrusted, and errors omit
 harness text.
 Feature tests use `ScriptedRunner` for canned replies and failures. The
 headless ACP tests use the same fake harness as the agent panel.
+
+### Plain-English search tasks
+
+The translation prompt contains the query, allowed search operators and
+their fixed values, and bounded lists of label and sender display names from
+the account. The names are untrusted data. The task has no mailbox tools
+and returns a search plan for review.
+
+### Triage tasks
+
+The prompt names the assigned thread and supplies a bounded list of existing
+labels as untrusted data. The harness reads the thread through the scoped
+`get_thread_context` tool and returns a proposal with the context hash from
+that read. Fell checks the hash before validating the proposal for storage.
 
 ### Compose assistance
 
@@ -292,6 +309,11 @@ targets of its citations, the context hash, the harness ID and generation
 time. A changed context makes the saved summary stale. It remains readable
 with its original citation targets until it is replaced, purged, or the
 conversation leaves the local mailbox.
+
+Fell saves a completed summary only while its context and consent still
+apply. A changed conversation leaves the previous summary available as
+stale. Purging summaries also discards any later reply from a task that
+started before the purge.
 
 A summary reply echoes the context hash returned by the tool. Fell validates
 the hash against the captured context and uses that context to resolve citations.

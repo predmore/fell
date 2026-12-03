@@ -4,6 +4,9 @@ use crate::ai::{TriageCategory, TriagePriority};
 use crate::mailbox::{LabelSummary, ListScope, Person};
 use crate::{AccountId, ApiError, AtState, MessageId, ThreadId};
 
+/// Character limit for free text in a translated search plan.
+pub const MAX_QUERY_TEXT_CHARS: usize = 4096;
+
 /// Blocking search reads. Ranking, excerpts, and locations can run on the
 /// same lane, with the caller checking whether it still needs each result.
 pub trait Search {

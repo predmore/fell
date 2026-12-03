@@ -14,9 +14,7 @@ pub(crate) use resolution::{REPLY_OPENED, undo_resolution, undo_snooze_resolutio
 
 use crate::notes::{Suggestion, display_safe};
 use crate::store::{WriteTx, immediate_transaction, label_names};
-use crate::{
-    AccountId, AiContext, ContextBuilder, ContextOptions, Error, MessageId, Result, Store, ThreadId,
-};
+use crate::{AccountId, AiContext, ContextBuilder, Error, MessageId, Result, Store, ThreadId};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS triage_suggestions (
@@ -198,16 +196,7 @@ impl Store {
         let Some(snapshot) = self.triage_snapshot(account, thread)? else {
             return Ok(None);
         };
-        let context = ContextBuilder::new(self).build_in(
-            &read,
-            account,
-            thread,
-            ContextOptions {
-                include_related: false,
-                ..ContextOptions::default()
-            },
-            None,
-        )?;
+        let context = ContextBuilder::new(self).build_for_triage_in(&read, account, thread)?;
         let labels = label_names(&read, account)?;
         read.commit()?;
         Ok(Some(TriageTaskInput {

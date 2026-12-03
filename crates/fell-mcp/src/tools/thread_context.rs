@@ -60,13 +60,17 @@ pub(super) fn tool() -> Tool {
 pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
     let requested = require_string(args, "thread_id")?;
     let mut options = ContextOptions::default();
-    let (pinned_thread, summary) = match &session.task_scope {
+    let (pinned_thread, task_context) = match &session.task_scope {
         Some(TaskScope::ThreadContext(thread)) => (Some(thread), None),
-        Some(TaskScope::SummaryContext {
+        Some(TaskScope::PinnedContext {
+            feature,
             thread,
             context_hash,
             panel_harness,
-        }) => (Some(thread), Some((context_hash, panel_harness.as_deref()))),
+        }) => (
+            Some(thread),
+            Some((*feature, context_hash, panel_harness.as_deref())),
+        ),
         _ => (None, None),
     };
     let thread = if let Some(thread) = pinned_thread {
@@ -77,7 +81,7 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
     } else {
         ThreadId(session.resolve_id(&requested))
     };
-    if let Some((_, panel_harness)) = summary {
+    if let Some((feature, _, panel_harness)) = task_context {
         if [
             "reply_to",
             "budget_tokens",
@@ -87,17 +91,21 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
         .iter()
         .any(|key| args.get(key).is_some_and(|value| !value.is_null()))
         {
-            return Err("summary context uses fixed options".into());
+            return Err(format!("{} context uses fixed options", feature.as_str()));
         }
         let settings = session
             .store
-            .ai_feature_settings(&session.account_id, AiFeature::Summary)
+            .ai_feature_settings(&session.account_id, feature)
             .map_err(store_error)?;
         if !settings.enabled
             || settings.harness_override.as_deref().or(panel_harness)
                 != Some(session.agent_id.as_str())
         {
-            return Err("AI summaries are disabled for this harness".into());
+            return Err(match feature {
+                AiFeature::Summary => "AI summaries are disabled for this harness",
+                _ => "AI triage is disabled for this harness",
+            }
+            .into());
         }
     }
     let reply_to = optional_string(args, "reply_to")?.map(|id| MessageId(session.resolve_id(&id)));
@@ -124,19 +132,27 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
         options.include_related = false;
     }
 
-    let summary_hash = summary.map(|(hash, _)| hash);
     let builder = ContextBuilder::new(&session.store);
-    let mut context = match (&reply_to, summary_hash) {
-        (_, Some(_)) => builder.build_for_summary(&session.account_id, &thread),
+    let mut context = match (&reply_to, task_context) {
+        (_, Some((AiFeature::Summary, _, _))) => {
+            builder.build_for_summary(&session.account_id, &thread)
+        }
+        (_, Some((AiFeature::Triage, _, _))) => {
+            builder.build_for_triage(&session.account_id, &thread)
+        }
+        (_, Some(_)) => return Err("task context is unavailable".into()),
         (Some(target), None) => {
             builder.build_for_reply(&session.account_id, &thread, target, options.budget_tokens)
         }
         (None, None) => builder.build(&session.account_id, &thread, options),
     }
     .map_err(store_error)?;
-    if let Some(expected) = summary_hash {
+    if let Some((feature, expected, _)) = task_context {
         if format_context_hash(context.content_hash()) != *expected {
-            return Err("summary task context is no longer current".into());
+            return Err(format!(
+                "{} task context is no longer current",
+                feature.as_str()
+            ));
         }
     } else {
         context.neutralize_bodies(options.budget_tokens);
@@ -161,7 +177,7 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
                     .count(),
             },
         });
-        if let Some(hash) = summary_hash {
+        if let Some((_, hash, _)) = task_context {
             body["context_hash"] = json!(hash);
         }
         if body.to_string().len() <= MAX_TOOL_TEXT_BYTES {
@@ -169,7 +185,7 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
         }
         // Preserve priority order even when JSON escaping or unusually long
         // ids take the serialized result over the wire cap.
-        if summary_hash.is_some() || items.len() <= usize::from(reply_to.is_some()) {
+        if task_context.is_some() || items.len() <= usize::from(reply_to.is_some()) {
             return Err("thread context exceeds the tool response limit".into());
         }
         items.pop();

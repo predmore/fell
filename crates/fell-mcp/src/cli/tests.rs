@@ -1226,7 +1226,8 @@ fn summary_scope_requires_a_thread_and_lowercase_context_hash() {
         assert!(opts.task_scope().is_err());
     }
     opts.task_context_hash = Some("b".repeat(64));
-    let Some(TaskScope::SummaryContext {
+    let Some(TaskScope::PinnedContext {
+        feature: AiFeature::Summary,
         thread,
         context_hash,
         panel_harness: None,
@@ -1241,10 +1242,19 @@ fn summary_scope_requires_a_thread_and_lowercase_context_hash() {
     assert!(opts.task_scope().is_err());
     opts.task_panel_harness = Some("bot".into());
     assert!(
-        matches!(opts.task_scope().unwrap(), Some(TaskScope::SummaryContext {
+        matches!(opts.task_scope().unwrap(), Some(TaskScope::PinnedContext {
+        feature: AiFeature::Summary,
         panel_harness: Some(id), ..
     }) if id == "bot")
     );
+    opts.task_scope = Some("triage-context".into());
+    assert!(matches!(
+        opts.task_scope().unwrap(),
+        Some(TaskScope::PinnedContext {
+            feature: AiFeature::Triage,
+            ..
+        })
+    ));
     opts.task_scope = Some("thread-context".into());
     assert!(opts.task_scope().is_err());
     opts.task_context_hash = None;

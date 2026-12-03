@@ -1,5 +1,6 @@
 use std::{fmt, str::FromStr};
 
+use fell_api::search::MAX_QUERY_TEXT_CHARS as MAX_TEXT_CHARS;
 use serde::{Deserialize, Serialize};
 
 use super::{operator_values, parse_date_bound, scan_query};
@@ -16,7 +17,6 @@ pub(super) const OPERATORS: &[&str] = &[
     "from", "to", "subject", "in", "label", "has", "is", "before", "after", "priority", "category",
 ];
 
-const MAX_TEXT_CHARS: usize = 4096;
 const MAX_FILTERS: usize = 32;
 const MAX_FILTER_VALUE_CHARS: usize = 512;
 
