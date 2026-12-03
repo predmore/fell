@@ -498,6 +498,40 @@ fn later_prompts_wait_for_the_ask_consent_check() {
 }
 
 #[test]
+fn stopping_a_turn_leaves_a_deferred_ask_for_an_explicit_send() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    start_turn(&mut panel, now);
+    let session = panel.session_mut().unwrap();
+    session.waiting_for_ask_harness = true;
+    session.deferred_ask_switch = true;
+    session.queue(
+        "What about Thursday?",
+        vec![Chip::AskThread {
+            account: "acct".into(),
+            id: "thread".into(),
+            subject: "Lunch plans".into(),
+        }],
+    );
+    assert_eq!(panel.send_now(), [Effect::Cancel]);
+    assert!(panel.session().unwrap().steering);
+    assert_eq!(panel.stop(), [Effect::Cancel]);
+    let follow = panel.session_mut().unwrap().apply(
+        HostEvent::TurnEnded {
+            turn: TurnId(1),
+            reason: TurnEndReason::Cancelled,
+        },
+        now,
+    );
+    assert!(follow.is_empty());
+    assert_eq!(panel.send_now(), [Effect::ResumeAskSwitch]);
+    assert_eq!(
+        panel.session().unwrap().queue.as_ref().unwrap().text,
+        "What about Thursday?"
+    );
+}
+
+#[test]
 fn backspace_on_an_empty_prompt_drops_the_chip_for_one_message() {
     let now = Instant::now();
     let mut panel = ready_panel(now);

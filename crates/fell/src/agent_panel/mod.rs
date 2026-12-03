@@ -75,6 +75,7 @@ pub enum Effect {
     /// Launch the account's harness.
     Start,
     AskThread,
+    ResumeAskSwitch,
     Send {
         text: String,
         chips: Vec<Chip>,
@@ -501,11 +502,18 @@ impl Panel {
         let Some(session) = self.session_mut() else {
             return Vec::new();
         };
+        if session.deferred_ask_switch && !session.running() && has_text {
+            session.queue(&text, chips);
+            return vec![Effect::ResumeAskSwitch];
+        }
         let busy = session.running()
             || session.checking_ask
             || session.waiting_for_ask_harness
             || !matches!(session.state, HostState::Ready);
-        if steer && session.running() && !session.waiting_for_ask_harness {
+        if steer
+            && session.running()
+            && (!session.waiting_for_ask_harness || session.deferred_ask_switch)
+        {
             // Stop the turn; whatever is typed or queued goes as a steer.
             if has_text {
                 session.queue(&text, chips);
@@ -536,12 +544,17 @@ impl Panel {
         let Some(session) = self.session_mut() else {
             return Vec::new();
         };
-        if session.queue.is_none() || session.waiting_for_ask_harness {
+        if session.queue.is_none()
+            || (session.waiting_for_ask_harness && !session.deferred_ask_switch)
+        {
             return Vec::new();
         }
         if session.running() {
             session.steering = true;
             return vec![Effect::Cancel];
+        }
+        if session.deferred_ask_switch {
+            return vec![Effect::ResumeAskSwitch];
         }
         self.send_queue().into_iter().collect()
     }

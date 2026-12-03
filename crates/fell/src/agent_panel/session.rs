@@ -333,6 +333,8 @@ pub enum Follow {
     CancelPermission(PermissionId),
     /// A queued message can go now.
     SendQueue,
+    /// The turn ended, so Ask can check consent and switch harnesses.
+    ResumeAskSwitch,
     /// A card is waiting while the window isn't focused.
     Notify,
 }
@@ -368,6 +370,8 @@ pub struct Session {
     pub checking_ask: bool,
     /// Prompts queue while Fell resolves the replacement Ask harness.
     pub waiting_for_ask_harness: bool,
+    /// The current turn must finish before Ask can switch harnesses.
+    pub deferred_ask_switch: bool,
     /// Permission cards still waiting.
     pending: usize,
     /// The lowest item changed since the view last drew, so it re-measures
@@ -436,6 +440,7 @@ impl Session {
             steering: false,
             checking_ask: false,
             waiting_for_ask_harness: false,
+            deferred_ask_switch: false,
             pending: 0,
             changed_from: None,
             revision: 0,
@@ -681,8 +686,12 @@ impl Session {
                     )),
                     TurnEndReason::Error(error) => self.push_notice(Notice::TurnFailed(error)),
                 }
-                if send_queue && self.state.live() && self.queue.is_some() {
-                    follow.push(Follow::SendQueue);
+                if send_queue && self.state.live() {
+                    if active && self.deferred_ask_switch {
+                        follow.push(Follow::ResumeAskSwitch);
+                    } else if self.queue.is_some() {
+                        follow.push(Follow::SendQueue);
+                    }
                 }
             }
             HostEvent::Exited {
