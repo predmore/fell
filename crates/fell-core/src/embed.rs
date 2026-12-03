@@ -3124,7 +3124,10 @@ mod tests {
 
     #[test]
     fn keyed_rebuild_passes_a_failed_message_before_retrying_it() {
-        let store = open(&["a1"]);
+        let temp = temp_dir("keyed-retry");
+        let path = temp.path().join("mail.db");
+        let store = Store::open_for_part_fetch(&path).unwrap();
+        store.upsert_account(&account("a1")).unwrap();
         upsert_many(&store, INDEX_BATCH + 1);
         let mut bad = message("a1", "bad@x", "poison pill");
         bad.headers.date_unix += INDEX_BATCH as i64 + 1;
@@ -3136,11 +3139,23 @@ mod tests {
         store
             .select_embedding_index(&key.account, Some(&key.provider), None)
             .unwrap();
-        let stop = AtomicBool::new(false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let conn = open_index_conn(&path, &stop).unwrap();
         let mut worker = keyed::Worker::default();
-        for _ in 0..3 {
-            assert!(worker.step(&store.conn, &model, &stop).unwrap());
+        for _ in 0..2 {
+            assert!(worker.step(&conn, &model, &stop).unwrap());
         }
+        let mut recent = message("a1", "recent@x", "sync just saved this body");
+        recent.headers.date_unix = bad.headers.date_unix + 1;
+        store.upsert_message(&recent).unwrap();
+        assert!(worker.step(&conn, &model, &stop).unwrap());
+        assert!(
+            store
+                .indexed_passages(&key, &recent.headers.message_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(worker.step(&conn, &model, &stop).unwrap());
         assert_eq!(model.poisoned.get(), 1);
         assert!(
             store
@@ -3162,7 +3177,7 @@ mod tests {
         );
 
         for _ in 0..4 {
-            worker.step(&store.conn, &model, &stop).unwrap();
+            worker.step(&conn, &model, &stop).unwrap();
         }
         assert_eq!(model.poisoned.get() as i64, MAX_EMBED_FAILURES);
         let skipped = store

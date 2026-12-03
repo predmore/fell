@@ -7,8 +7,9 @@ use std::{collections::HashMap, num::NonZeroU32};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    BodyEmbedder, EMBEDDING_MODEL, INDEX_BATCH, MAX_EMBED_FAILURES, MailKey, ModelError, body_hash,
-    dequeue_message, encode_vector, message_body, record_embed_failure,
+    BodyEmbedder, EMBEDDING_MODEL, EmbedderId, INDEX_BATCH, MAX_EMBED_FAILURES, MINILM_L6_V2_INT8,
+    MailKey, ModelError, body_hash, dequeue_message, encode_vector, message_body,
+    record_embed_failure,
 };
 use crate::store::begin_immediate;
 use crate::{AccountId, EmbeddingIndexKey, ProviderId, ProviderKind, Result, Store};
@@ -153,7 +154,7 @@ impl Scan {
         if let Some(before) = self.before
             && self.recent_version.unwrap_or(start_version) != version
         {
-            recent = recent_page(conn, index_id, account, before)?;
+            recent = recent_page(conn, index_id, account, before, embedder.id())?;
             if recent.is_empty() {
                 self.recent_version = Some(version);
             }
@@ -179,6 +180,7 @@ impl Scan {
         let mut prepared = Vec::with_capacity(candidates.len());
         let mut body_bytes = 0usize;
         let mut before = self.before;
+        let mut probe_passed = None;
         for (key, message) in candidates {
             if stop.load(Ordering::Relaxed) {
                 return Ok((false, false));
@@ -193,7 +195,15 @@ impl Scan {
             }
             body_bytes = body_bytes.saturating_add(body.len());
             let hash = body_hash(&body);
-            let result = prepare_vector(conn, account, &message, &body, &hash, embedder)?;
+            let result = prepare_vector(
+                conn,
+                account,
+                &message,
+                &body,
+                &hash,
+                embedder,
+                &mut probe_passed,
+            )?;
             prepared.push(Prepared {
                 message,
                 body,
@@ -267,9 +277,11 @@ fn recent_page(
     index_id: i64,
     account: &AccountId,
     before: MailKey,
+    embedder: EmbedderId,
 ) -> Result<Vec<(MailKey, String)>> {
     // A sync commit can add messages above the historical cursor. Check
     // the bounded promotion window without rewalking the full prefix.
+    // Failed bodies wait for the next pass, even if sync keeps writing.
     let mut select = conn.prepare_cached(
         "SELECT m.date_unix, m.rowid, m.message_id FROM (
             SELECT date_unix, rowid, message_id FROM messages WHERE account_id = ?1
@@ -278,6 +290,9 @@ fn recent_page(
          WHERE (m.date_unix, m.rowid) > (?4, ?5)
            AND NOT EXISTS (SELECT 1 FROM embedding_index_messages e
                            WHERE e.index_id = ?2 AND e.message_id = m.message_id)
+           AND NOT EXISTS (SELECT 1 FROM embedding_queue q
+                           WHERE q.account_id = ?1 AND q.message_id = m.message_id
+                             AND q.failures > 0 AND q.failed_model = ?6 AND q.failed_version = ?7)
          ORDER BY m.date_unix DESC, m.rowid DESC LIMIT ?3",
     )?;
     let rows = select.query_map(
@@ -286,7 +301,9 @@ fn recent_page(
             index_id,
             INDEX_BATCH as i64,
             before.date_unix,
-            before.rowid
+            before.rowid,
+            embedder.model,
+            embedder.version
         ],
         read_candidate,
     )?;
@@ -322,6 +339,7 @@ fn prepare_vector(
     body: &str,
     hash: &str,
     embedder: &dyn BodyEmbedder,
+    probe_passed: &mut Option<bool>,
 ) -> Result<PreparedVector> {
     let valid =
         |values: &[f32]| values.len() == embedder.dims() && values.iter().all(|v| v.is_finite());
@@ -349,9 +367,13 @@ fn prepare_vector(
         .optional()?;
     // Only skip after bounded retries and a successful local model probe.
     if failures.unwrap_or(0) >= MAX_EMBED_FAILURES - 1
-        && embedder
-            .embed("Fell local embedding check")
-            .is_ok_and(|values| valid(&values) && values.iter().any(|value| *value != 0.0))
+        && *probe_passed.get_or_insert_with(|| {
+            // Exercise the full local token window alongside failed inputs.
+            let text = "mail ".repeat(MINILM_L6_V2_INT8.max_tokens);
+            embedder
+                .embed(&text)
+                .is_ok_and(|values| valid(&values) && values.iter().any(|value| *value != 0.0))
+        })
     {
         Ok(PreparedVector::Indexed(None))
     } else {
@@ -365,7 +387,7 @@ fn store_row(
     account: &AccountId,
     row: Prepared,
     dims: i64,
-    id: super::EmbedderId,
+    id: EmbedderId,
 ) -> Result<bool> {
     let Prepared {
         message,
