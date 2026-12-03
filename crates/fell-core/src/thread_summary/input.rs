@@ -1,6 +1,6 @@
 //! Prepare a summary from one account and compare cached summaries to current mail.
 
-use super::{CachedThreadSummary, purge_revision};
+use super::{CachedThreadSummary, ThreadSummaryStatus, purge_revision};
 use crate::ai_policy::{AiDenial, AiFeature, AiPolicy, Locality};
 use crate::{AccountId, AiContext, ContextBuilder, Error, Result, Store, ThreadId};
 
@@ -50,12 +50,6 @@ impl SummaryTaskInput {
     pub(super) fn purge_revision(&self) -> [u8; 16] {
         self.purge_revision
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ThreadSummaryStatus {
-    pub cached: CachedThreadSummary,
-    pub stale: bool,
 }
 
 impl Store {

@@ -124,6 +124,10 @@ pub fn path() -> Option<PathBuf> {
     mailbox::config_dir().map(|dir| dir.join("agents.toml"))
 }
 
+pub fn current() -> Result<Config, Problem> {
+    path().map_or_else(|| Ok(Config::default()), |path| read(&path))
+}
+
 /// A missing file is an unconfigured panel. An unsafe or invalid file fails closed.
 pub fn read(path: &Path) -> Result<Config, Problem> {
     let text = file::read(path, file::WriteAccess::OwnerOnly)?;

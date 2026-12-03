@@ -137,6 +137,7 @@ See [Compose](ux.md#compose-styled-markdown-you-edit-as-plain-text) for editor c
 | New agent session | `space a +` |
 | Agent mail access | `space a g` |
 | Agent mode | `space a m` |
+| Summarize conversation | `gS` |
 | Agents | `space a a` |
 | Reopen agent review | `space a r` |
 | Agent activity | `space a l` |

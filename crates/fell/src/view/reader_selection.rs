@@ -1313,7 +1313,7 @@ impl Inbox {
                 .iter()
                 .position(|message| message.id == group.as_ref())?;
             self.conv_scroll
-                .bounds_for_item(index + usize::from(self.conv_note_slot))
+                .bounds_for_item(index + self.conv_message_start)
                 .map(|card| card.top() + super::clamped_offset(&self.conv_scroll))
         });
         self.reveal_reader_line_with_top(line, card_top);
