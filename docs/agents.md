@@ -192,6 +192,9 @@ through cleanup.
 serves read tools. The `read-annotate` profile adds `annotate_thread` for
 suggestions. The `thread-context` profile serves `get_thread_context` for one
 named thread with related mail excluded.
+The `triage-context` profile uses a fixed same-thread snapshot and its hash,
+with related mail excluded. It checks the account’s current triage consent
+and the selected harness before returning text.
 Each call also checks the current agent grant.
 
 The `summary-context` profile serves `get_thread_context` for the thread

@@ -1,6 +1,7 @@
 //! MCP tool registry. There is no send tool, and names containing "send"
 //! are refused even if a later edit adds one to the list.
 
+use fell_core::ai_policy::AiFeature;
 use fell_core::{
     AgentGrant, FolderThread, ListFilter, ListKey, ListSource, Message, MessageId, ReviewDraft,
     ReviewDraftInput, ThreadId,
@@ -35,7 +36,8 @@ pub(crate) enum TaskScope {
     Read,
     ReadAnnotate,
     ThreadContext(ThreadId),
-    SummaryContext {
+    PinnedContext {
+        feature: AiFeature,
         thread: ThreadId,
         context_hash: String,
         panel_harness: Option<String>,
@@ -50,7 +52,7 @@ impl TaskScope {
                 scope == ToolScope::Read
                     || (scope == ToolScope::Annotate && name == "annotate_thread")
             }
-            Self::ThreadContext(_) | Self::SummaryContext { .. } => {
+            Self::ThreadContext(_) | Self::PinnedContext { .. } => {
                 scope == ToolScope::Read && name == "get_thread_context"
             }
         }

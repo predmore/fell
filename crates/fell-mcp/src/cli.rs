@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+use fell_core::ai_policy::AiFeature;
 use fell_core::{Account, AccountId, AgentGrant, AgentSummary, Store, ThreadId};
 
 use crate::protocol::Session;
@@ -41,9 +42,9 @@ Scopes:
   --annotate annotate_thread and undo of agent notes
 
 Task sessions can narrow serve with --task-scope read, read-annotate or
-thread-context, or summary-context. Both context scopes require --task-thread ID.
-The summary-context scope also requires --task-context-hash HASH (64 lowercase hex digits).
-If Fell selected the panel default for a summary, it passes that ID as --task-panel-harness.
+thread-context, summary-context or triage-context. Context scopes require --task-thread ID.
+The summary-context and triage-context scopes require --task-context-hash HASH (64 lowercase hex digits).
+If Fell selected the panel default for a pinned task, it passes that ID as --task-panel-harness.
 
 Every command uses Fell's mailbox ($FELL_STORE, else
 $XDG_DATA_HOME/fell/mail.db) unless --store is given, and the only account
@@ -218,18 +219,23 @@ impl Opts {
     }
 
     fn task_scope(&self) -> Result<Option<TaskScope>, CliError> {
-        if self.task_scope.as_deref() == Some("summary-context") {
+        let scoped = match self.task_scope.as_deref() {
+            Some("summary-context") => Some(("summary-context", AiFeature::Summary)),
+            Some("triage-context") => Some(("triage-context", AiFeature::Triage)),
+            _ => None,
+        };
+        if let Some((scope, feature)) = scoped {
             let thread = self.task_thread.as_deref().filter(|id| !id.is_empty());
             let Some(thread) = thread else {
-                return Err(CliError::new("summary-context needs --task-thread ID"));
+                return Err(CliError::new(format!("{scope} needs --task-thread ID")));
             };
             let hash = self.task_context_hash.as_deref().filter(|hash| {
                 hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             });
             let Some(context_hash) = hash else {
-                return Err(CliError::new(
-                    "summary-context needs a valid --task-context-hash",
-                ));
+                return Err(CliError::new(format!(
+                    "{scope} needs a valid --task-context-hash",
+                )));
             };
             if let Some(id) = self.task_panel_harness.as_deref()
                 && (Some(id) != self.agent.as_deref() || id.is_empty())
@@ -238,7 +244,8 @@ impl Opts {
                     "--task-panel-harness must be the harness named by --agent",
                 ));
             }
-            return Ok(Some(TaskScope::SummaryContext {
+            return Ok(Some(TaskScope::PinnedContext {
+                feature,
                 thread: ThreadId(thread.to_owned()),
                 context_hash: context_hash.to_owned(),
                 panel_harness: self.task_panel_harness.clone(),
@@ -246,12 +253,12 @@ impl Opts {
         }
         if self.task_context_hash.is_some() {
             return Err(CliError::new(
-                "--task-context-hash requires summary-context scope",
+                "--task-context-hash requires summary-context or triage-context scope",
             ));
         }
         if self.task_panel_harness.is_some() {
             return Err(CliError::new(
-                "--task-panel-harness requires summary-context scope",
+                "--task-panel-harness requires summary-context or triage-context scope",
             ));
         }
         let scope = match (self.task_scope.as_deref(), self.task_thread.as_deref()) {
@@ -266,7 +273,7 @@ impl Opts {
             }
             (_, Some(_)) => {
                 return Err(CliError::new(
-                    "--task-thread requires thread-context or summary-context scope",
+                    "--task-thread requires thread-context, summary-context or triage-context scope",
                 ));
             }
             (Some(_), None) => return Err(CliError::new("unknown task scope")),
