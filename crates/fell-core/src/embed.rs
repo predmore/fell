@@ -40,6 +40,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{Error, Result};
 
+mod keyed;
 pub(crate) mod model_files;
 mod onnx;
 mod passages;
@@ -525,6 +526,7 @@ fn open_index_conn(path: &Path, stop: &Arc<AtomicBool>) -> Result<Connection> {
         !stop_busy.load(Ordering::Relaxed)
     }))?;
     ensure_embedding_schema(&conn)?;
+    conn.pragma_update(None, "foreign_keys", true)?;
     delete_orphans(&conn)?;
     Ok(conn)
 }
@@ -657,6 +659,10 @@ fn index_loop(path: &Path, stop: &Arc<AtomicBool>, pause: &AtomicBool, source: &
         if stop.load(Ordering::Relaxed) {
             return;
         }
+        if !keyed::wants_local_model(&conn).unwrap_or(false) {
+            sleep_unless_stopped(IDLE_MIN, stop);
+            continue;
+        }
         match source.load() {
             Ok(embedder) => break embedder,
             Err(_) => {
@@ -672,17 +678,45 @@ fn index_loop(path: &Path, stop: &Arc<AtomicBool>, pause: &AtomicBool, source: &
         }
     };
     let mut scan = Scan::default();
+    let mut keyed = keyed::Worker::default();
     let mut idle = IDLE_MIN;
     while wait_until_unpaused(stop, pause) {
-        let kind = match scan.step(&conn, INDEX_BATCH, Some(stop.as_ref()), embedder.as_ref()) {
-            Ok(IndexStep::Wrote(_)) => AfterBatch::Progress,
-            Ok(IndexStep::Idle) => AfterBatch::Idle,
-            // Busy and snapshot errors are not an empty index. Retry soon.
-            Err(_) => AfterBatch::Retry,
-        };
+        let kind = index_batches(&conn, &mut keyed, &mut scan, embedder.as_ref(), stop);
         let (next_idle_wait, delay) = pause_after(kind, idle);
         idle = next_idle_wait;
         sleep_unless_stopped(delay, stop);
+    }
+}
+
+fn index_batches(
+    conn: &Connection,
+    keyed: &mut keyed::Worker,
+    legacy: &mut Scan,
+    embedder: &dyn BodyEmbedder,
+    stop: &AtomicBool,
+) -> AfterBatch {
+    let keyed_step = keyed.step(conn, embedder, stop);
+    if stop.load(Ordering::Relaxed) {
+        return AfterBatch::Idle;
+    }
+    let legacy_step = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM accounts a
+         WHERE NOT EXISTS (SELECT 1 FROM embedding_index_managed m WHERE m.account_id = a.id))",
+        )
+        .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, bool>(0)))
+        .map_err(Error::from)
+        .and_then(|has_legacy| {
+            if has_legacy {
+                legacy.step(conn, INDEX_BATCH, Some(stop), embedder)
+            } else {
+                Ok(IndexStep::Idle)
+            }
+        });
+    match (keyed_step, legacy_step) {
+        (Err(_), _) | (_, Err(_)) => AfterBatch::Retry,
+        (Ok(true), _) | (_, Ok(IndexStep::Wrote(_))) => AfterBatch::Progress,
+        _ => AfterBatch::Idle,
     }
 }
 
@@ -821,7 +855,7 @@ fn record_embed_failure(
     conn: &Connection,
     account_id: &str,
     message_id: &str,
-    body: &str,
+    hash: &str,
     id: EmbedderId,
 ) -> Result<()> {
     conn.execute(
@@ -837,13 +871,7 @@ fn record_embed_failure(
             failed_model = excluded.failed_model,
             failed_version = excluded.failed_version,
             failed_hash = excluded.failed_hash",
-        params![
-            account_id,
-            message_id,
-            id.model,
-            id.version,
-            body_hash(body)
-        ],
+        params![account_id, message_id, id.model, id.version, hash],
     )?;
     Ok(())
 }
@@ -880,6 +908,7 @@ fn select_queued(
          JOIN messages m
            ON m.account_id = q.account_id AND m.message_id = q.message_id
          WHERE NOT ({})
+           AND NOT EXISTS (SELECT 1 FROM embedding_index_managed m_idx WHERE m_idx.account_id = m.account_id)
          ORDER BY m.date_unix DESC, m.rowid DESC
          LIMIT ?1",
         gave_up("?2", "?3")
@@ -1076,6 +1105,7 @@ fn select_stale(
                 OR e.model_version != ?2
                 OR e.dims != ?3
                 OR length(e.vector) != ?4)
+         AND NOT EXISTS (SELECT 1 FROM embedding_index_managed m_idx WHERE m_idx.account_id = m.account_id)
          AND NOT EXISTS (
              SELECT 1 FROM embedding_queue q
              WHERE q.account_id = m.account_id AND q.message_id = m.message_id
@@ -1238,7 +1268,13 @@ fn write_batch(
 
 fn store_prepared(conn: &Connection, rows: &[Prepared], id: EmbedderId) -> Result<usize> {
     let mut wrote = 0;
+    let mut managed = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM embedding_index_managed WHERE account_id = ?1)",
+    )?;
     for row in rows {
+        if managed.query_row([&row.account_id], |row| row.get::<_, bool>(0))? {
+            continue;
+        }
         let Some(hashed) = row.body.as_deref() else {
             remove_message_embedding(conn, &row.account_id, &row.message_id)?;
             dequeue_message(conn, &row.account_id, &row.message_id)?;
@@ -1255,7 +1291,13 @@ fn store_prepared(conn: &Connection, rows: &[Prepared], id: EmbedderId) -> Resul
         }
         let Some(values) = &row.values else {
             // Whatever row the message had stays, and so does the queue entry.
-            record_embed_failure(conn, &row.account_id, &row.message_id, hashed, id)?;
+            record_embed_failure(
+                conn,
+                &row.account_id,
+                &row.message_id,
+                &body_hash(hashed),
+                id,
+            )?;
             continue;
         };
         store_embedding(conn, &row.account_id, &row.message_id, hashed, values, id)?;
@@ -2670,6 +2712,90 @@ mod tests {
     }
 
     #[test]
+    fn selected_local_index_imports_fills_and_promotes_after_reopen() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                testing_embedder(None);
+            }
+        }
+
+        let _reset = Reset;
+        testing_embedder(Some(|| {
+            Box::new(Double {
+                calls: Cell::new(0),
+            })
+        }));
+        let temp = temp_dir("keyed-rebuild");
+        let path = temp.path().join("mail.db");
+        let store = Store::open_for_part_fetch(&path).unwrap();
+        let account = account("a1");
+        store.upsert_account(&account).unwrap();
+        upsert_many(&store, 1);
+        let model = Double {
+            calls: Cell::new(0),
+        };
+        assert_eq!(index_embeddings_with(&store.conn, 10, &model).unwrap(), 1);
+        store
+            .upsert_message(&message("a1", "new@x", "an unindexed body"))
+            .unwrap();
+        let mut header_only = message("a1", "header-only@x", "");
+        header_only.body_text = None;
+        store.upsert_message(&header_only).unwrap();
+        let provider = crate::ProviderId {
+            kind: crate::ProviderKind::Local,
+            model: model.id().model.into(),
+            revision: model.id().version.into(),
+            dims: model.dims(),
+        };
+        let key = crate::EmbeddingIndexKey {
+            account: account.id,
+            provider,
+        };
+        store
+            .select_embedding_index(&key.account, Some(&key.provider), None)
+            .unwrap();
+        assert_eq!(store.active_embedding_index(&key.account).unwrap(), None);
+        drop(store);
+
+        let store = Store::open_existing(&path).unwrap();
+        wait_until(|| store.active_embedding_index(&key.account).unwrap().as_ref() == Some(&key));
+        let imported = store
+            .indexed_passages(&key, &MessageId::new("m0@x"))
+            .unwrap()
+            .unwrap();
+        assert!(imported.input_hash.starts_with("legacy:"));
+        let fresh = store
+            .indexed_passages(&key, &MessageId::new("new@x"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fresh.vectors,
+            vec![model.embed("an unindexed body").unwrap()]
+        );
+        assert_eq!(embedding_count(&store), 1);
+        assert!(
+            store
+                .indexed_passages(&key, &header_only.headers.message_id)
+                .unwrap()
+                .unwrap()
+                .vectors
+                .is_empty()
+        );
+
+        let hydrated_body = "the body just arrived";
+        header_only.body_text = Some(hydrated_body.into());
+        store.upsert_message(&header_only).unwrap();
+        let expected = vec![model.embed(hydrated_body).unwrap()];
+        wait_until(|| {
+            store
+                .indexed_passages(&key, &header_only.headers.message_id)
+                .unwrap()
+                .is_some_and(|indexed| indexed.vectors == expected)
+        });
+    }
+
+    #[test]
     fn any_body_embedder_fills_the_index_with_its_own_id() {
         let store = open(&["a1"]);
         upsert_many(&store, 3);
@@ -3038,6 +3164,168 @@ mod tests {
             }
             Ok(vec![1.0, 0.0])
         }
+    }
+
+    #[test]
+    fn keyed_rebuild_passes_a_failed_message_before_retrying_it() {
+        let temp = temp_dir("keyed-retry");
+        let path = temp.path().join("mail.db");
+        let store = Store::open_for_part_fetch(&path).unwrap();
+        store.upsert_account(&account("a1")).unwrap();
+        upsert_many(&store, INDEX_BATCH * 3);
+        let mut bad = message("a1", "bad@x", "poison pill");
+        bad.headers.date_unix += (INDEX_BATCH * 3) as i64;
+        store.upsert_message(&bad).unwrap();
+        let model = Flaky {
+            poisoned: Cell::new(0),
+        };
+        let key = keyed::local_key(&bad.account_id, &model);
+        store
+            .select_embedding_index(&key.account, Some(&key.provider), None)
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let conn = open_index_conn(&path, &stop).unwrap();
+        let mut worker = keyed::Worker::default();
+        for _ in 0..2 {
+            assert!(worker.step(&conn, &model, &stop).unwrap());
+        }
+        let mut recent = message("a1", "recent@x", "sync just saved this body");
+        recent.headers.date_unix = bad.headers.date_unix + 1;
+        store.upsert_message(&recent).unwrap();
+        assert!(worker.step(&conn, &model, &stop).unwrap());
+        assert!(
+            store
+                .indexed_passages(&key, &recent.headers.message_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(worker.step(&conn, &model, &stop).unwrap());
+        assert_eq!(model.poisoned.get(), 1);
+        assert!(
+            store
+                .indexed_passages(&key, &MessageId::new("m95@x"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .indexed_passages(&key, &bad.headers.message_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .active_embedding_index(&key.account)
+                .unwrap()
+                .is_none()
+        );
+
+        for _ in 1..MAX_EMBED_FAILURES {
+            worker.testing_make_retries_due();
+            worker.step(&conn, &model, &stop).unwrap();
+        }
+        assert_eq!(model.poisoned.get() as i64, MAX_EMBED_FAILURES);
+        let skipped = store
+            .indexed_passages(&key, &bad.headers.message_id)
+            .unwrap()
+            .unwrap();
+        assert!(skipped.vectors.is_empty());
+        assert!(
+            store
+                .indexed_passages(&key, &MessageId::new("m0@x"))
+                .unwrap()
+                .is_none()
+        );
+        for _ in 0..3 {
+            worker.step(&conn, &model, &stop).unwrap();
+        }
+        assert_eq!(
+            store.active_embedding_index(&key.account).unwrap(),
+            Some(key)
+        );
+    }
+
+    #[test]
+    fn legacy_index_advances_during_selected_import_and_after_a_keyed_error() {
+        let store = open(&["a1", "b"]);
+        upsert_many(&store, INDEX_BATCH);
+        let model = Double {
+            calls: Cell::new(0),
+        };
+        let key = keyed::local_key(&account("a1").id, &model);
+        store
+            .select_embedding_index(&key.account, Some(&key.provider), None)
+            .unwrap();
+        store
+            .upsert_message(&message("b", "legacy@x", "legacy mail"))
+            .unwrap();
+        let mut worker = keyed::Worker::default();
+        let mut legacy = Scan::default();
+        let stop = AtomicBool::new(false);
+        assert!(matches!(
+            index_batches(&store.conn, &mut worker, &mut legacy, &model, &stop),
+            AfterBatch::Progress
+        ));
+        assert_eq!(stored(&store, "b", "legacy@x").model, model.id().model);
+        assert!(
+            store
+                .active_embedding_index(&key.account)
+                .unwrap()
+                .is_none()
+        );
+
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_keyed_result BEFORE INSERT ON embedding_index_messages
+             BEGIN SELECT RAISE(ABORT, 'fixture write error'); END;",
+            )
+            .unwrap();
+        store
+            .upsert_message(&message("b", "next@x", "next legacy mail"))
+            .unwrap();
+        assert!(matches!(
+            index_batches(&store.conn, &mut worker, &mut legacy, &model, &stop),
+            AfterBatch::Retry
+        ));
+        assert_eq!(stored(&store, "b", "next@x").model, model.id().model);
+    }
+
+    #[test]
+    fn keyed_rebuild_stays_pending_when_the_local_model_fails_its_probe() {
+        struct Broken;
+        impl BodyEmbedder for Broken {
+            fn id(&self) -> EmbedderId {
+                EmbedderId {
+                    model: "broken",
+                    version: "1",
+                }
+            }
+
+            fn dims(&self) -> usize {
+                2
+            }
+
+            fn embed(&self, _body: &str) -> std::result::Result<Vec<f32>, ModelError> {
+                Err(ModelError::Inference("model fails on all inputs".into()))
+            }
+        }
+
+        let store = open(&["a1"]);
+        upsert_many(&store, 2);
+        let key = keyed::local_key(&account("a1").id, &Broken);
+        store
+            .select_embedding_index(&key.account, Some(&key.provider), None)
+            .unwrap();
+        let mut worker = keyed::Worker::default();
+        for _ in 0..9 {
+            worker
+                .step(&store.conn, &Broken, &AtomicBool::new(false))
+                .unwrap();
+        }
+        let status = store.embedding_index_status(&key.account).unwrap().unwrap();
+        assert_eq!(status.indexed, 0);
+        assert!(status.active_key.is_none());
     }
 
     /// Step a fresh scan until it is idle. Panics if it does not settle.
