@@ -25,6 +25,8 @@ pub(super) struct View {
     related: Option<ThreadId>,
     generation: u64,
     pub(super) scroll_to_card: bool,
+    /// Paint state retained while the reader is leaving the screen.
+    pub(super) painted: Option<Rc<Frame>>,
 }
 
 struct Card {
@@ -437,9 +439,6 @@ pub(super) fn render(
     window: &Window,
     cx: &mut Context<Inbox>,
 ) -> AnyElement {
-    if !live.0 {
-        return div().into_any_element();
-    }
     let inbox = cx.entity();
     let panel = div()
         .ml(px(columns.card.inset + MESSAGE_PAD_PX))
@@ -473,6 +472,7 @@ pub(super) fn render(
                 focus,
                 theme,
                 window,
+                live,
                 &inbox,
                 |inbox, window, cx| {
                     inbox.open_summary_source(None, window, cx);
@@ -490,48 +490,53 @@ pub(super) fn render(
             format!("AI summary · {} · {time}{stale}", cached.harness_id)
         },
     );
-    let focus_color = if focus.is_focused(window) {
+    let focus_color = if live.0 && focus.is_focused(window) {
         theme.accent
     } else {
         theme.border
     };
     let panel = panel
-        .id("thread-summary")
-        .track_focus(focus)
+        .id(if live.0 {
+            "thread-summary"
+        } else {
+            "passive-thread-summary"
+        })
         .border_color(rgb(focus_color))
-        .on_key_down(
-            cx.listener(|inbox, event: &gpui::KeyDownEvent, window, cx| {
-                let key = &event.keystroke;
-                if key.key == "tab"
-                    && !key.modifiers.control
-                    && !key.modifiers.alt
-                    && !key.modifiers.platform
-                {
-                    if key.modifiers.shift {
-                        window.focus_prev();
-                    } else {
-                        window.focus_next();
-                    }
-                } else if key.modifiers == gpui::Modifiers::default()
-                    && matches!(key.key.as_str(), "escape" | "r")
-                {
-                    if !event.is_held {
-                        if key.key == "escape" {
-                            inbox.toggle_summary(cx);
-                            window.focus(&inbox.focus);
+        .when(live.0, |panel| {
+            panel.track_focus(focus).on_key_down(cx.listener(
+                |inbox, event: &gpui::KeyDownEvent, window, cx| {
+                    let key = &event.keystroke;
+                    if key.key == "tab"
+                        && !key.modifiers.control
+                        && !key.modifiers.alt
+                        && !key.modifiers.platform
+                    {
+                        if key.modifiers.shift {
+                            window.focus_prev();
                         } else {
-                            inbox.run_summary(true, cx);
+                            window.focus_next();
                         }
+                    } else if key.modifiers == gpui::Modifiers::default()
+                        && matches!(key.key.as_str(), "escape" | "r")
+                    {
+                        if !event.is_held {
+                            if key.key == "escape" {
+                                inbox.toggle_summary(cx);
+                                window.focus(&inbox.focus);
+                            } else {
+                                inbox.run_summary(true, cx);
+                            }
+                        }
+                    } else {
+                        if super::key_from(key).is_some() {
+                            window.focus(&inbox.focus);
+                        }
+                        return;
                     }
-                } else {
-                    if super::key_from(key).is_some() {
-                        window.focus(&inbox.focus);
-                    }
-                    return;
-                }
-                cx.stop_propagation();
-            }),
-        )
+                    cx.stop_propagation();
+                },
+            ))
+        })
         .child(
             div()
                 .flex()
@@ -550,6 +555,7 @@ pub(super) fn render(
                                 &buttons[&Control::Cancel],
                                 theme,
                                 window,
+                                live,
                                 &inbox,
                                 |inbox, window, cx| {
                                     if let Some(card) = &mut inbox.summary.card
@@ -576,6 +582,7 @@ pub(super) fn render(
                                 &buttons[&Control::Regenerate],
                                 theme,
                                 window,
+                                live,
                                 &inbox,
                                 |inbox, window, cx| {
                                     if let Some(card) = &inbox.summary.card {
@@ -590,6 +597,7 @@ pub(super) fn render(
                             &buttons[&Control::Close],
                             theme,
                             window,
+                            live,
                             &inbox,
                             |inbox, window, cx| {
                                 inbox.toggle_summary(cx);
@@ -631,6 +639,7 @@ pub(super) fn render(
                     &buttons[&Control::Citation(row, column)],
                     theme,
                     window,
+                    live,
                     &inbox,
                     move |inbox, window, cx| {
                         inbox.open_summary_source(Some(target.clone()), window, cx)
@@ -695,18 +704,14 @@ fn button(
     focus: &FocusHandle,
     theme: &Theme,
     window: &Window,
+    live: Live,
     inbox: &Entity<Inbox>,
     run: impl Fn(&mut Inbox, &mut Window, &mut Context<Inbox>) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    let click = inbox.clone();
-    let key = inbox.clone();
-    let run = Rc::new(run);
-    let click_run = run.clone();
     div()
         .id(ElementId::from(focus))
-        .track_focus(focus)
         .border_1()
-        .border_color(rgb(if focus.is_focused(window) {
+        .border_color(rgb(if live.0 && focus.is_focused(window) {
             theme.accent
         } else {
             theme.border
@@ -716,16 +721,26 @@ fn button(
         .py(px(1.))
         .text_color(rgb(theme.accent))
         .text_size(px(theme.ui_px - 1.))
-        .cursor_pointer()
-        .on_click(move |_, window, cx| click.update(cx, |inbox, cx| click_run(inbox, window, cx)))
-        .on_key_down(move |event, window, cx| {
-            if !event.is_held
-                && event.keystroke.modifiers == gpui::Modifiers::default()
-                && matches!(event.keystroke.key.as_str(), "enter" | "return" | "o")
-            {
-                key.update(cx, |inbox, cx| run(inbox, window, cx));
-                cx.stop_propagation();
-            }
+        .when(live.0, |button| {
+            let click = inbox.clone();
+            let key = inbox.clone();
+            let run = Rc::new(run);
+            let click_run = run.clone();
+            button
+                .track_focus(focus)
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    click.update(cx, |inbox, cx| click_run(inbox, window, cx))
+                })
+                .on_key_down(move |event, window, cx| {
+                    if !event.is_held
+                        && event.keystroke.modifiers == gpui::Modifiers::default()
+                        && matches!(event.keystroke.key.as_str(), "enter" | "return" | "o")
+                    {
+                        key.update(cx, |inbox, cx| run(inbox, window, cx));
+                        cx.stop_propagation();
+                    }
+                })
         })
         .child(label.into())
 }
@@ -866,6 +881,49 @@ mod tests {
                 let (item, top) = scroll.logical_scroll_top();
                 assert_eq!(item, 1);
                 assert!(top.abs() <= px(1.));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn the_outgoing_reader_keeps_the_painted_summary_height() {
+        let (mut app, window) = reader();
+        app.simulate_window_resize(window.into(), gpui::size(px(760.), px(300.)));
+        window
+            .update(&mut app, |inbox, _, cx| inbox.toggle_summary(cx))
+            .unwrap();
+        wait_until(&mut app, window, |inbox| {
+            inbox
+                .summary
+                .card
+                .as_ref()
+                .is_some_and(|card| card.error == Some(SummaryError::Disabled))
+        });
+        draw(&mut app, window);
+        let height = window
+            .update(&mut app, |inbox, _, cx| {
+                assert_eq!(inbox.conv_message_start, 1);
+                let height = inbox.conv_scroll.bounds_for_item(0).unwrap().size.height;
+                assert!(height > px(0.));
+                inbox.session.pane = Pane::List;
+                cx.notify();
+                height
+            })
+            .unwrap();
+        draw(&mut app, window);
+        window
+            .update(&mut app, |inbox, _, _| {
+                assert!(
+                    inbox
+                        .motion
+                        .pane_swap((true, false), inbox.frame_now)
+                        .is_some()
+                );
+                assert_eq!(inbox.conv_message_start, 1);
+                assert_eq!(
+                    inbox.conv_scroll.bounds_for_item(0).unwrap().size.height,
+                    height
+                );
             })
             .unwrap();
     }

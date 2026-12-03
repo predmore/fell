@@ -5674,6 +5674,7 @@ impl Inbox {
             feedback: self.reader_bodies.painted.clone(),
             web: HashMap::new(),
             reply_bar: self.painted_reply_bar.clone(),
+            summary: self.summary.painted.take(),
         })
     }
 
@@ -5681,6 +5682,7 @@ impl Inbox {
     fn mark_open(&mut self, id: String, latest_note: Option<i64>) {
         self.conversation_revision = self.conversation_revision.wrapping_add(1);
         if self.open_thread.as_deref() != Some(&id) {
+            self.summary.painted = None;
             self.web_mail.close_thread();
             self.reader_bodies.clear();
             self.reader_selection.reset();
@@ -7715,16 +7717,32 @@ impl Render for Inbox {
         {
             opening.notice.get_or_insert(now);
         }
-        let summary = self
-            .open_thread
-            .as_deref()
-            .filter(|_| {
-                reader_current && preview_current && self.session.pane == Pane::Conversation
-            })
-            .and_then(|thread| self.summary.frame(thread, cx));
+        let reader_swapping_out = self
+            .motion
+            .pane_swap(panes, now)
+            .is_some_and(|swap| swap.leaving == Pane::Conversation);
+        let summary = if reader_swapping_out {
+            self.summary.painted.clone()
+        } else {
+            let summary = self
+                .open_thread
+                .as_deref()
+                .filter(|_| {
+                    reader_current && preview_current && self.session.pane == Pane::Conversation
+                })
+                .and_then(|thread| self.summary.frame(thread, cx))
+                .map(Rc::new);
+            if !picker_holds_reader && self.waiting_all_reader.is_none() {
+                self.summary.painted.clone_from(&summary);
+            }
+            summary
+        };
         let scroll_to_summary = panes.1
             && !picker_holds_reader
-            && matches!(summary, Some(thread_summary::Frame::Summary { .. }))
+            && matches!(
+                summary.as_deref(),
+                Some(thread_summary::Frame::Summary { .. })
+            )
             && std::mem::take(&mut self.summary.scroll_to_card);
         self.conv_message_start = usize::from(note_slot) + usize::from(summary.is_some());
         let opening_title = self.active_opening_reader();
@@ -8441,6 +8459,7 @@ struct LeavingReader {
     feedback: Arc<ReaderFeedback>,
     web: HashMap<String, web_mail::Frame>,
     reply_bar: Option<reply_bar::ReplyBar>,
+    summary: Option<Rc<thread_summary::Frame>>,
 }
 
 struct WaitingReader {
@@ -8487,7 +8506,7 @@ struct ConvFrame {
     continuation_key: Option<(String, String)>,
     body_scroll: Option<BodyScrollHold>,
     agent_note: Option<agent_notes::NoteFrame>,
-    summary: Option<thread_summary::Frame>,
+    summary: Option<Rc<thread_summary::Frame>>,
     reveal_summary: bool,
     pin: Option<agent_notes::PinnedFrame>,
     note_details_only: bool,
@@ -13174,6 +13193,21 @@ fn conversation(
             messages.push(closing.into_any_element());
         }
     }
+    let summary = leaving
+        .map_or(frame.summary.as_deref(), |(reader, _)| {
+            reader.summary.as_deref()
+        })
+        .map(|summary| {
+            let inner = thread_summary::render(summary, theme, columns, live, window, cx);
+            match &summary_probe {
+                Some(slot) => LayoutProbe {
+                    inner,
+                    slot: slot.clone(),
+                }
+                .into_any_element(),
+                None => inner,
+            }
+        });
     let content = div()
         .flex_1()
         .min_h_0()
@@ -13268,6 +13302,7 @@ fn conversation(
                         .top(px(reader.offset))
                         .px(px(CONVERSATION_PAD_PX))
                         .opacity(arrival)
+                        .children(summary)
                         .children(messages),
                 )
                 .into_any_element(),
@@ -13290,17 +13325,6 @@ fn conversation(
                         )
                     })
                     .map(IntoElement::into_any_element);
-                let summary = frame.summary.as_ref().map(|summary| {
-                    let inner = thread_summary::render(summary, theme, columns, live, window, cx);
-                    match &summary_probe {
-                        Some(slot) => LayoutProbe {
-                            inner,
-                            slot: slot.clone(),
-                        }
-                        .into_any_element(),
-                        None => inner,
-                    }
-                });
                 let body = conversation_body(
                     note.into_iter().chain(summary).chain(messages),
                     scroll.clone(),
@@ -13309,9 +13333,13 @@ fn conversation(
                         summary_probe
                             .map(BodyLanding::Summary)
                             .or_else(|| {
-                                frame.web.values().find_map(|web| {
-                                    web.continuation.clone().map(BodyLanding::Continuation)
-                                })
+                                live.0
+                                    .then(|| {
+                                        frame.web.values().find_map(|web| {
+                                            web.continuation.clone().map(BodyLanding::Continuation)
+                                        })
+                                    })
+                                    .flatten()
                             })
                             .or_else(|| chip_probe.map(BodyLanding::Attachment)),
                         frame.body_scroll.clone(),
