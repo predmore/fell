@@ -1026,13 +1026,13 @@ impl Store {
         // Undoing an annotation also closes its mirror in the agent log.
         let note =
             crate::notes::undo_local(&tx, account_id, action.id)?.map(|note| note.notice(&action));
-        let proposal = if triage_notice.is_none()
-            && crate::triage_suggestions::undo_resolution(&tx, account_id, action.id)?
-        {
-            Some("Triage suggestion restored")
-        } else {
-            None
-        };
+        let proposal = crate::triage_suggestions::undo_resolution(
+            &tx,
+            account_id,
+            action.id,
+            triage_notice.is_none(),
+        )?
+        .then_some("Triage suggestion restored");
         tx.commit()?;
         Ok((
             action,

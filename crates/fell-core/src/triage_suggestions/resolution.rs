@@ -116,13 +116,18 @@ fn resolve(conn: &Connection, id: i64, action: i64, status: &str) -> Result<()> 
     Ok(())
 }
 
-pub(crate) fn undo_resolution(conn: &Connection, account: &AccountId, action: i64) -> Result<bool> {
+pub(crate) fn undo_resolution(
+    conn: &Connection,
+    account: &AccountId,
+    action: i64,
+    restore: bool,
+) -> Result<bool> {
     let suggestion: Option<i64> = conn.query_row(
         "DELETE FROM triage_suggestion_resolutions WHERE action_id = ?1 RETURNING suggestion_id",
         [action],
         |row| row.get(0),
     ).optional()?;
-    let Some(suggestion) = suggestion else {
+    let Some(suggestion) = suggestion.filter(|_| restore) else {
         return Ok(false);
     };
     let changed = conn.execute(
@@ -139,6 +144,7 @@ pub(crate) fn undo_snooze_resolution(
     conn: &Connection,
     account: &AccountId,
     snooze: i64,
+    restore: bool,
 ) -> Result<()> {
     // The ordinary undo tables are installed on the first local action.
     let has_resolutions: bool = conn.query_row(
@@ -161,7 +167,7 @@ pub(crate) fn undo_snooze_resolution(
         .optional()?;
     if let Some(local) = local {
         conn.execute("UPDATE local_actions SET undone = 1 WHERE id = ?1", [local])?;
-        undo_resolution(conn, account, local)?;
+        undo_resolution(conn, account, local, restore)?;
     }
     Ok(())
 }

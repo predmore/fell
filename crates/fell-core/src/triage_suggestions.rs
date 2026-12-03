@@ -709,6 +709,28 @@ mod tests {
             );
             assert!(store.undo(&account).is_err());
         }
+
+        store
+            .accept_triage_suggestion(&account, &thread, "INBOX", id, 0)
+            .unwrap();
+        let new_time = until + 3600;
+        store
+            .connection()
+            .execute(
+                "UPDATE messages SET snooze_until = ?1 WHERE account_id = 'a' AND message_id = 'first'",
+                [new_time],
+            )
+            .unwrap();
+        let retired = store.agent_undo(&account).unwrap();
+        assert_eq!(retired.summary, crate::agent::SNOOZE_CHANGED_NOTICE);
+        assert_eq!(snoozed_until(), Some(new_time));
+        assert!(
+            store
+                .pending_triage_suggestion(&account, &thread)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.undo(&account).is_err());
     }
 
     #[test]
