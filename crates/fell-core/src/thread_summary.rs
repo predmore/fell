@@ -1,9 +1,13 @@
 //! Local cache for AI-generated thread summaries.
 
+mod reply;
+
 use fell_api::ai::{ThreadSummary, valid_harness_id};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{AccountId, Error, Result, Store, ThreadId};
+
+pub use reply::{parse_summary_reply, summary_output_schema};
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS ai_thread_summaries (

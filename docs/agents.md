@@ -252,6 +252,11 @@ time. A changed context makes the saved summary stale. It remains readable
 with its original citation targets until it is replaced, purged, or the
 conversation leaves the local mailbox.
 
+A summary reply echoes the context hash returned by the tool. Fell validates
+the text and replaces citation keys with the message IDs from that context.
+It keeps bullets whose citations were invalid and marks them uncited. The
+background is up to two sentences and needs a citation to earlier related mail.
+
 ## Thread notes
 
 Turn on Annotate for an agent in Fell's Agents section, or run `fell-mcp grant AGENT --annotate` with any other scope flags the agent should retain. The scope starts off. `annotate_thread` takes a thread ID, a reason for the action log, and a plain-text summary of up to 1,024 UTF-8 bytes, suggested actions, or both. An agent's newest note replaces its previous note on the thread.
