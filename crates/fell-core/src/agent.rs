@@ -201,7 +201,7 @@ pub(crate) fn disable_account_ai_access_on(
         "UPDATE ai_feature_settings SET enabled = 0 WHERE account_id = ?1",
         [account.as_str()],
     )?;
-    Ok(())
+    crate::triage_suggestions::disable_triage_batch(conn, account)
 }
 
 impl crate::Store {
