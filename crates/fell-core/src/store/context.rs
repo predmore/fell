@@ -216,7 +216,35 @@ impl<'a> ContextBuilder<'a> {
         account: &AccountId,
         thread: &ThreadId,
     ) -> Result<AiContext> {
-        let options = ContextOptions::default();
+        self.build_task_context(snapshot, account, thread, true)
+    }
+
+    /// Build the exact same-thread text a triage task receives through MCP.
+    pub fn build_for_triage(&self, account: &AccountId, thread: &ThreadId) -> Result<AiContext> {
+        let snapshot = self.store.conn.unchecked_transaction()?;
+        self.build_for_triage_in(&snapshot, account, thread)
+    }
+
+    pub(crate) fn build_for_triage_in(
+        &self,
+        snapshot: &Connection,
+        account: &AccountId,
+        thread: &ThreadId,
+    ) -> Result<AiContext> {
+        self.build_task_context(snapshot, account, thread, false)
+    }
+
+    fn build_task_context(
+        &self,
+        snapshot: &Connection,
+        account: &AccountId,
+        thread: &ThreadId,
+        include_related: bool,
+    ) -> Result<AiContext> {
+        let options = ContextOptions {
+            include_related,
+            ..ContextOptions::default()
+        };
         let mut context = self.build_in(snapshot, account, thread, options, None)?;
         context.neutralize_bodies(options.budget_tokens);
         Ok(context)
@@ -250,7 +278,7 @@ impl<'a> ContextBuilder<'a> {
         self.build_in(&snapshot, account, thread, options, reply_to)
     }
 
-    pub(crate) fn build_in(
+    fn build_in(
         &self,
         snapshot: &Connection,
         account: &AccountId,
