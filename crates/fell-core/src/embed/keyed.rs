@@ -1,16 +1,35 @@
 //! Selected local indexes use the same body input and model as the legacy
 //! index until passage ranking is enabled. Import matching vectors first.
 
-use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::{collections::HashMap, num::NonZeroU32};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{BodyEmbedder, EMBEDDING_MODEL, body_hash, encode_vector};
+use super::{
+    BodyEmbedder, EMBEDDING_MODEL, INDEX_BATCH, MAX_EMBED_FAILURES, MailKey, ModelError, body_hash,
+    dequeue_message, encode_vector, message_body, record_embed_failure,
+};
 use crate::store::begin_immediate;
 use crate::{AccountId, EmbeddingIndexKey, ProviderId, ProviderKind, Result, Store};
 
 const IMPORT_PAGE: NonZeroU32 = NonZeroU32::new(128).unwrap();
+const MAX_BATCH_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct Worker {
+    scans: HashMap<i64, Scan>,
+    last_target: Option<i64>,
+}
+
+#[derive(Default)]
+struct Scan {
+    before: Option<MailKey>,
+    version: Option<i64>,
+    recent_version: Option<i64>,
+    idle_version: Option<i64>,
+    had_failures: bool,
+}
 
 pub(super) fn wants_local_model(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
@@ -27,61 +46,82 @@ pub(super) fn wants_local_model(conn: &Connection) -> Result<bool> {
     )?)
 }
 
-pub(super) fn step(
-    conn: &Connection,
-    embedder: &dyn BodyEmbedder,
-    stop: &AtomicBool,
-) -> Result<bool> {
-    let identity = embedder.id();
-    if identity.model == EMBEDDING_MODEL {
-        return Ok(false);
-    }
-    let dims = i64::try_from(embedder.dims())
-        .map_err(|_| crate::Error::Invalid("invalid local embedding dimensions".into()))?;
-    let mut select = conn.prepare_cached(
-        "SELECT k.id, k.account_id, s.active_id IS NOT k.id,
+impl Worker {
+    pub(super) fn step(
+        &mut self,
+        conn: &Connection,
+        embedder: &dyn BodyEmbedder,
+        stop: &AtomicBool,
+    ) -> Result<bool> {
+        let identity = embedder.id();
+        if identity.model == EMBEDDING_MODEL {
+            return Ok(false);
+        }
+        let dims = i64::try_from(embedder.dims())
+            .map_err(|_| crate::Error::Invalid("invalid local embedding dimensions".into()))?;
+        let mut select = conn.prepare_cached(
+            "SELECT k.id, k.account_id, s.active_id IS NOT k.id,
                 i.index_id IS NULL OR i.before_date IS NOT NULL
          FROM embedding_index_selection s
          JOIN embedding_index_keys k ON k.id = s.target_id AND k.account_id = s.account_id
          LEFT JOIN embedding_legacy_import i ON i.index_id = k.id
          WHERE k.provider_kind = 'local' AND k.model = ?1 AND k.revision = ?2 AND k.dims = ?3
          ORDER BY k.id",
-    )?;
-    let targets = select
-        .query_map(params![identity.model, identity.version, dims], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, bool>(2)?,
-                row.get::<_, bool>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(select);
+        )?;
+        let mut targets = select
+            .query_map(params![identity.model, identity.version, dims], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(select);
 
-    for (index_id, account, needs_promotion, needs_import) in targets {
-        if stop.load(Ordering::Relaxed) {
-            break;
+        self.scans
+            .retain(|id, _| targets.iter().any(|(target, ..)| id == target));
+        let next = self
+            .last_target
+            .map_or(0, |last| targets.partition_point(|(id, ..)| *id <= last));
+        targets.rotate_left(next);
+
+        for (index_id, account, needs_promotion, needs_import) in targets {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let account = AccountId(account);
+            let (progressed, check_promotion) = if needs_import {
+                let key = local_key(&account, embedder);
+                let import = Store::import_legacy_embedding_batch_on(conn, &key, IMPORT_PAGE)?;
+                (import.examined > 0 || import.finished, true)
+            } else {
+                self.scans
+                    .entry(index_id)
+                    .or_default()
+                    .index_missing(conn, index_id, &account, embedder, dims, stop)?
+            };
+            if needs_promotion
+                && check_promotion
+                && let Err(err) =
+                    Store::promote_embedding_index_on(conn, &local_key(&account, embedder))
+            {
+                if let Some(scan) = self.scans.get_mut(&index_id) {
+                    scan.idle_version = None;
+                }
+                return Err(err);
+            }
+            if progressed {
+                self.last_target = Some(index_id);
+                return Ok(true);
+            }
         }
-        let account = AccountId(account);
-        let progressed = if needs_import {
-            let key = local_key(&account, embedder);
-            let import = Store::import_legacy_embedding_batch_on(conn, &key, IMPORT_PAGE)?;
-            import.examined > 0 || import.finished
-        } else {
-            index_missing(conn, index_id, &account, embedder, dims, stop)?
-        };
-        if needs_promotion {
-            Store::promote_embedding_index_on(conn, &local_key(&account, embedder))?;
-        }
-        if progressed {
-            return Ok(true);
-        }
+        Ok(false)
     }
-    Ok(false)
 }
 
-fn local_key(account: &AccountId, embedder: &dyn BodyEmbedder) -> EmbeddingIndexKey {
+pub(super) fn local_key(account: &AccountId, embedder: &dyn BodyEmbedder) -> EmbeddingIndexKey {
     let id = embedder.id();
     EmbeddingIndexKey {
         account: account.clone(),
@@ -94,69 +134,279 @@ fn local_key(account: &AccountId, embedder: &dyn BodyEmbedder) -> EmbeddingIndex
     }
 }
 
-fn index_missing(
+impl Scan {
+    fn index_missing(
+        &mut self,
+        conn: &Connection,
+        index_id: i64,
+        account: &AccountId,
+        embedder: &dyn BodyEmbedder,
+        dims: i64,
+        stop: &AtomicBool,
+    ) -> Result<(bool, bool)> {
+        let version = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        if self.idle_version == Some(version) {
+            return Ok((false, false));
+        }
+        let start_version = *self.version.get_or_insert(version);
+        let mut recent = Vec::new();
+        if let Some(before) = self.before
+            && self.recent_version.unwrap_or(start_version) != version
+        {
+            recent = recent_page(conn, index_id, account, before)?;
+            if recent.is_empty() {
+                self.recent_version = Some(version);
+            }
+        }
+        let prioritizing_recent = !recent.is_empty();
+        let candidates = if prioritizing_recent {
+            recent
+        } else {
+            missing_page(conn, index_id, account, self.before)?
+        };
+        if candidates.is_empty() {
+            // Sync may have added work above the cursor. Start again if writes
+            // landed during this pass. Failed inputs are retried after a pause.
+            let changed = self.before.is_some() && start_version != version;
+            let retry = self.had_failures;
+            *self = Self {
+                idle_version: (!changed && !retry).then_some(version),
+                ..Self::default()
+            };
+            return Ok((changed && !retry, true));
+        }
+
+        let mut prepared = Vec::with_capacity(candidates.len());
+        let mut body_bytes = 0usize;
+        let mut before = self.before;
+        for (key, message) in candidates {
+            if stop.load(Ordering::Relaxed) {
+                return Ok((false, false));
+            }
+            let Some(body) = message_body(conn, account.as_str(), &message)? else {
+                before = Some(key);
+                continue;
+            };
+            if !prepared.is_empty() && body_bytes.saturating_add(body.len()) > MAX_BATCH_BODY_BYTES
+            {
+                break;
+            }
+            body_bytes = body_bytes.saturating_add(body.len());
+            let hash = body_hash(&body);
+            let result = prepare_vector(conn, account, &message, &body, &hash, embedder)?;
+            prepared.push(Prepared {
+                message,
+                body,
+                hash,
+                result,
+            });
+            before = Some(key);
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Ok((false, false));
+        }
+        let tx = begin_immediate(conn)?;
+        let mut wrote = false;
+        for row in prepared {
+            self.had_failures |= matches!(row.result, PreparedVector::Retry);
+            wrote |= store_row(&tx, index_id, account, row, dims, embedder.id())?;
+        }
+        tx.commit()?;
+        if prioritizing_recent {
+            if !wrote {
+                self.recent_version = Some(version);
+            }
+        } else {
+            self.before = before;
+        }
+        Ok((wrote, wrote))
+    }
+}
+
+fn missing_page(
     conn: &Connection,
     index_id: i64,
     account: &AccountId,
-    embedder: &dyn BodyEmbedder,
-    dims: i64,
-    stop: &AtomicBool,
-) -> Result<bool> {
-    // Fetch just one body. Inference runs after the statement closes and
-    // before taking a write lock, even for very large messages.
-    let message: Option<(String, String)> = conn
-        .prepare_cached(
-            "SELECT m.message_id, COALESCE(m.body_text, m.snippet)
+    before: Option<MailKey>,
+) -> Result<Vec<(MailKey, String)>> {
+    let bound = if before.is_some() {
+        "AND (m.date_unix, m.rowid) < (?4, ?5)"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT m.date_unix, m.rowid, m.message_id
          FROM messages m
-         WHERE m.account_id = ?1
+         WHERE m.account_id = ?1 {bound}
            AND NOT EXISTS (SELECT 1 FROM embedding_index_messages e
                            WHERE e.index_id = ?2 AND e.message_id = m.message_id)
-         ORDER BY m.date_unix DESC, m.rowid DESC LIMIT 1",
-        )?
-        .query_row(params![account.as_str(), index_id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .optional()?;
-    let Some((message, body)) = message else {
-        return Ok(false);
+         ORDER BY m.date_unix DESC, m.rowid DESC LIMIT ?3"
+    );
+    let mut select = conn.prepare_cached(&sql)?;
+    let rows = match before {
+        Some(key) => select.query_map(
+            params![
+                account.as_str(),
+                index_id,
+                INDEX_BATCH as i64,
+                key.date_unix,
+                key.rowid
+            ],
+            read_candidate,
+        )?,
+        None => select.query_map(
+            params![account.as_str(), index_id, INDEX_BATCH as i64],
+            read_candidate,
+        )?,
     };
-    let Ok(values) = embedder.embed(&body) else {
-        return Ok(false);
-    };
-    if stop.load(Ordering::Relaxed)
-        || values.len() != embedder.dims()
-        || values.iter().any(|value| !value.is_finite())
-    {
-        return Ok(false);
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn recent_page(
+    conn: &Connection,
+    index_id: i64,
+    account: &AccountId,
+    before: MailKey,
+) -> Result<Vec<(MailKey, String)>> {
+    // A sync commit can add messages above the historical cursor. Check
+    // the bounded promotion window without rewalking the full prefix.
+    let mut select = conn.prepare_cached(
+        "SELECT m.date_unix, m.rowid, m.message_id FROM (
+            SELECT date_unix, rowid, message_id FROM messages WHERE account_id = ?1
+            ORDER BY date_unix DESC, rowid DESC LIMIT 2000
+         ) m
+         WHERE (m.date_unix, m.rowid) > (?4, ?5)
+           AND NOT EXISTS (SELECT 1 FROM embedding_index_messages e
+                           WHERE e.index_id = ?2 AND e.message_id = m.message_id)
+         ORDER BY m.date_unix DESC, m.rowid DESC LIMIT ?3",
+    )?;
+    let rows = select.query_map(
+        params![
+            account.as_str(),
+            index_id,
+            INDEX_BATCH as i64,
+            before.date_unix,
+            before.rowid
+        ],
+        read_candidate,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn read_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<(MailKey, String)> {
+    Ok((
+        MailKey {
+            date_unix: row.get(0)?,
+            rowid: row.get(1)?,
+        },
+        row.get(2)?,
+    ))
+}
+
+struct Prepared {
+    message: String,
+    body: String,
+    hash: String,
+    result: PreparedVector,
+}
+
+enum PreparedVector {
+    Indexed(Option<Vec<u8>>),
+    Retry,
+}
+
+fn prepare_vector(
+    conn: &Connection,
+    account: &AccountId,
+    message: &str,
+    body: &str,
+    hash: &str,
+    embedder: &dyn BodyEmbedder,
+) -> Result<PreparedVector> {
+    let valid =
+        |values: &[f32]| values.len() == embedder.dims() && values.iter().all(|v| v.is_finite());
+    match embedder.embed(body) {
+        Ok(values) if valid(&values) => {
+            let vector = values
+                .iter()
+                .any(|value| *value != 0.0)
+                .then(|| encode_vector(&values));
+            return Ok(PreparedVector::Indexed(vector));
+        }
+        Ok(_) | Err(ModelError::Inference(_)) => {}
+        Err(_) => return Ok(PreparedVector::Retry),
     }
-    let vector = values
-        .iter()
-        .any(|value| *value != 0.0)
-        .then(|| encode_vector(&values));
-    let hash = format!("body:{}", body_hash(&body));
-    let tx = begin_immediate(conn)?;
+    let id = embedder.id();
+    let failures: Option<i64> = conn
+        .prepare_cached(
+            "SELECT failures FROM embedding_queue WHERE account_id = ?1 AND message_id = ?2
+         AND failed_model = ?3 AND failed_version = ?4 AND failed_hash = ?5",
+        )?
+        .query_row(
+            params![account.as_str(), message, id.model, id.version, hash],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // Only skip after bounded retries and a successful local model probe.
+    if failures.unwrap_or(0) >= MAX_EMBED_FAILURES - 1
+        && embedder
+            .embed("Fell local embedding check")
+            .is_ok_and(|values| valid(&values) && values.iter().any(|value| *value != 0.0))
+    {
+        Ok(PreparedVector::Indexed(None))
+    } else {
+        Ok(PreparedVector::Retry)
+    }
+}
+
+fn store_row(
+    conn: &Connection,
+    index_id: i64,
+    account: &AccountId,
+    row: Prepared,
+    dims: i64,
+    id: super::EmbedderId,
+) -> Result<bool> {
+    let Prepared {
+        message,
+        body,
+        hash,
+        result,
+    } = row;
     // Check the numeric key and source again after inference. A previous
     // build, or the same provider registered again after a purge, cannot
     // inherit this result. Existing completions win over this computation.
-    let wrote = tx.execute(
-        "INSERT INTO embedding_index_messages (index_id, account_id, message_id, input_hash)
-         SELECT s.target_id, m.account_id, m.message_id, ?5
-         FROM embedding_index_selection s JOIN messages m ON m.account_id = s.account_id
+    let current: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM embedding_index_selection s
+         JOIN messages m ON m.account_id = s.account_id
          WHERE s.account_id = ?1 AND s.target_id = ?2 AND m.message_id = ?3
            AND COALESCE(m.body_text, m.snippet) = ?4
-         ON CONFLICT (index_id, message_id) DO NOTHING",
-        params![account.as_str(), index_id, message, body, hash],
-    )? != 0;
-    if wrote {
-        if let Some(vector) = vector {
-            tx.execute(
-                "INSERT INTO embedding_index_passages (index_id, message_id, ordinal, dims, vector)
-                 VALUES (?1, ?2, 0, ?3, ?4)",
-                params![index_id, message, dims, vector],
-            )?;
-        }
-        super::dequeue_message(&tx, account.as_str(), &message)?;
+           AND NOT EXISTS (SELECT 1 FROM embedding_index_messages e
+                           WHERE e.index_id = ?2 AND e.message_id = ?3))",
+        )?
+        .query_row(params![account.as_str(), index_id, message, body], |row| {
+            row.get(0)
+        })?;
+    if !current {
+        return Ok(false);
     }
-    tx.commit()?;
-    Ok(wrote)
+    let PreparedVector::Indexed(vector) = result else {
+        record_embed_failure(conn, account.as_str(), &message, &hash, id)?;
+        return Ok(false);
+    };
+    conn.prepare_cached(
+        "INSERT INTO embedding_index_messages (index_id, account_id, message_id, input_hash)
+         VALUES (?1, ?2, ?3, 'body:' || ?4)",
+    )?
+    .execute(params![index_id, account.as_str(), message, hash])?;
+    if let Some(vector) = vector {
+        conn.prepare_cached(
+            "INSERT INTO embedding_index_passages (index_id, message_id, ordinal, dims, vector)
+                 VALUES (?1, ?2, 0, ?3, ?4)",
+        )?
+        .execute(params![index_id, message, dims, vector])?;
+    }
+    dequeue_message(conn, account.as_str(), &message)?;
+    Ok(true)
 }

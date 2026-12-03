@@ -678,9 +678,10 @@ fn index_loop(path: &Path, stop: &Arc<AtomicBool>, pause: &AtomicBool, source: &
         }
     };
     let mut scan = Scan::default();
+    let mut keyed = keyed::Worker::default();
     let mut idle = IDLE_MIN;
     while wait_until_unpaused(stop, pause) {
-        let step = match keyed::step(&conn, embedder.as_ref(), stop) {
+        let step = match keyed.step(&conn, embedder.as_ref(), stop) {
             Ok(true) => Ok(IndexStep::Wrote(1)),
             Ok(false) => scan.step(&conn, INDEX_BATCH, Some(stop.as_ref()), embedder.as_ref()),
             Err(err) => Err(err),
@@ -832,7 +833,7 @@ fn record_embed_failure(
     conn: &Connection,
     account_id: &str,
     message_id: &str,
-    body: &str,
+    hash: &str,
     id: EmbedderId,
 ) -> Result<()> {
     conn.execute(
@@ -848,13 +849,7 @@ fn record_embed_failure(
             failed_model = excluded.failed_model,
             failed_version = excluded.failed_version,
             failed_hash = excluded.failed_hash",
-        params![
-            account_id,
-            message_id,
-            id.model,
-            id.version,
-            body_hash(body)
-        ],
+        params![account_id, message_id, id.model, id.version, hash],
     )?;
     Ok(())
 }
@@ -1274,7 +1269,13 @@ fn store_prepared(conn: &Connection, rows: &[Prepared], id: EmbedderId) -> Resul
         }
         let Some(values) = &row.values else {
             // Whatever row the message had stays, and so does the queue entry.
-            record_embed_failure(conn, &row.account_id, &row.message_id, hashed, id)?;
+            record_embed_failure(
+                conn,
+                &row.account_id,
+                &row.message_id,
+                &body_hash(hashed),
+                id,
+            )?;
             continue;
         };
         store_embedding(conn, &row.account_id, &row.message_id, hashed, values, id)?;
@@ -3119,6 +3120,97 @@ mod tests {
             }
             Ok(vec![1.0, 0.0])
         }
+    }
+
+    #[test]
+    fn keyed_rebuild_passes_a_failed_message_before_retrying_it() {
+        let store = open(&["a1"]);
+        upsert_many(&store, INDEX_BATCH + 1);
+        let mut bad = message("a1", "bad@x", "poison pill");
+        bad.headers.date_unix += INDEX_BATCH as i64 + 1;
+        store.upsert_message(&bad).unwrap();
+        let model = Flaky {
+            poisoned: Cell::new(0),
+        };
+        let key = keyed::local_key(&bad.account_id, &model);
+        store
+            .select_embedding_index(&key.account, Some(&key.provider), None)
+            .unwrap();
+        let stop = AtomicBool::new(false);
+        let mut worker = keyed::Worker::default();
+        for _ in 0..3 {
+            assert!(worker.step(&store.conn, &model, &stop).unwrap());
+        }
+        assert_eq!(model.poisoned.get(), 1);
+        assert!(
+            store
+                .indexed_passages(&key, &MessageId::new("m0@x"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .indexed_passages(&key, &bad.headers.message_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .active_embedding_index(&key.account)
+                .unwrap()
+                .is_none()
+        );
+
+        for _ in 0..4 {
+            worker.step(&store.conn, &model, &stop).unwrap();
+        }
+        assert_eq!(model.poisoned.get() as i64, MAX_EMBED_FAILURES);
+        let skipped = store
+            .indexed_passages(&key, &bad.headers.message_id)
+            .unwrap()
+            .unwrap();
+        assert!(skipped.vectors.is_empty());
+        assert_eq!(
+            store.active_embedding_index(&key.account).unwrap(),
+            Some(key)
+        );
+    }
+
+    #[test]
+    fn keyed_rebuild_stays_pending_when_the_local_model_fails_its_probe() {
+        struct Broken;
+        impl BodyEmbedder for Broken {
+            fn id(&self) -> EmbedderId {
+                EmbedderId {
+                    model: "broken",
+                    version: "1",
+                }
+            }
+
+            fn dims(&self) -> usize {
+                2
+            }
+
+            fn embed(&self, _body: &str) -> std::result::Result<Vec<f32>, ModelError> {
+                Err(ModelError::Inference("model fails on all inputs".into()))
+            }
+        }
+
+        let store = open(&["a1"]);
+        upsert_many(&store, 2);
+        let key = keyed::local_key(&account("a1").id, &Broken);
+        store
+            .select_embedding_index(&key.account, Some(&key.provider), None)
+            .unwrap();
+        let mut worker = keyed::Worker::default();
+        for _ in 0..9 {
+            worker
+                .step(&store.conn, &Broken, &AtomicBool::new(false))
+                .unwrap();
+        }
+        let status = store.embedding_index_status(&key.account).unwrap().unwrap();
+        assert_eq!(status.indexed, 0);
+        assert!(status.active_key.is_none());
     }
 
     /// Step a fresh scan until it is idle. Panics if it does not settle.
