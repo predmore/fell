@@ -2253,6 +2253,7 @@ dependencies = [
  "tract-onnx",
  "unicode-normalization",
  "unicode-properties",
+ "unicode-segmentation",
  "xattr 0.2.3",
 ]
 
