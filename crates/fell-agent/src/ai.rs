@@ -13,7 +13,7 @@ use futures::future::{self, Either, FutureExt, Shared};
 use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
-pub use acp_runner::{AcpRunner, AiLaunch};
+pub use acp_runner::{AcpRunner, AiLaunch, AiSummaryMcp};
 pub use fell_api::ai::AiFeature;
 pub(crate) use queue::TaskSlot;
 

@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use async_io::{Async, Timer, block_on};
 use fell_agent::ai::{
-    AcpRunner, AiCancel, AiError, AiFeature, AiInputId, AiLaunch, AiRunner, AiTaskSpec,
+    AcpRunner, AiCancel, AiError, AiFeature, AiInputId, AiLaunch, AiRunner, AiSummaryMcp,
+    AiTaskSpec,
 };
 use fell_agent::{
     AcpHost, AgentHost, ContextRef, ExitInfo, HostClosed, HostError, HostEvent, HostEvents,
@@ -250,6 +251,7 @@ fn ai_runner(fixture: &Fixture) -> impl AiRunner + '_ {
         Ok(AiLaunch {
             launch: fixture.launch(),
             supervisor: None,
+            summary_mcp: None,
         })
     })
 }
@@ -283,6 +285,80 @@ fn headless_task_collects_one_validated_answer() {
             let prompt = blocks[1]["text"].as_str().unwrap();
             assert!(prompt.contains("Output schema: "));
             assert!(prompt.contains(r#"{"thread_id":"thread-456"}"#));
+        },
+    );
+}
+
+#[test]
+fn headless_summary_offers_only_its_scoped_fell_mcp_server() {
+    isolated(
+        "headless_summary_offers_only_its_scoped_fell_mcp_server",
+        true,
+        |root| {
+            let fixture = Fixture::new(root, json!({"turns": [[message("{\"summary\":\"ok\"}")]]}));
+            let context_hash = "d".repeat(64);
+            let runner = AcpRunner::new(|_: &AiTaskSpec| {
+                Ok(AiLaunch {
+                    launch: fixture.launch(),
+                    supervisor: None,
+                    summary_mcp: Some(AiSummaryMcp {
+                        command: root.join("fell-mcp"),
+                        store: Some(root.join("mail store.db")),
+                        harness_id: "claude-code".into(),
+                        context_hash: context_hash.clone(),
+                        uses_panel_harness: true,
+                    }),
+                })
+            });
+            let mut wrong_feature = ai_task();
+            wrong_feature.feature = AiFeature::DraftAssist;
+            assert_eq!(runner.run(wrong_feature), Err(AiError::RunnerFailed));
+            let mut multiple_threads = ai_task();
+            multiple_threads
+                .input_ids
+                .push(AiInputId::Thread("other-thread".into()));
+            assert_eq!(runner.run(multiple_threads), Err(AiError::RunnerFailed));
+            assert!(!fixture.report.exists());
+
+            runner.run(ai_task()).unwrap();
+            let session = fixture.records("new").pop().unwrap();
+            let servers = session["mcpServers"].as_array().unwrap();
+            assert_eq!(servers.len(), 1);
+            let mcp = &servers[0];
+            let name = mcp["name"].as_str().unwrap();
+            assert!(name.starts_with("fell_"));
+            assert_eq!(mcp["command"], json!(root.join("fell-mcp")));
+            assert_eq!(
+                session["_meta"]["claudeCode"]["options"],
+                json!({
+                    "allowedTools": [format!("mcp__{name}__get_thread_context")],
+                    "allowDangerouslySkipPermissions": false,
+                })
+            );
+            assert_eq!(
+                mcp["args"],
+                json!([
+                    "serve",
+                    "--account",
+                    "account-123",
+                    "--agent",
+                    "claude-code",
+                    "--store",
+                    root.join("mail store.db"),
+                    "--task-scope",
+                    "summary-context",
+                    "--task-thread",
+                    "thread-456",
+                    "--task-context-hash",
+                    context_hash,
+                    "--task-panel-harness",
+                    "claude-code",
+                ])
+            );
+            let prompt = fixture.records("prompt").pop().unwrap();
+            let text = prompt["prompt"][1]["text"].as_str().unwrap();
+            assert!(text.contains(r#"{"thread_id":"thread-456"}"#));
+            assert!(!text.contains(&context_hash));
         },
     );
 }
@@ -350,6 +426,7 @@ fn headless_task_errors_are_fixed_and_fail_closed() {
                 Ok(AiLaunch {
                     launch,
                     supervisor: None,
+                    summary_mcp: None,
                 })
             });
             assert_eq!(missing.run(ai_task()), Err(AiError::HarnessMissing));
