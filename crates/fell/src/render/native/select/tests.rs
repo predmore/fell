@@ -4639,6 +4639,48 @@ fn paging_down_a_grid_table_keeps_to_the_column() {
 }
 
 #[test]
+fn paging_keeps_the_column_when_an_image_shares_the_target_row() {
+    use base64::Engine as _;
+
+    let data = base64::engine::general_purpose::STANDARD.encode(png_bytes(64, 400));
+    let html = format!(
+        "<table><tr><td>Left</td><td>Before</td></tr>\
+         <tr><td><img src='data:image/png;base64,{data}' alt='Chart'></td><td>After</td></tr></table>"
+    );
+    let (_app, mut window, state) = reader(&html);
+    let before = window.update(|window, _| state.point_in_text("Before", 1, window).unwrap());
+    click(&mut window, before, 1);
+    assert!(state.start_visual("message", whole()));
+    assert_eq!(state.text().as_deref(), Some("e"));
+
+    let target = {
+        let mut state = state.0.borrow_mut();
+        let after = state
+            .leaves
+            .iter()
+            .find(|leaf| leaf.text.as_str() == "After")
+            .unwrap();
+        let target = after.bounds.center().y;
+        let image = state
+            .leaves
+            .iter_mut()
+            .find(|leaf| leaf.is_object())
+            .unwrap();
+        assert!(target >= image.bounds.top() && target < image.bounds.bottom());
+        assert!(before.x > image.bounds.right());
+        // Exercise the same geometry without the grid's cell guard.
+        image.ctx.cell = None;
+        target
+    };
+    let distance = target - state.head_line().unwrap().top();
+    window
+        .update(|window, _| state.visual_page(distance, whole(), window))
+        .unwrap();
+    assert!(!state.head_is_object());
+    assert_eq!(state.head_line().unwrap().center().y, target);
+}
+
+#[test]
 fn paging_to_a_staggered_table_row_checks_columns_on_both_sides_of_the_target() {
     let (_app, mut window, state) = reader(
         "<table><tr><td>One<br>Two<br>Three</td><td><p>Right one</p><p>Right two</p></td></tr></table>",

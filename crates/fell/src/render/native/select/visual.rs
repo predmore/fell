@@ -1834,29 +1834,46 @@ impl State {
                 .copied()
                 .filter(|&at| !self.leaves[at].pinned())
         };
-        if let Some(object) = siblings()
+        let covers_target =
+            |leaf: &Leaf| target >= leaf.bounds.top() && target < leaf.bounds.bottom();
+        let aside = |leaf: &Leaf| {
+            f32::from(
+                (leaf.bounds.left() - goal)
+                    .max(goal - leaf.bounds.right())
+                    .max(px(0.)),
+            )
+        };
+        if from.is_object() && covers_target(from) {
+            return Some((at, 0));
+        }
+        if let Some(image) = siblings()
             .filter(|&other| {
                 let leaf = &self.leaves[other];
                 leaf.is_object()
-                    && target >= leaf.bounds.top()
-                    && target < leaf.bounds.bottom()
-                    && (at == other
-                        || leaf.ctx.cell.is_none()
+                    && covers_target(leaf)
+                    && (leaf.ctx.cell.is_none()
                         || (leaf.bounds.left()..=leaf.bounds.right()).contains(&goal))
             })
-            .min_by(|&a, &b| {
-                let distance = |other: usize| {
-                    let bounds = self.leaves[other].bounds;
-                    f32::from(
-                        (bounds.left() - goal)
-                            .max(goal - bounds.right())
-                            .max(px(0.)),
-                    )
-                };
-                distance(a).total_cmp(&distance(b))
-            })
+            .min_by(|&a, &b| aside(&self.leaves[a]).total_cmp(&aside(&self.leaves[b])))
         {
-            return Some((object, 0));
+            let image_distance = aside(&self.leaves[image]);
+            if let Some(text) = siblings()
+                .filter(|&other| {
+                    let leaf = &self.leaves[other];
+                    !leaf.is_object()
+                        && leaf.line_count() > 0
+                        && leaf.line_height > px(0.)
+                        && covers_target(leaf)
+                        && aside(leaf) < image_distance
+                })
+                .min_by(|&a, &b| aside(&self.leaves[a]).total_cmp(&aside(&self.leaves[b])))
+            {
+                let leaf = &self.leaves[text];
+                let line =
+                    (f32::from(target - leaf.bounds.top()) / f32::from(leaf.line_height)) as usize;
+                return Some(self.on_line(text, line.min(leaf.line_count() - 1), goal, window));
+            }
+            return Some((image, 0));
         }
         let along = |y: Pixels| if down { y } else { -y };
         let mut reached: Option<Pixels> = None;
@@ -1886,14 +1903,9 @@ impl State {
                 (index >= 0.
                     && (index as usize) < leaf.line_count()
                     && (y - row).abs() < leaf.line_height / 2.)
-                    .then(|| {
-                        let aside = (leaf.bounds.left() - goal)
-                            .max(goal - leaf.bounds.right())
-                            .max(px(0.));
-                        (at, index as usize, aside)
-                    })
+                    .then(|| (at, index as usize, aside(leaf)))
             })
-            .min_by(|a, b| f32::from(a.2).total_cmp(&f32::from(b.2)))?;
+            .min_by(|a, b| a.2.total_cmp(&b.2))?;
         Some(self.on_line(leaf, index, goal, window))
     }
 
