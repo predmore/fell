@@ -31,6 +31,7 @@ use crate::keymap::KeyId;
 use crate::model::agents::Control;
 use crate::motion::{self, Glide, Transition};
 use crate::render::{ReaderSelection, SelectionScope, VisualStart};
+use crate::store_actor::AskHarnessError;
 use crate::theme::Theme;
 
 use super::{FontOpt, Inbox, SPLITTER_PX, ThreadId};
@@ -45,6 +46,7 @@ const PAD_PX: f32 = 14.;
 const ITEM_GAP_PX: f32 = 10.;
 const ASK_ACCOUNT_CHANGED: &str = "Ask was not sent because the account changed";
 const ASK_NEEDS_HARNESS: &str = "Choose a harness and enable Ask in AI settings";
+const ASK_SESSION_CHANGED: &str = "Ask was not sent because the agent session changed";
 
 /// For harnesses whose naming isn't pinned down: never Fell's, so every
 /// request gets a card.
@@ -632,12 +634,7 @@ impl Inbox {
             match effect {
                 Effect::Start => self.retry_agent(cx),
                 Effect::AskThread => self.ask_thread(cx),
-                Effect::NewSession => {
-                    if let Some(mut host) = self.agent.hosts.remove(&account) {
-                        host.shutdown();
-                    }
-                    self.start_agent(cx);
-                }
+                Effect::NewSession => self.start_agent(cx),
                 Effect::Send { text, chips } => {
                     let panel = &mut self.session.agent_panel;
                     if panel.account == account {
@@ -685,6 +682,9 @@ impl Inbox {
                     }
                 }
                 Effect::ChooseAnother => {
+                    if self.agent_restart_blocked(&account, cx) {
+                        continue;
+                    }
                     if let Some(mut host) = self.agent.hosts.remove(&account) {
                         host.shutdown();
                     }
@@ -709,6 +709,20 @@ impl Inbox {
                 Effect::FocusLink { .. } => {}
             }
         }
+    }
+
+    fn agent_restart_blocked(&mut self, account: &str, cx: &mut Context<Self>) -> bool {
+        let pending = self
+            .session
+            .agent_panel
+            .session()
+            .is_some_and(|session| session.account == account && session.checking_ask);
+        if pending {
+            self.session
+                .show_toast("Wait for Ask to finish checking consent", false);
+            cx.notify();
+        }
+        pending
     }
 
     /// Keep the item the cursor moved to on screen.
@@ -898,7 +912,7 @@ impl Inbox {
         let account = self.account_id.clone();
         let reply = self.store.ask_harness(account.clone());
         cx.spawn(async move |this, cx| {
-            let harness = reply.await.ok().and_then(Result::ok).flatten();
+            let harness = reply.await;
             let _ = handle.update(cx, |_, window, cx| {
                 let Some(active) = super::accounts::active_inbox(window, cx) else {
                     return;
@@ -914,10 +928,18 @@ impl Inbox {
                     {
                         return;
                     }
-                    let Some(harness) = harness else {
-                        inbox.session.show_toast(ASK_NEEDS_HARNESS, false);
-                        cx.notify();
-                        return;
+                    let harness = match harness {
+                        Ok(Some(harness)) => harness,
+                        Ok(None) => {
+                            inbox.session.show_toast(ASK_NEEDS_HARNESS, false);
+                            cx.notify();
+                            return;
+                        }
+                        Err(error) => {
+                            inbox.session.show_toast(error.to_string(), true);
+                            cx.notify();
+                            return;
+                        }
                     };
                     if inbox.agent.launching || inbox.agent.choosing {
                         inbox
@@ -1026,9 +1048,9 @@ impl Inbox {
         let account = self.account_id.clone();
         let reply = self.store.ask_harness(account.clone());
         cx.spawn(async move |this, cx| {
-            let approved = reply.await.ok().and_then(Result::ok).flatten();
+            let approved = reply.await;
             let _ = this.update(cx, |inbox, cx| {
-                inbox.finish_ask_prompt(&account, generation, text, chips, approved.as_deref(), cx);
+                inbox.finish_ask_prompt(&account, generation, text, chips, approved, cx);
             });
         })
         .detach();
@@ -1040,12 +1062,15 @@ impl Inbox {
         generation: u64,
         text: String,
         chips: Vec<Chip>,
-        approved: Option<&str>,
+        approved: Result<Option<String>, AskHarnessError>,
         cx: &mut Context<Self>,
     ) {
         let panel = &mut self.session.agent_panel;
         let same_mailbox = *account == self.account_id && panel.account == account.as_str();
-        let Some(session) = panel.session_at_generation_mut(account.as_str(), generation) else {
+        let Some(session) = panel
+            .session_at_generation_mut(account.as_str(), generation)
+            .filter(|session| session.checking_ask)
+        else {
             return;
         };
         session.checking_ask = false;
@@ -1058,15 +1083,25 @@ impl Inbox {
         let same_account = chips.iter().all(|chip| {
             !matches!(chip, Chip::AskThread { account: attached, .. } if attached != account.as_str())
         });
-        let sent = if approved == Some(session.agent_id.as_str()) && same_account {
-            self.send_agent_prompt(account.as_str(), text, chips)
-        } else {
-            session.push_notice(Notice::TurnFailed(
-                "Ask needs consent for the current harness".into(),
-            ));
-            false
+        let same_host = self
+            .agent
+            .hosts
+            .get(account.as_str())
+            .is_some_and(|host| host.fell_server() == session.fell_server);
+        let failure = match approved {
+            Ok(Some(harness)) if same_account && harness == session.agent_id => {
+                (!same_host).then(|| ASK_SESSION_CHANGED.into())
+            }
+            Ok(_) => Some("Ask needs consent for the current harness".into()),
+            Err(error) => Some(error.to_string()),
         };
-        if !sent {
+        let sent = if let Some(failure) = failure {
+            session.push_notice(Notice::TurnFailed(failure));
+            false
+        } else {
+            self.send_agent_prompt(account.as_str(), text, chips)
+        };
+        if !sent && same_host {
             self.send_agent_queue(account.as_str(), cx);
         }
         cx.notify();
@@ -1098,6 +1133,9 @@ impl Inbox {
             return;
         }
         let account = self.account_id.clone();
+        if self.agent_restart_blocked(account.as_str(), cx) {
+            return;
+        }
         let panel = &mut self.session.agent_panel;
         if !panel.has_thread_ask(account.as_str()) {
             self.plan_agent(true, None, cx);
@@ -1113,7 +1151,7 @@ impl Inbox {
         self.agent.launching = true;
         let reply = self.store.ask_harness(account.clone());
         cx.spawn(async move |this, cx| {
-            let harness = reply.await.ok().and_then(Result::ok).flatten();
+            let harness = reply.await;
             let _ = this.update(cx, |inbox, cx| {
                 inbox.finish_ask_retry(&account, generation, harness, cx);
             });
@@ -1125,36 +1163,42 @@ impl Inbox {
         &mut self,
         account: &super::AccountId,
         generation: u64,
-        harness: Option<String>,
+        harness: Result<Option<String>, AskHarnessError>,
         cx: &mut Context<Self>,
     ) {
         self.agent.launching = false;
         let panel = &self.session.agent_panel;
         let same_mailbox = *account == self.account_id && panel.account == account.as_str();
         let asking = panel.has_thread_ask(account.as_str());
-        let failure = if !same_mailbox {
-            Some(ASK_ACCOUNT_CHANGED)
-        } else if asking && harness.is_none() {
-            Some(ASK_NEEDS_HARNESS)
-        } else {
-            None
+        let config_failed = harness.is_err();
+        let decision = match harness {
+            _ if !same_mailbox => Err(ASK_ACCOUNT_CHANGED.to_owned()),
+            _ if !asking => Ok(None),
+            Ok(Some(harness)) => Ok(Some(harness)),
+            Ok(None) => Err(ASK_NEEDS_HARNESS.to_owned()),
+            Err(error) => Err(error.to_string()),
         };
-        if !self.finish_ask_launch_wait(account, generation, failure) {
+        if !self.finish_ask_launch_wait(
+            account,
+            generation,
+            decision.as_ref().err().map(String::as_str),
+        ) {
             cx.notify();
             return;
         }
         if same_mailbox {
-            if let Some(failure) = failure {
-                self.session.show_toast(failure, false);
-            } else if self
-                .session
-                .agent_panel
-                .session()
-                .is_some_and(|session| session.state.can_retry())
-            {
-                self.plan_agent(true, harness.filter(|_| asking), cx);
-            } else {
-                self.send_agent_queue(account.as_str(), cx);
+            match decision {
+                Err(failure) => self.session.show_toast(failure, config_failed),
+                Ok(preferred)
+                    if self
+                        .session
+                        .agent_panel
+                        .session()
+                        .is_some_and(|session| session.state.can_retry()) =>
+                {
+                    self.plan_agent(true, preferred, cx);
+                }
+                Ok(_) => self.send_agent_queue(account.as_str(), cx),
             }
         }
         cx.notify();
@@ -1167,6 +1211,9 @@ impl Inbox {
             return;
         }
         let account = self.account_id.clone();
+        if self.agent_restart_blocked(account.as_str(), cx) {
+            return;
+        }
         let waiting_generation = self
             .session
             .agent_panel
@@ -1247,9 +1294,10 @@ impl Inbox {
                 return;
             }
         }
-        let panel = &self.session.agent_panel;
         if !same_account {
-            if panel
+            if self
+                .session
+                .agent_panel
                 .session()
                 .is_none_or(|session| session.account != self.account_id.as_str())
             {
@@ -1258,8 +1306,11 @@ impl Inbox {
             cx.notify();
             return;
         }
+        if self.agent_restart_blocked(account.as_str(), cx) {
+            return;
+        }
         if retry {
-            let Some(session) = panel.session() else {
+            let Some(session) = self.session.agent_panel.session() else {
                 return;
             };
             if !session.state.can_retry() {
@@ -3553,7 +3604,7 @@ mod tests {
                 panel.begin_session(session, Instant::now());
 
                 inbox.agent.launching = true;
-                inbox.finish_ask_retry(&original, 4, Some("qa".into()), cx);
+                inbox.finish_ask_retry(&original, 4, Ok(Some("qa".into())), cx);
 
                 let session = inbox.session.agent_panel.session().unwrap();
                 assert!(!inbox.agent.launching);
@@ -3715,7 +3766,7 @@ mod tests {
                     .queue("Follow-up question", Vec::new());
 
                 inbox.finish_ask_prompt(
-                    &original, 4, "Original question".into(), Vec::new(), Some("goose"), cx,
+                    &original, 4, "Original question".into(), Vec::new(), Ok(Some("goose".into())), cx,
                 );
 
                 let panel = &mut inbox.session.agent_panel;
@@ -3731,6 +3782,60 @@ mod tests {
                     panel.send_queue(),
                     Some(Effect::Send { text: "Follow-up question".into(), chips: Vec::new() })
                 );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn ask_consent_cannot_send_to_a_replacement_host() {
+        let (mut app, window) = crate::view::tests::pending_inbox();
+        window
+            .update(&mut app, |inbox, _, cx| {
+                let account = inbox.account_id.clone();
+                let now = Instant::now();
+                let (host, _events) = AcpHost::start(
+                    LaunchSpec {
+                        program: PathBuf::from("/bin/true"),
+                        args: Vec::new(),
+                        cwd: None,
+                        session_access: false,
+                        pass_env: Vec::new(),
+                    },
+                    fell_agent::SessionSpec {
+                        account: account.as_str().into(),
+                        agent_id: "fixture".into(),
+                        fell_mcp: PathBuf::from("/bin/true"),
+                        store: None,
+                        rules: String::new(),
+                        supervisor: None,
+                    },
+                ).unwrap();
+                let host_server = host.fell_server().to_owned();
+                inbox.agent.hosts.insert(account.as_str().into(), host);
+                let panel = &mut inbox.session.agent_panel;
+                panel.account = account.as_str().into();
+                let mut session = Session::new(account.as_str().into(), "goose".into(), "Goose".into(), never_fell, now);
+                session.state = HostState::Ready;
+                session.generation = 4;
+                session.fell_server = host_server.clone();
+                session.checking_ask = true;
+                panel.begin_session(session, now);
+
+                inbox.apply_agent_effects(vec![Effect::NewSession], cx);
+                assert!(!inbox.agent.launching);
+                assert_eq!(inbox.agent.hosts[account.as_str()].fell_server(), host_server);
+                inbox.finish_agent_plan(&account, None, false, Plan::Choose(Vec::new()), None, cx);
+                assert_eq!(inbox.agent.hosts[account.as_str()].fell_server(), host_server);
+
+                // Simulate a host slot that no longer belongs to the checked session.
+                let session = inbox.session.agent_panel.session_mut().unwrap();
+                session.fell_server = "fell_original".into();
+                inbox.finish_ask_prompt(&account, 4, "What changed?".into(), vec![Chip::AskThread {
+                    account: account.as_str().into(), id: "thread".into(), subject: "Lunch plans".into(),
+                }], Ok(Some("goose".into())), cx);
+                let session = inbox.session.agent_panel.session().unwrap();
+                assert!(!session.checking_ask);
+                assert!(matches!(session.items.last(), Some(Item::Notice(Notice::TurnFailed(reason))) if reason == ASK_SESSION_CHANGED));
             })
             .unwrap();
     }

@@ -26,6 +26,21 @@ use crate::worker::{Restart, Worker, WorkerEvent};
 
 type Job = Box<dyn FnOnce(&Store) + Send>;
 
+#[derive(Debug)]
+pub(crate) enum AskHarnessError {
+    Storage,
+    Configuration(crate::agent_config::Problem),
+}
+
+impl std::fmt::Display for AskHarnessError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Storage => out.write_str("Could not check Ask consent"),
+            Self::Configuration(problem) => std::fmt::Display::fmt(problem, out),
+        }
+    }
+}
+
 #[derive(Default)]
 struct BackgroundState {
     ready: AtomicBool,
@@ -202,17 +217,18 @@ impl StoreClient {
     pub(crate) fn ask_harness(
         &self,
         account: AccountId,
-    ) -> oneshot::Receiver<CoreResult<Option<String>>> {
-        send(
+    ) -> impl Future<Output = Result<Option<String>, AskHarnessError>> + use<> {
+        let reply = send(
             self.background_lane(),
             move |store| {
-                let settings = store.ai_feature_settings(&account, AiFeature::Ask)?;
+                let settings = store
+                    .ai_feature_settings(&account, AiFeature::Ask)
+                    .map_err(|_| AskHarnessError::Storage)?;
                 if !settings.enabled {
                     return Ok(None);
                 }
-                let Ok(config) = crate::agent_config::current() else {
-                    return Ok(None);
-                };
+                let config =
+                    crate::agent_config::current().map_err(AskHarnessError::Configuration)?;
                 let policy = settings.policy(config.selected(), |id| config.locality(id));
                 Ok(match policy {
                     AiPolicy::Allowed { harness_id, .. } => Some(harness_id),
@@ -220,7 +236,8 @@ impl StoreClient {
                 })
             },
             None,
-        )
+        );
+        async move { reply.await.unwrap_or(Err(AskHarnessError::Storage)) }
     }
 
     /// Resolve IDs only in the account that offered them.
@@ -632,6 +649,56 @@ mod tests {
         open: impl Fn() -> (Store, T) + Send + 'static,
     ) -> (StoreClient, oneshot::Receiver<T>) {
         StoreClient::spawn(open, futures::channel::mpsc::unbounded().0)
+    }
+
+    #[test]
+    fn enabled_ask_reports_an_invalid_harness_config() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let Some(_root) = fell_core::test_support::in_isolated_process() else {
+            return;
+        };
+        let config = crate::agent_config::path().unwrap();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(config.parent().unwrap())
+            .unwrap();
+        std::fs::write(&config, "[unfinished").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let fixture = crate::fixtures::fixture_account();
+        let account = fixture.id.clone();
+        let (client, ready) = spawn(move || {
+            let store = Store::open_in_memory().unwrap();
+            store.upsert_account(&fixture).unwrap();
+            (store, ())
+        });
+        futures::executor::block_on(async {
+            ready.await.unwrap();
+            assert!(client.ask_harness(account.clone()).await.unwrap().is_none());
+            let enabled = account.clone();
+            client
+                .call(move |store| {
+                    store.set_ai_feature_settings(
+                        &enabled,
+                        AiFeature::Ask,
+                        &fell_core::ai_policy::AiFeatureSettings {
+                            enabled: true,
+                            harness_override: None,
+                        },
+                    )
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                client.ask_harness(account).await,
+                Err(AskHarnessError::Configuration(
+                    crate::agent_config::Problem::Invalid(_)
+                ))
+            ));
+        });
     }
 
     #[test]
