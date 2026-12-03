@@ -232,6 +232,13 @@ their fixed values, and bounded lists of label and sender display names from
 the account. The names are untrusted data. The task has no mailbox tools
 and returns a search plan for review.
 
+### Triage tasks
+
+The prompt names the assigned thread and supplies a bounded list of existing
+labels as untrusted data. The harness reads the thread through the scoped
+`get_thread_context` tool and returns a proposal with the context hash from
+that read. Fell checks the hash before validating the proposal for storage.
+
 ### Compose assistance
 
 Reply drafting names the thread and the message the draft replies to in the
