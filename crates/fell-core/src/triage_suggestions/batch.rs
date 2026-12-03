@@ -1,12 +1,14 @@
 //! Persistent consent and daily reservations for background triage.
 
-use rusqlite::{OptionalExtension, params};
+use std::collections::HashSet;
+
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::ai_policy::AiFeature;
 use crate::folders::FolderRole;
-use crate::store::begin_immediate;
-use crate::{AccountId, Error, ListFilter, ListKey, ListSource, Result, Store, ThreadId};
+use crate::store::{begin_immediate, untriaged_folder_threads};
+use crate::{AccountId, Error, Result, Store, ThreadId};
 
 const BATCH_SIZE: usize = 10;
 const DEFAULT_DAILY_LIMIT: u32 = 100;
@@ -41,6 +43,18 @@ impl Default for TriageBatchSettings {
     }
 }
 
+pub(crate) fn disable_triage_batch(conn: &Connection, account: &AccountId) -> Result<()> {
+    conn.execute(
+        "UPDATE triage_batch_settings SET enabled_since = NULL WHERE account_id = ?1",
+        [account.as_str()],
+    )?;
+    Ok(())
+}
+
+fn thread_digest(thread: &ThreadId) -> [u8; 32] {
+    Sha256::digest(thread.as_str().as_bytes()).into()
+}
+
 impl Store {
     pub fn triage_batch_settings(&self, account: &AccountId) -> Result<TriageBatchSettings> {
         Ok(self
@@ -71,6 +85,15 @@ impl Store {
         }
         let tx = begin_immediate(self.connection())?;
         crate::agent::require_account(&tx, account)?;
+        if settings.enabled
+            && !self
+                .ai_feature_settings(account, AiFeature::Triage)?
+                .enabled
+        {
+            return Err(Error::Invalid(
+                "Enable AI triage to use background triage".into(),
+            ));
+        }
         tx.execute(
             "INSERT INTO triage_batch_settings (account_id, enabled_since, daily_limit)
              VALUES (?1, ?2, ?3)
@@ -94,6 +117,7 @@ impl Store {
     ///
     /// A reservation spends budget for this UTC day even if the task fails or
     /// is cancelled. Each thread can be reserved once per account and UTC day.
+    /// The runner must start reserved tasks before the end of that day.
     pub fn reserve_triage_batch(
         &self,
         account: &AccountId,
@@ -119,58 +143,46 @@ impl Store {
         }
 
         let day = now_unix.div_euclid(SECONDS_PER_DAY);
-        let (latest_day, spent) = tx.query_row(
-            "SELECT max(utc_day), count(*) FILTER (WHERE utc_day = ?2)
-             FROM triage_batch_reservations WHERE account_id = ?1",
-            params![account.as_str(), day],
-            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, u32>(1)?)),
-        )?;
-        let limit = BATCH_SIZE.min(daily_limit.saturating_sub(spent) as usize);
-        if limit == 0 || latest_day.is_some_and(|latest| latest > day) {
+        let reserved = tx
+            .prepare_cached(
+                "SELECT thread_digest FROM triage_batch_reservations
+             WHERE account_id = ?1 AND utc_day = ?2",
+            )?
+            .query_map(params![account.as_str(), day], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        let limit = BATCH_SIZE.min((daily_limit as usize).saturating_sub(reserved.len()));
+        if limit == 0 {
             return Ok(Vec::new());
         }
 
         let roles = self.folder_roles(account)?;
-        let source = ListSource::Folder(roles.name(FolderRole::Inbox));
-        let filter = ListFilter {
-            unread_only: true,
-            since: Some(since),
-        };
-        let mut threads = Vec::with_capacity(limit);
-        let mut after = None;
-        while threads.len() < limit {
-            let page = self.thread_list(account, source, &filter, after.as_ref(), 32)?;
-            after = page.threads.last().map(ListKey::of);
-            for row in page.threads {
-                let thread = row.thread_id;
-                let digest = Sha256::digest(thread.as_str().as_bytes());
-                let inserted = tx.execute(
-                    "INSERT INTO triage_batch_reservations (account_id, utc_day, thread_digest)
-                     SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
-                         SELECT 1 FROM current_triage_suggestions
-                         WHERE account_id = ?1 AND thread_id = ?4
-                           AND (status = 'pending' OR details IS NOT NULL)
-                     )
-                     ON CONFLICT(account_id, utc_day, thread_digest) DO NOTHING",
-                    params![account.as_str(), day, &digest[..], thread.as_str()],
-                )?;
-                if inserted == 1 {
-                    threads.push(thread);
-                    if threads.len() == limit {
-                        break;
-                    }
-                }
-            }
-            if !page.more {
-                break;
-            }
+        let threads = untriaged_folder_threads(
+            &tx,
+            account,
+            roles.name(FolderRole::Inbox),
+            since,
+            limit,
+            |thread| reserved.contains(thread_digest(thread).as_slice()),
+        )?;
+        if threads.is_empty() {
+            return Ok(threads);
         }
-        if !threads.is_empty() && latest_day.is_some_and(|latest| latest < day) {
+        for thread in &threads {
             tx.execute(
-                "DELETE FROM triage_batch_reservations WHERE account_id = ?1 AND utc_day < ?2",
-                params![account.as_str(), day],
+                "INSERT INTO triage_batch_reservations (account_id, utc_day, thread_digest)
+                 VALUES (?1, ?2, ?3)",
+                params![account.as_str(), day, thread_digest(thread).as_slice()],
             )?;
         }
+        // Retain either side of midnight so a small clock correction cannot
+        // refund a day's quota. A larger correction starts a new budget.
+        tx.execute(
+            "DELETE FROM triage_batch_reservations
+             WHERE account_id = ?1 AND (utc_day < ?2 OR utc_day > ?3)",
+            params![account.as_str(), day - 1, day + 1],
+        )?;
         tx.commit()?;
         Ok(threads)
     }
@@ -243,6 +255,7 @@ mod tests {
             ("read", "INBOX", 109, false),
             ("archived", "Archive", 108, true),
             ("pending", "INBOX", 107, true),
+            ("changed", "INBOX", 106, true),
             ("eligible", "INBOX", 102, true),
             ("old", "INBOX", 99, true),
         ] {
@@ -274,9 +287,11 @@ mod tests {
                 .is_empty()
         );
         allow_triage(&store, &account, false);
-        store
-            .set_triage_batch_settings(&account, settings, 100)
-            .unwrap();
+        assert!(
+            store
+                .set_triage_batch_settings(&account, settings, 100)
+                .is_err()
+        );
         assert!(
             store
                 .reserve_triage_batch(&account, 110)
@@ -285,13 +300,21 @@ mod tests {
         );
         allow_triage(&store, &account, true);
         store
+            .set_triage_batch_settings(&account, settings, 100)
+            .unwrap();
+        store
             .set_triage_batch_settings(&account, settings, 110)
             .unwrap();
         assert_eq!(store.triage_batch_settings(&account).unwrap(), settings);
         assert_eq!(store.triage_batch_settings(&other).unwrap(), defaults);
+        store.connection().execute(
+            "UPDATE messages SET unread = 0 WHERE account_id = 'work' AND message_id = 'changed'",
+            [],
+        ).unwrap();
+        message(&store, &account, "new", "INBOX", 110, true);
         assert_eq!(
             store.reserve_triage_batch(&account, 110).unwrap(),
-            [ThreadId("eligible".into())]
+            [ThreadId("new".into()), ThreadId("eligible".into())]
         );
         assert!(
             store
@@ -300,9 +323,8 @@ mod tests {
                 .is_empty()
         );
 
-        store
-            .set_triage_batch_settings(&account, defaults, 111)
-            .unwrap();
+        allow_triage(&store, &account, false);
+        assert_eq!(store.triage_batch_settings(&account).unwrap(), defaults);
         message(&store, &account, "second", "INBOX", 112, true);
         assert!(
             store
@@ -310,6 +332,8 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        allow_triage(&store, &account, true);
+        assert!(!store.triage_batch_settings(&account).unwrap().enabled);
         store
             .set_triage_batch_settings(&account, settings, 113)
             .unwrap();
@@ -376,6 +400,17 @@ mod tests {
                 .reserve_triage_batch(&account, before_midnight)
                 .unwrap()
                 .is_empty()
+        );
+        assert_eq!(
+            store
+                .reserve_triage_batch(&account, 400 * SECONDS_PER_DAY)
+                .unwrap(),
+            first
+        );
+        assert_eq!(
+            peer.reserve_triage_batch(&account, SECONDS_PER_DAY)
+                .unwrap(),
+            first
         );
     }
 }

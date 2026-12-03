@@ -242,8 +242,9 @@ that read. Fell checks the hash before validating the proposal for storage.
 ### Background triage
 
 Batch triage has a separate account opt-in and also requires the account's
-triage feature consent. The store reserves up to ten unread Inbox threads at
-a time, using activity since the most recent opt-in. Threads with a current
+triage feature consent. Turning off AI triage clears the background opt-in.
+The store reserves up to ten unread Inbox threads at a time, using activity
+since the most recent opt-in. Threads with a current
 proposal are skipped. The default budget is 100 threads per account per UTC
 day. A reservation uses one slot even if the task fails or is cancelled. Each
 thread can use one slot per day.

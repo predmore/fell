@@ -62,6 +62,7 @@ pub use embedding_indexes::{
 pub use intents::PendingFlags;
 pub(crate) use summaries::folder_names as message_folder_names;
 pub(crate) use summaries::label_names;
+pub(crate) use summaries::untriaged_folder_threads;
 pub use summaries::{FolderPage, FolderSpan, ListFilter, ListKey, ListSource, ThreadList};
 pub use threads::{MergeCandidate, ThreadEditOutcome};
 

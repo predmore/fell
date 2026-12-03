@@ -10,6 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub use batch::TriageBatchSettings;
+pub(crate) use batch::disable_triage_batch;
 pub use fell_api::ai::{TriageCategory, TriagePriority};
 pub use reply::TriageReply;
 pub(crate) use resolution::{REPLY_OPENED, undo_resolution, undo_snooze_resolution};

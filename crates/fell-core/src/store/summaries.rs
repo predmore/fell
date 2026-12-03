@@ -1231,6 +1231,81 @@ pub(super) fn thread_list(
     })
 }
 
+/// Find untriaged unread threads using the same folder rows as the list.
+/// Read only their keys, check the dirty queue once, and stream past threads
+/// already reserved today without reading the whole-folder unread count.
+pub(crate) fn untriaged_folder_threads(
+    conn: &Connection,
+    account: &AccountId,
+    folder: &str,
+    since: i64,
+    limit: usize,
+    reserved: impl Fn(&ThreadId) -> bool,
+) -> Result<Vec<ThreadId>> {
+    const HAS_PROPOSAL: &str = "(status = 'pending' OR details IS NOT NULL)";
+    let reader = ListReader::new(conn, account, folder)?;
+    let mut keys = Vec::new();
+    if reader.any_queued {
+        let mut proposal = conn.prepare_cached(&format!(
+            "SELECT 1 FROM current_triage_suggestions
+             WHERE account_id = ?1 AND thread_id = ?2 AND {HAS_PROPOSAL}"
+        ))?;
+        for thread in reader.queued {
+            if thread.unread
+                && thread.last_date_unix >= since
+                && !reserved(&thread.thread_id)
+                && !proposal.exists(params![account.as_str(), thread.thread_id.as_str()])?
+            {
+                keys.push(ListKey::of(&thread));
+            }
+        }
+    }
+
+    let mut listed = conn.prepare_cached(&format!(
+        "SELECT tf.thread_id, tf.last_date
+         FROM thread_folders tf INDEXED BY idx_thread_folders_list
+         WHERE tf.account_id = ?1 AND tf.folder_key = ?2 AND tf.unread = 1
+           AND tf.last_date >= ?3 AND NOT EXISTS (
+               SELECT 1 FROM current_triage_suggestions
+               WHERE account_id = ?1 AND thread_id = tf.thread_id AND {HAS_PROPOSAL}
+           )
+           AND (?4 = 0 OR NOT EXISTS (
+               SELECT 1 FROM thread_summary_dirty d
+               WHERE d.account_id = tf.account_id AND d.thread_id = tf.thread_id
+           ))
+         ORDER BY tf.last_date DESC, tf.thread_id"
+    ))?;
+    for folder_key in reader.keys {
+        let mut rows = listed.query(params![
+            account.as_str(),
+            folder_key,
+            since,
+            reader.any_queued
+        ])?;
+        let mut added = 0;
+        while added < limit
+            && let Some(row) = rows.next()?
+        {
+            let thread_id = ThreadId(row.get(0)?);
+            if !reserved(&thread_id) {
+                keys.push(ListKey {
+                    thread_id,
+                    date_unix: row.get(1)?,
+                });
+                added += 1;
+            }
+        }
+    }
+    keys.sort_unstable();
+    let mut seen = HashSet::new();
+    Ok(keys
+        .into_iter()
+        .map(|key| key.thread_id)
+        .filter(|thread| seen.insert(thread.clone()))
+        .take(limit)
+        .collect())
+}
+
 pub(super) fn label_page(
     conn: &Connection,
     account: &AccountId,
