@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use async_io::{Async, Timer, block_on};
 use fell_agent::ai::{
-    AcpRunner, AiCancel, AiError, AiFeature, AiInputId, AiLaunch, AiRunner, AiSummaryMcp,
+    AcpRunner, AiCancel, AiContextMcp, AiError, AiFeature, AiInputId, AiLaunch, AiRunner,
     AiTaskSpec,
 };
 use fell_agent::{
@@ -251,7 +251,7 @@ fn ai_runner(fixture: &Fixture) -> impl AiRunner + '_ {
         Ok(AiLaunch {
             launch: fixture.launch(),
             supervisor: None,
-            summary_mcp: None,
+            context_mcp: None,
         })
     })
 }
@@ -330,9 +330,9 @@ fn headless_search_has_no_mailbox_tools_or_input_ids() {
 }
 
 #[test]
-fn headless_summary_offers_only_its_scoped_fell_mcp_server() {
+fn headless_mail_task_offers_only_its_scoped_fell_mcp_server() {
     isolated(
-        "headless_summary_offers_only_its_scoped_fell_mcp_server",
+        "headless_mail_task_offers_only_its_scoped_fell_mcp_server",
         true,
         |root| {
             let fixture = Fixture::new(root, json!({"turns": [[message("{\"summary\":\"ok\"}")]]}));
@@ -341,7 +341,7 @@ fn headless_summary_offers_only_its_scoped_fell_mcp_server() {
                 Ok(AiLaunch {
                     launch: fixture.launch(),
                     supervisor: None,
-                    summary_mcp: Some(AiSummaryMcp {
+                    context_mcp: Some(AiContextMcp {
                         command: root.join("fell-mcp"),
                         store: Some(root.join("mail store.db")),
                         harness_id: "claude-code".into(),
@@ -403,6 +403,24 @@ fn headless_summary_offers_only_its_scoped_fell_mcp_server() {
                     "claude-code",
                 ])
             );
+            let mut triage = ai_task();
+            triage.feature = AiFeature::Triage;
+            runner.run(triage).unwrap();
+            let triage_session = fixture.records("new").pop().unwrap();
+            let servers = triage_session["mcpServers"].as_array().unwrap();
+            assert_eq!(servers.len(), 1);
+            let args = servers[0]["args"].as_array().unwrap();
+            assert!(
+                args.windows(2)
+                    .any(|args| args == ["--task-scope", "triage-context"])
+            );
+            assert!(
+                args.windows(2)
+                    .any(|args| args == ["--task-context-hash", &context_hash])
+            );
+            let mut search = ai_task();
+            search.feature = AiFeature::PlainEnglishSearch;
+            assert_eq!(runner.run(search), Err(AiError::RunnerFailed));
             let prompt = fixture.records("prompt").pop().unwrap();
             let text = prompt["prompt"][1]["text"].as_str().unwrap();
             assert_eq!(
@@ -491,7 +509,7 @@ fn headless_task_errors_are_fixed_and_fail_closed() {
                 Ok(AiLaunch {
                     launch,
                     supervisor: None,
-                    summary_mcp: None,
+                    context_mcp: None,
                 })
             });
             assert_eq!(missing.run(ai_task()), Err(AiError::HarnessMissing));

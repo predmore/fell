@@ -3,6 +3,7 @@
 mod acp_runner;
 mod queue;
 pub mod search;
+pub mod triage;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,7 @@ use futures::future::{self, Either, FutureExt, Shared};
 use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
-pub use acp_runner::{AcpRunner, AiLaunch, AiSummaryMcp};
+pub use acp_runner::{AcpRunner, AiContextMcp, AiLaunch};
 pub use fell_api::ai::AiFeature;
 pub(super) use fell_api::ai::is_text_shaping_control;
 pub(crate) use queue::TaskSlot;
@@ -182,7 +183,7 @@ fn sanitize(value: &mut Value, feature: Option<AiFeature>) -> Result<(), AiError
     Ok(())
 }
 
-fn safe_character(ch: char) -> bool {
+pub(super) fn safe_character(ch: char) -> bool {
     // Keep the invisible character policy in step with fell-core's thread notes.
     matches!(ch, '\n' | '\t')
         || !ch.is_control()

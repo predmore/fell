@@ -26,11 +26,11 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(8);
 pub struct AiLaunch {
     pub launch: LaunchSpec,
     pub supervisor: Option<SupervisorSpec>,
-    pub summary_mcp: Option<AiSummaryMcp>,
+    pub context_mcp: Option<AiContextMcp>,
 }
 
-/// A read-only Fell MCP server for the summary snapshot selected by the launcher.
-pub struct AiSummaryMcp {
+/// A read-only Fell MCP server for a captured summary or triage context.
+pub struct AiContextMcp {
     /// Absolute path to the Fell MCP executable.
     pub command: PathBuf,
     pub store: Option<PathBuf>,
@@ -41,13 +41,17 @@ pub struct AiSummaryMcp {
     pub uses_panel_harness: bool,
 }
 
-impl AiSummaryMcp {
+impl AiContextMcp {
     fn session(self, task: &AiTaskSpec) -> Result<McpSession, AiError> {
         let [AiInputId::Thread(thread)] = task.input_ids.as_slice() else {
             return Err(AiError::RunnerFailed);
         };
-        if task.feature != AiFeature::Summary
-            || thread.is_empty()
+        let scope = match task.feature {
+            AiFeature::Summary => "summary-context",
+            AiFeature::Triage => "triage-context",
+            _ => return Err(AiError::RunnerFailed),
+        };
+        if thread.is_empty()
             || !self.command.is_absolute()
             || !valid_harness_id(&self.harness_id)
             || self.context_hash.len() != 64
@@ -60,7 +64,7 @@ impl AiSummaryMcp {
         }
         let mut scope_args = vec![
             "--task-scope".into(),
-            "summary-context".into(),
+            scope.into(),
             "--task-thread".into(),
             thread.clone(),
             "--task-context-hash".into(),
@@ -111,7 +115,7 @@ where
         let AiLaunch {
             mut launch,
             supervisor,
-            summary_mcp,
+            context_mcp,
         } = (self.authorize)(&task)?;
         let schema = compile_schema(&task.output_schema)?;
         let prompt = task_prompt(&task);
@@ -120,7 +124,7 @@ where
         // Keep task work in a private directory, including with a custom harness.
         launch.cwd = None;
         let session = SessionSetup {
-            mcp: summary_mcp.map(|mcp| mcp.session(&task)).transpose()?,
+            mcp: context_mcp.map(|mcp| mcp.session(&task)).transpose()?,
             rules: TASK_RULES.into(),
             supervisor,
         };
