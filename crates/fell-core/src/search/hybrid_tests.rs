@@ -487,6 +487,105 @@ fn hybrid(store: &Store, query: &str) -> SearchResults {
     store.search(&account_id(), query).unwrap()
 }
 
+#[test]
+fn search_reads_only_the_promoted_key_and_follows_its_changes() {
+    use crate::{EmbeddingIndexKey, EmbeddingInput, ProviderId, ProviderKind};
+
+    let _reset = EmbedderReset;
+    testing_embedder(Some(concepts));
+    let store = Store::open_in_memory().unwrap();
+    let message = mail("bill", "ada@vendor.test", "Invoice", "Payment due", 1);
+    fill(&store, std::slice::from_ref(&message));
+    index_with(&store, &Concepts);
+    let account = account_id();
+    let local = ProviderId {
+        kind: ProviderKind::Local,
+        model: Concepts.id().model.into(),
+        revision: Concepts.id().version.into(),
+        dims: Concepts.dims(),
+    };
+    let remote = ProviderId {
+        kind: ProviderKind::Remote,
+        dims: 2,
+        ..local.clone()
+    };
+    let local_key = EmbeddingIndexKey {
+        account: account.clone(),
+        provider: local.clone(),
+    };
+    let remote_key = EmbeddingIndexKey {
+        account: account.clone(),
+        provider: remote.clone(),
+    };
+    let message_id = &message.headers.message_id;
+    let save = |key, vectors: &[Vec<f32>]| {
+        assert!(
+            store
+                .replace_indexed_passages(
+                    key,
+                    message_id,
+                    EmbeddingInput {
+                        subject: "Invoice",
+                        body: "Payment due",
+                        hash: "test"
+                    },
+                    vectors,
+                )
+                .unwrap()
+        );
+    };
+    let search = || hybrid(&store, "money owed");
+
+    assert_eq!(ids(&search()), ["bill"]);
+    store
+        .select_embedding_index(&account, Some(&local), None)
+        .unwrap();
+    assert_eq!(search().mode, SearchMode::Keyword);
+    // The legacy vector still matches, but the promoted key does not.
+    save(&local_key, &[Concepts.embed("contractor").unwrap()]);
+    assert!(store.promote_embedding_index(&local_key).unwrap());
+    assert_eq!(search().mode, SearchMode::Hybrid);
+    assert!(search().hits.is_empty());
+    save(&local_key, &[Concepts.embed("payment").unwrap()]);
+    assert_eq!(ids(&search()), ["bill"]);
+
+    store
+        .select_embedding_index(&account, Some(&remote), Some(&local))
+        .unwrap();
+    let active_log_tail = || {
+        store.conn.query_row(
+            "SELECT MAX(seq) FROM embedding_index_changes
+             WHERE index_id = (SELECT active_id FROM embedding_index_selection WHERE account_id = ?1)",
+            [account.as_str()],
+            |row| row.get::<_, i64>(0),
+        ).unwrap()
+    };
+    let tail = active_log_tail();
+    save(&remote_key, &[vec![1.0, 0.0]]);
+    assert_eq!(active_log_tail(), tail);
+    assert_eq!(ids(&search()), ["bill"]);
+    assert!(store.promote_embedding_index(&remote_key).unwrap());
+    // Only the local query model is available here.
+    assert_eq!(search().mode, SearchMode::Keyword);
+    assert!(search().hits.is_empty());
+
+    store
+        .select_embedding_index(&account, Some(&local), None)
+        .unwrap();
+    assert!(store.promote_embedding_index(&local_key).unwrap());
+    assert_eq!(ids(&search()), ["bill"]);
+    store.select_embedding_index(&account, None, None).unwrap();
+    save(&local_key, &[]);
+    store
+        .select_embedding_index(&account, Some(&local), None)
+        .unwrap();
+    assert!(store.promote_embedding_index(&local_key).unwrap());
+    assert!(search().hits.is_empty());
+    store.purge_embedding_index(&local_key).unwrap();
+    assert_eq!(search().mode, SearchMode::Keyword);
+    assert!(search().hits.is_empty());
+}
+
 fn recall_at_10(found: &[String], relevant: &[&str]) -> f64 {
     let top: Vec<&str> = found.iter().take(10).map(String::as_str).collect();
     let hit = relevant.iter().filter(|id| top.contains(id)).count();
@@ -511,7 +610,7 @@ fn mean_recall(store: &Store, queries: &[(&str, &[&str])], semantic: bool) -> f6
 #[test]
 fn hybrid_beats_keyword_on_paraphrased_queries() {
     let (store, _reset) = concept_store();
-    assert!(store.semantic_search_active());
+    assert!(store.semantic_search_active(&account_id()));
     let keyword_recall = mean_recall(&store, PARAPHRASES, false);
     let hybrid_recall = mean_recall(&store, PARAPHRASES, true);
     println!("recall@10 on paraphrases: keyword {keyword_recall:.2}, hybrid {hybrid_recall:.2}");
@@ -579,7 +678,10 @@ fn operators_filter_the_semantic_side() {
     assert!(found("money owed before:2000-01-01").is_empty());
     assert!(found("money owed has:nothing").is_empty());
     // Operators alone have no words to embed: that is keyword search.
-    assert_eq!(hybrid(&store, "in:München"), keyword(&store, "in:München"));
+    assert_eq!(
+        hybrid(&store, "in:München").hits,
+        keyword(&store, "in:München").hits
+    );
     drop(reset);
 }
 
@@ -736,7 +838,7 @@ fn without_a_model_search_is_exactly_keyword_search() {
     let store = Store::open_in_memory().unwrap();
     fill(&store, &corpus_mail());
     while index_embeddings(&store.conn, 256).unwrap() > 0 {}
-    assert!(!store.semantic_search_active());
+    assert!(!store.semantic_search_active(&account_id()));
     for query in queries {
         let default = hybrid(&store, query);
         assert_eq!(default, keyword(&store, query), "{query}");
@@ -755,7 +857,7 @@ fn without_a_model_search_is_exactly_keyword_search() {
     let store = Store::open_in_memory().unwrap();
     fill(&store, &corpus_mail());
     while index_embeddings(&store.conn, 256).unwrap() > 0 {}
-    assert!(!store.semantic_search_active());
+    assert!(!store.semantic_search_active(&account_id()));
     for query in queries {
         assert_eq!(hybrid(&store, query), keyword(&store, query), "{query}");
     }
@@ -982,7 +1084,7 @@ fn the_matrix_holds_one_byte_per_dimension_and_a_scale_per_row() {
     let messages = corpus_mail();
     fill(&store, &messages);
     index_with(&store, &Concepts);
-    let (rows, matrix, _) = store.testing_vector_sizes().unwrap();
+    let (rows, matrix, _) = store.testing_vector_sizes(&account_id()).unwrap();
     // A body with no topic word is the zero vector, which is no row.
     let nonzero = CORPUS
         .iter()
@@ -1230,12 +1332,12 @@ fn measure_hybrid_search_at_100k_messages() {
 
     let rss_before = rss_bytes();
     let loaded = Instant::now();
-    assert!(store.semantic_search_active());
+    assert!(store.semantic_search_active(&account_id()));
     println!(
         "loaded the model and the matrix in {:.1?}",
         loaded.elapsed()
     );
-    let (rows, matrix, keys) = store.testing_vector_sizes().unwrap();
+    let (rows, matrix, keys) = store.testing_vector_sizes(&account_id()).unwrap();
     assert_eq!(rows, 100_000);
     println!(
         "matrix: {rows} rows, {:.1} MB int8 codes and scales, {:.1} MB ids and lookup",
@@ -1343,6 +1445,76 @@ fn archive_and_rewrite(path: &std::path::Path, message: &str) {
         })
         .and_then(|_| writer.execute_batch("COMMIT"))
         .unwrap();
+}
+
+#[test]
+fn warm_up_skips_an_off_account_and_loads_for_another() {
+    fn load_on_warm_up_thread() -> SendEmbedder {
+        assert_eq!(std::thread::current().name(), Some("fell-search-warm"));
+        concepts()
+    }
+
+    let _reset = EmbedderReset;
+    testing_embedder(Some(load_on_warm_up_thread));
+    let (_temp, path) = temp_db("warm-up-with-off-account");
+    let store = Store::open_for_part_fetch(&path).unwrap();
+    fill(
+        &store,
+        &[mail("bill", "ada@vendor.test", "Invoice", "Payment due", 1)],
+    );
+    index_with(&store, &Concepts);
+    let off = AccountId("a".into());
+    store
+        .testing_seed_legacy_account(&Account {
+            id: off.clone(),
+            ..account()
+        })
+        .unwrap();
+    store.select_embedding_index(&off, None, None).unwrap();
+
+    store.warm_search();
+    assert!(!store.semantic_search_active(&off));
+    assert!(store.semantic_search_active(&account_id()));
+    assert_eq!(ids(&hybrid(&store, "money owed")), ["bill"]);
+}
+
+#[test]
+fn first_search_sees_vectors_committed_during_model_load() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ON_LOAD: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    fn load_and_commit() -> SendEmbedder {
+        ON_LOAD.take().unwrap()();
+        concepts()
+    }
+
+    let _reset = EmbedderReset;
+    testing_embedder(Some(load_and_commit));
+    let (_temp, path) = temp_db("commit-during-load");
+    let reader = Store::open_for_part_fetch(&path).unwrap();
+    reader.upsert_account(&account()).unwrap();
+    let writer = Store::open_existing_without_index(&path).unwrap();
+    ON_LOAD.with(|on_load| {
+        on_load.set(Some(Box::new(move || {
+            writer
+                .upsert_message(&mail(
+                    "late-bill",
+                    "ada@vendor.test",
+                    "Invoice",
+                    "Payment due",
+                    1,
+                ))
+                .unwrap();
+            index_with(&writer, &Concepts);
+        })));
+    });
+
+    let results = hybrid(&reader, "money owed");
+    assert_eq!(ids(&results), ["late-bill"]);
+    assert!(results.hits[0].semantic_only);
 }
 
 #[test]
@@ -1544,6 +1716,6 @@ fn an_embedder_with_no_dimensions_is_refused() {
     testing_embedder(Some(|| Box::new(NoDims)));
     let store = Store::open_in_memory().unwrap();
     fill(&store, &corpus_mail());
-    assert!(!store.semantic_search_active());
+    assert!(!store.semantic_search_active(&account_id()));
     assert_eq!(hybrid(&store, "invoice"), keyword(&store, "invoice"));
 }

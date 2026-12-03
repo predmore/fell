@@ -27,7 +27,7 @@ pub mod context;
 pub(crate) mod copies;
 pub(crate) mod correspondents;
 mod dates;
-mod embedding_indexes;
+pub(crate) mod embedding_indexes;
 mod imap_namespace;
 pub(crate) mod inbox_arrivals;
 pub(crate) mod intents;
@@ -773,6 +773,7 @@ impl Store {
         crate::embed::ensure_embedding_schema(&conn)?;
         conn.execute_batch(embedding_indexes::SCHEMA)?;
         conn.execute_batch(embedding_indexes::SELECTION_SCHEMA)?;
+        embedding_indexes::ensure_search_log(&conn)?;
         // Summaries first: every write transaction refreshes them on commit,
         // including the one that installs the threading triggers. Then the
         // threading tables, which the version 3 upgrade below already reads.
@@ -857,8 +858,11 @@ impl Store {
 
     /// Tests: rows, matrix bytes, and key bytes of the search vector matrix.
     #[cfg(test)]
-    pub(crate) fn testing_vector_sizes(&self) -> Option<(usize, usize, usize)> {
-        self.semantic.borrow_mut().sizes(&self.conn)
+    pub(crate) fn testing_vector_sizes(
+        &self,
+        account: &AccountId,
+    ) -> Option<(usize, usize, usize)> {
+        self.semantic.borrow_mut().sizes(&self.conn, account)
     }
 
     #[cfg(test)]
@@ -2253,6 +2257,11 @@ impl Store {
         query: &str,
         options: SearchOptions,
     ) -> Result<SearchResults> {
+        if options.semantic {
+            self.semantic
+                .borrow_mut()
+                .prepare_model(&self.conn, account_id);
+        }
         // One deferred read transaction from the matrix refresh to the last
         // row read: a sync or indexer commit in between cannot pair one
         // state's vectors or operator matches with another's rows. It never
@@ -2260,7 +2269,7 @@ impl Store {
         let snapshot = crate::search::semantic::Snapshot::begin(&self.conn)?;
         let results = if options.semantic {
             let mut semantic = self.semantic.borrow_mut();
-            let ready = semantic.ready(&self.conn);
+            let ready = semantic.ready(&self.conn, account_id);
             crate::search::reached(crate::search::Step::Refreshed);
             crate::search::execute(&self.conn, account_id, query, ready)?
         } else {
@@ -2317,10 +2326,15 @@ impl Store {
             .use_embedder(embedder, &self.conn)
     }
 
-    /// `true` when [`Store::search`] ranks with a local sentence model as
-    /// well as the words. Waits for the model to load when it has not yet.
-    pub fn semantic_search_active(&self) -> bool {
-        self.semantic.borrow_mut().ready(&self.conn).is_some()
+    /// Whether the account has a ready semantic index and matching query model.
+    pub fn semantic_search_active(&self, account: &AccountId) -> bool {
+        let mut semantic = self.semantic.borrow_mut();
+        semantic.prepare_model(&self.conn, account);
+        let Ok(snapshot) = crate::search::semantic::Snapshot::begin(&self.conn) else {
+            return false;
+        };
+        let active = semantic.ready(&self.conn, account).is_some();
+        snapshot.commit().is_ok() && active
     }
 
     /// Connection for [`crate::actions`]. The UI does not call this.

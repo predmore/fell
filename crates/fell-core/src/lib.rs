@@ -76,7 +76,7 @@ pub use outbox::{
 };
 pub use parts::{CachedPart, PartCache, PartEvent, PartFetcher, PartJob, PartRequest};
 pub use search::{
-    SearchField, SearchHit, SearchLocation, SearchMatch, SearchOptions, SearchPreview,
+    SearchField, SearchHit, SearchLocation, SearchMatch, SearchMode, SearchOptions, SearchPreview,
     SearchResults,
 };
 pub use send::{

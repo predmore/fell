@@ -70,6 +70,14 @@ pub struct SearchHit {
 pub struct SearchResults {
     pub hits: Vec<SearchHit>,
     pub did_you_mean: Option<String>,
+    pub mode: SearchMode,
+}
+
+/// Ranking available in the snapshot used for a search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+    Keyword,
+    Hybrid,
 }
 
 /// A short excerpt from an indexed field, with byte ranges of the FTS matches.
@@ -837,12 +845,13 @@ pub(crate) fn execute(
     conn: &Connection,
     account_id: &AccountId,
     query: &str,
-    semantic: Option<&mut semantic::Ready>,
+    semantic: Option<semantic::Ready<'_>>,
 ) -> Result<SearchResults> {
-    let keyword = execute_keyword(conn, account_id, query)?;
+    let mut keyword = execute_keyword(conn, account_id, query)?;
     let Some(ready) = semantic else {
         return Ok(keyword);
     };
+    keyword.mode = SearchMode::Hybrid;
     let query = query.trim();
     if query.is_empty() {
         return Ok(keyword);
@@ -857,14 +866,11 @@ pub(crate) fn execute(
     if no_match_possible(&parsed) || parsed.text_phrases.is_empty() {
         return Ok(keyword);
     }
-    let related = semantic_threads(conn, account_id, &parsed, ready)?;
-    if related.is_empty() {
-        return Ok(keyword);
+    let related = semantic_threads(conn, account_id, &parsed, &ready)?;
+    if !related.is_empty() {
+        keyword.hits = fuse(keyword.hits, related);
     }
-    Ok(SearchResults {
-        hits: fuse(keyword.hits, related),
-        did_you_mean: keyword.did_you_mean,
-    })
+    Ok(keyword)
 }
 
 fn execute_keyword(
@@ -877,6 +883,7 @@ fn execute_keyword(
         return Ok(SearchResults {
             hits: Vec::new(),
             did_you_mean: None,
+            mode: SearchMode::Keyword,
         });
     }
     let parsed = parse_search_query(conn, account_id, query)?;
@@ -885,18 +892,21 @@ fn execute_keyword(
         return Ok(SearchResults {
             hits,
             did_you_mean: None,
+            mode: SearchMode::Keyword,
         });
     }
     let Some(suggestion) = suggest_query(conn, account_id, query, &parsed)? else {
         return Ok(SearchResults {
             hits,
             did_you_mean: None,
+            mode: SearchMode::Keyword,
         });
     };
     if suggestion.eq_ignore_ascii_case(query) {
         return Ok(SearchResults {
             hits: Vec::new(),
             did_you_mean: None,
+            mode: SearchMode::Keyword,
         });
     }
     let mut reparsed = match parse_query(&suggestion) {
@@ -905,6 +915,7 @@ fn execute_keyword(
             return Ok(SearchResults {
                 hits: Vec::new(),
                 did_you_mean: None,
+                mode: SearchMode::Keyword,
             });
         }
     };
@@ -914,11 +925,13 @@ fn execute_keyword(
         return Ok(SearchResults {
             hits: Vec::new(),
             did_you_mean: None,
+            mode: SearchMode::Keyword,
         });
     }
     Ok(SearchResults {
         hits: corrected,
         did_you_mean: Some(suggestion),
+        mode: SearchMode::Keyword,
     })
 }
 
@@ -1216,7 +1229,7 @@ fn semantic_threads(
     conn: &Connection,
     account_id: &AccountId,
     parsed: &ParsedQuery,
-    ready: &semantic::Ready,
+    ready: &semantic::Ready<'_>,
 ) -> Result<Vec<SearchHit>> {
     let text = parsed.text_phrases.join(" ");
     let Some(query) = ready.embed_query(&text) else {

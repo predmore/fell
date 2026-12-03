@@ -141,15 +141,33 @@ import skips.
 
 ### Hybrid search
 
-`Store::search` is hybrid when the model is installed and keyword search otherwise. It embeds the query only with the real model. The `local-hash-v1` placeholder is lexical, so with it, or with no model files at all, nothing is embedded or loaded and the results are exactly the keyword results. `Store::search_with(.., SearchOptions { semantic: false })` is keyword search with the model installed too.
+`Store::search` can combine keyword search with a local sentence model.
+The `local-hash-v1` placeholder and a missing model both use keyword search.
+`Store::search_with(.., SearchOptions { semantic: false })` uses keyword
+search even when the model is installed.
+
+Once an account selects an embedding provider, search reads only its
+promoted key and requires an exact match to the query model. A build with
+no active key, an unavailable query model, or Off uses keyword search.
+Accounts that have never selected a provider still use the legacy index.
+`SearchResults::mode` reports which ranking was available in the search
+snapshot. Each keyed index keeps its own bounded change log, so a cached
+matrix sees replacements and deletes from other connections even after
+reactivation. A rebuild only advances its own log. Search uses the
+first passage per message until passage ranking is enabled.
+
+The query model loads before a search opens its read transaction. Search
+then checks the selection again in the snapshot it uses to rank and read hits.
+Warm-up looks for an account with a usable local index, and readiness checks
+take the account that will be searched.
 
 With the model, the free words of the query (operators removed) are embedded on the calling thread. That takes about 3 ms for a short query in a release build on this aarch64 machine. The vectors the indexer stored for that model are held in memory as one packed int8 matrix: per row, one signed byte per dimension, an `f32` scale, and the message key. A query is a brute-force integer dot product over the account's rows. Rows below cosine 0.3 are dropped, and the best 300 messages are kept and grouped into at most 50 threads. When the query has operators, the same filters run in SQL first, and only the rows of messages that pass them are scanned. The keyword thread ranking and the semantic one are merged by reciprocal rank fusion (k = 60). A thread on both lists keeps its keyword hit. A thread only the vectors found has `SearchHit::semantic_only` set, and the UI marks it "related". `did_you_mean` still comes from the keyword side. When it is set, the semantic side embeds and filters the corrected query too, so both lists are for the same words. The whole search reads one SQLite snapshot: a deferred read transaction runs from the matrix refresh through the keyword query, the operator query, the scan and the hit lookup, so a sync or indexer commit in between cannot pair one state's vectors with another's rows. The hit lookup applies the operators again as well.
 
-The matrix is loaded once per store, in one read transaction, on the first hybrid search or earlier on a background thread with its own read-only connection (`Store::warm_search`). The app's store thread calls it when it opens the mailbox file, and so does `fell-mcp serve` when its session starts. After that it follows the index through `embedding_changes`. Triggers on `message_embeddings` append the key of every inserted, updated, or deleted row, so a vector the indexer writes in another process is seen too. Each search applies the entries past the last one it read, in one snapshot. The indexer trims the log to the newest 8,192 entries in its own batch transaction. A store that fell further behind loads the matrix again. Search only reads, and in WAL mode a read does not wait for the indexer or sync. A model that is installed but does not load leaves search keyword-only, and the load is tried again a minute later.
+The store keeps one matrix in memory. It loads the matrix in one read transaction on the first hybrid search, when the search key changes, or earlier on a background thread with its own read-only connection (`Store::warm_search`). The app's store thread calls warm-up when it opens the mailbox file, and so does `fell-mcp serve` when its session starts. The legacy matrix follows `embedding_changes`, where triggers log inserts, updates, and deletes to `message_embeddings`. Each search applies its log entries past the last one it read, in one snapshot. A store that falls further behind than the 8,192 entries kept in its log loads the matrix again. Search only reads, and in WAL mode a read does not wait for the indexer or sync. A model that is installed but does not load leaves search keyword-only, and the load is tried again a minute later.
 
 At 100k messages (384 dimensions) the matrix is 38.8 MB, plus 8.3 MB of ids and lookup. Measured with `measure_hybrid_search_at_100k_messages` (ignored by default, see its doc comment): hybrid search including query embedding took p50 10 ms and p95 47 ms over 100 queries (keyword only: p50 1.4 ms, p95 31 ms). The store held real MiniLM vectors of 400 base bodies plus noise.
 
-`fell-mcp`'s `search` takes `mode`: `keyword` or `hybrid`. The default is hybrid when the model loads and keyword otherwise, and the response says which ran. Keyword mode pages individual messages and treats free-text queries as phrases. Queries with operators use the same filters as hybrid search. Hybrid hits are the fused thread list, 20 per page, each with `related`, and the response carries `did_you_mean` when the query was corrected. Snippets stay in the `untrusted_email_content` envelope.
+`fell-mcp`'s `search` takes `mode`, either `keyword` or `hybrid`. It defaults to hybrid when the account has a usable index and query model. An explicit `hybrid` request falls back to keyword when the account lacks either, and the response says which mode ran. Keyword mode pages individual messages and treats free-text queries as phrases. Queries with operators use the same filters as hybrid search. Hybrid hits are the fused thread list, 20 per page, each with `related`, and the response carries `did_you_mean` when the query was corrected. A cursor belongs to the mode that produced it. If the mode changes between pages, restart the search without the cursor. Snippets stay in the `untrusted_email_content` envelope.
 
 Triage classifications live in the mailbox store with the account, thread, and the message set they describe. A change to the message set or a stored body fingerprint makes suggestions stale. The store checks the snapshot again when it saves a task result. Removing the last message removes the thread’s classification history.
 

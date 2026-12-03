@@ -856,6 +856,54 @@ mod tests {
         );
         assert_eq!(huge["result"]["isError"], true, "{huge}");
         assert!(tool_text(&huge).contains("cursor is not a page token"));
+
+        for index in 0..20 {
+            session
+                .store
+                .upsert_message(&message(
+                    "a1",
+                    &format!("invoice-{index}@x"),
+                    &format!("Invoice {index}"),
+                    &format!("Please pay invoice {index}"),
+                    "billing",
+                ))
+                .unwrap();
+        }
+        session.store.testing_index_embeddings(&MoneyWords).unwrap();
+        let first = tool_json(&call(&mut session, "search", json!({ "query": "invoice" })));
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let second = tool_json(&call(
+            &mut session,
+            "search",
+            json!({ "query": "invoice", "cursor": cursor }),
+        ));
+        assert_eq!(second["hits"].as_array().unwrap().len(), 1);
+
+        session
+            .store
+            .select_embedding_index(&session.account_id, None, None)
+            .unwrap();
+        let stale = call(
+            &mut session,
+            "search",
+            json!({ "query": "invoice", "cursor": cursor }),
+        );
+        assert_eq!(stale["result"]["isError"], true);
+        assert!(tool_text(&stale).contains("Retry without cursor"));
+        let off = tool_json(&call(
+            &mut session,
+            "search",
+            json!({ "query": "invoice", "mode": "hybrid" }),
+        ));
+        assert_eq!(off["mode"], "keyword");
+        assert_eq!(off["hits"].as_array().unwrap().len(), 20);
+        let next = tool_json(&call(
+            &mut session,
+            "search",
+            json!({ "query": "invoice", "cursor": off["next_cursor"] }),
+        ));
+        assert_eq!(next["mode"], "keyword");
+        assert_eq!(next["hits"].as_array().unwrap().len(), 1);
     }
 
     #[test]
