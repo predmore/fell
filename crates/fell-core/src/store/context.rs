@@ -206,8 +206,18 @@ impl<'a> ContextBuilder<'a> {
 
     /// Build and budget the exact text a summary task receives through MCP.
     pub fn build_for_summary(&self, account: &AccountId, thread: &ThreadId) -> Result<AiContext> {
+        let snapshot = self.store.conn.unchecked_transaction()?;
+        self.build_for_summary_in(&snapshot, account, thread)
+    }
+
+    pub(crate) fn build_for_summary_in(
+        &self,
+        snapshot: &Connection,
+        account: &AccountId,
+        thread: &ThreadId,
+    ) -> Result<AiContext> {
         let options = ContextOptions::default();
-        let mut context = self.build(account, thread, options)?;
+        let mut context = self.build_in(snapshot, account, thread, options, None)?;
         context.neutralize_bodies(options.budget_tokens);
         Ok(context)
     }

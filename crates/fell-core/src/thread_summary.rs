@@ -35,6 +35,9 @@ WHEN old.account_id <> new.account_id OR old.thread_id <> new.thread_id BEGIN
 END;
 ";
 
+mod input;
+pub use input::{SummaryPreparation, SummaryTaskInput, ThreadSummaryStatus};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedThreadSummary {
     pub context_hash: [u8; 32],
@@ -139,6 +142,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai_policy::{AiDenial, AiFeature, AiFeatureSettings, Locality};
     use crate::{Account, BackendKind};
     use fell_api::ai::{CitedSummaryText, SummaryActionItem, SummaryCitation};
 
@@ -152,13 +156,17 @@ mod tests {
     }
 
     fn seed_thread(store: &Store, account: &AccountId, thread: &ThreadId) {
+        insert_mail(store, account, thread, "message", 0);
+    }
+
+    fn insert_mail(store: &Store, account: &AccountId, thread: &ThreadId, id: &str, date: i64) {
         store
             .conn
             .execute(
                 "INSERT INTO messages (account_id, message_id, remote_id, thread_id,
-                    references_header, from_email, subject, date_unix, snippet)
-                 VALUES (?1, 'message', 'remote', ?2, '', 'ada@example.test', 'Lunch', 0, '')",
-                params![account.as_str(), thread.as_str()],
+                references_header, from_email, subject, date_unix, snippet, body_text)
+             VALUES (?1, ?2, ?2, ?3, '', 'ada@example.test', 'Lunch', ?4, '', 'Lunch details')",
+                params![account.as_str(), id, thread.as_str(), date],
             )
             .unwrap();
     }
@@ -325,5 +333,138 @@ mod tests {
             store.cached_thread_summary(&account.id, &thread).unwrap(),
             Some(saved)
         );
+    }
+
+    #[test]
+    fn preparation_checks_consent_and_harness_selection_before_loading_mail() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account("work");
+        let thread = ThreadId("thread".into());
+        store.upsert_account(&account).unwrap();
+        let denied = store
+            .prepare_thread_summary(&account.id, &thread, false, Some("goose"), |_| {
+                panic!("a disabled feature needs no harness lookup");
+            })
+            .unwrap();
+        assert!(matches!(
+            denied,
+            SummaryPreparation::Denied(AiDenial::FeatureDisabled)
+        ));
+
+        let mut settings = AiFeatureSettings {
+            enabled: true,
+            harness_override: None,
+        };
+        store
+            .set_ai_feature_settings(&account.id, AiFeature::Summary, &settings)
+            .unwrap();
+        let locality = |harness: &str| (harness == "goose").then_some(Locality::Local);
+        let denied = store
+            .prepare_thread_summary(&account.id, &thread, false, None, locality)
+            .unwrap();
+        assert!(matches!(
+            denied,
+            SummaryPreparation::Denied(AiDenial::NoHarness)
+        ));
+
+        settings.harness_override = Some("missing".into());
+        store
+            .set_ai_feature_settings(&account.id, AiFeature::Summary, &settings)
+            .unwrap();
+        let denied = store
+            .prepare_thread_summary(&account.id, &thread, false, Some("goose"), locality)
+            .unwrap();
+        assert!(matches!(
+            denied,
+            SummaryPreparation::Denied(AiDenial::UnknownHarness)
+        ));
+
+        settings.harness_override = Some("goose".into());
+        store
+            .set_ai_feature_settings(&account.id, AiFeature::Summary, &settings)
+            .unwrap();
+        seed_thread(&store, &account.id, &thread);
+        let SummaryPreparation::Generate(input) = store
+            .prepare_thread_summary(&account.id, &thread, false, None, locality)
+            .unwrap()
+        else {
+            panic!("summary should run with the chosen override");
+        };
+        assert_eq!(input.harness_id(), "goose");
+        assert_eq!(input.panel_harness(), None);
+        assert_eq!(input.locality(), Locality::Local);
+    }
+
+    #[test]
+    fn preparation_reuses_current_cache_and_marks_it_stale_on_mail_changes() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account("work");
+        let thread = ThreadId("thread".into());
+        let earlier = ThreadId("earlier".into());
+        store.upsert_account(&account).unwrap();
+        store
+            .set_ai_feature_settings(
+                &account.id,
+                AiFeature::Summary,
+                &AiFeatureSettings {
+                    enabled: true,
+                    harness_override: None,
+                },
+            )
+            .unwrap();
+        insert_mail(&store, &account.id, &thread, "message", 20);
+
+        let prepare = |refresh| {
+            store
+                .prepare_thread_summary(&account.id, &thread, refresh, Some("goose"), |_| {
+                    Some(Locality::Local)
+                })
+                .unwrap()
+        };
+        let SummaryPreparation::Generate(input) = prepare(false) else {
+            panic!("cache is empty");
+        };
+        assert_eq!(input.account(), &account.id);
+        assert_eq!(input.thread(), &thread);
+        assert_eq!(input.panel_harness(), Some("goose"));
+        let mut cached = example();
+        cached.context_hash = input.context().content_hash();
+        store
+            .set_thread_summary(&account.id, &thread, &cached)
+            .unwrap();
+        assert!(matches!(prepare(false), SummaryPreparation::Cached(row) if row == cached));
+        assert!(matches!(prepare(true), SummaryPreparation::Generate(_)));
+        let status = || {
+            store
+                .thread_summary_status(&account.id, &thread)
+                .unwrap()
+                .unwrap()
+        };
+        assert!(!status().stale);
+
+        insert_mail(&store, &account.id, &earlier, "previous", 10);
+        let stale = status();
+        assert!(stale.stale);
+        assert_eq!(stale.cached, cached);
+        let SummaryPreparation::Generate(input) = prepare(false) else {
+            panic!("related mail invalidates the cache");
+        };
+        assert_eq!(input.context().items[1].thread_id, earlier);
+        cached.context_hash = input.context().content_hash();
+        store
+            .set_thread_summary(&account.id, &thread, &cached)
+            .unwrap();
+
+        insert_mail(&store, &account.id, &thread, "new-reply", 30);
+        assert!(status().stale);
+        assert!(matches!(prepare(false), SummaryPreparation::Generate(_)));
+        store
+            .set_ai_feature_settings(
+                &account.id,
+                AiFeature::Summary,
+                &AiFeatureSettings::default(),
+            )
+            .unwrap();
+        assert_eq!(status().cached, cached);
     }
 }
