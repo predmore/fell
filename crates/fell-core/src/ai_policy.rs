@@ -115,6 +115,9 @@ impl Store {
                 settings.harness_override,
             ],
         )?;
+        if feature == AiFeature::Triage && !settings.enabled {
+            crate::triage_suggestions::disable_triage_batch(&tx, account)?;
+        }
         tx.commit()?;
         self.seal_private_files()
     }

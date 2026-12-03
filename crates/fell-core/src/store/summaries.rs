@@ -819,6 +819,15 @@ impl ListIndex {
     }
 }
 
+fn folder_membership(summary: &Summary, keys: &[String]) -> Option<(bool, i64)> {
+    summary
+        .folders
+        .iter()
+        .filter(|folder| keys.contains(&folder.key))
+        .map(|folder| (folder.unread, folder.date.unwrap_or(summary.last_date)))
+        .reduce(|(a, first), (b, second)| (a || b, first.max(second)))
+}
+
 impl<'a> ListReader<'a> {
     fn new(conn: &'a Connection, account_id: &'a AccountId, folder: &str) -> Result<Self> {
         Self::filtered(
@@ -854,12 +863,7 @@ impl<'a> ListReader<'a> {
                 continue;
             };
             let membership = match source {
-                ListSource::Folder(_) => summary
-                    .folders
-                    .iter()
-                    .filter(|membership| keys.contains(&membership.key))
-                    .map(|folder| (folder.unread, folder.date.unwrap_or(summary.last_date)))
-                    .reduce(|(a, first), (b, second)| (a || b, first.max(second))),
+                ListSource::Folder(_) => folder_membership(&summary, &keys),
                 ListSource::Label(label) => summary
                     .labels
                     .split('\u{1e}')
@@ -1229,6 +1233,115 @@ pub(super) fn thread_list(
             unread,
         })
     })
+}
+
+const HAS_TRIAGE_PROPOSAL: &str = "(status = 'pending' OR details IS NOT NULL)";
+
+fn has_triage_proposal(conn: &Connection, account: &str, thread: &ThreadId) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT 1 FROM current_triage_suggestions
+         WHERE account_id = ?1 AND thread_id = ?2 AND {HAS_TRIAGE_PROPOSAL}"
+        ))?
+        .exists(params![account, thread.as_str()])?)
+}
+
+/// Find untriaged unread threads using the same folder rows as the list.
+/// Read only their keys and check the dirty queue once in the caller's snapshot.
+pub(crate) fn untriaged_folder_threads(
+    conn: &Connection,
+    account: &AccountId,
+    folder: &str,
+    since: i64,
+    limit: usize,
+) -> Result<Vec<ThreadId>> {
+    let reader = ListReader::new(conn, account, folder)?;
+    let mut keys = Vec::new();
+    for thread in reader.queued {
+        if thread.unread
+            && thread.last_date_unix >= since
+            && !has_triage_proposal(conn, account.as_str(), &thread.thread_id)?
+        {
+            keys.push(ListKey::of(&thread));
+        }
+    }
+
+    let mut listed = conn.prepare_cached(&format!(
+        "SELECT tf.thread_id, tf.last_date
+         FROM thread_folders tf INDEXED BY idx_thread_folders_list
+         WHERE tf.account_id = ?1 AND tf.folder_key = ?2 AND tf.unread = 1
+           AND tf.last_date >= ?3 AND NOT EXISTS (
+               SELECT 1 FROM current_triage_suggestions
+               WHERE account_id = ?1 AND thread_id = tf.thread_id AND {HAS_TRIAGE_PROPOSAL}
+           )
+           AND (?4 = 0 OR NOT EXISTS (
+               SELECT 1 FROM thread_summary_dirty d
+               WHERE d.account_id = tf.account_id AND d.thread_id = tf.thread_id
+           ))
+         ORDER BY tf.last_date DESC, tf.thread_id LIMIT ?5"
+    ))?;
+    for folder_key in reader.keys {
+        let mut rows = listed.query(params![
+            account.as_str(),
+            folder_key,
+            since,
+            reader.any_queued,
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        ])?;
+        while let Some(row) = rows.next()? {
+            keys.push(ListKey {
+                thread_id: ThreadId(row.get(0)?),
+                date_unix: row.get(1)?,
+            });
+        }
+    }
+    keys.sort_unstable();
+    let mut seen = HashSet::new();
+    Ok(keys
+        .into_iter()
+        .map(|key| key.thread_id)
+        .filter(|thread| seen.insert(thread.clone()))
+        .take(limit)
+        .collect())
+}
+
+/// Recheck a selected thread against current mailbox state during reservation.
+pub(crate) fn untriaged_folder_thread(
+    conn: &Connection,
+    account: &AccountId,
+    folder: &str,
+    since: i64,
+    thread: &ThreadId,
+) -> Result<bool> {
+    let account = account.as_str();
+    if has_triage_proposal(conn, account, thread)? {
+        return Ok(false);
+    }
+    let keys = folder_query_names(folder)
+        .into_iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let dirty = conn
+        .prepare_cached(
+            "SELECT 1 FROM thread_summary_dirty WHERE account_id = ?1 AND thread_id = ?2",
+        )?
+        .exists(params![account, thread.as_str()])?;
+    if dirty {
+        return Ok(compute(conn, account, thread.as_str())?
+            .and_then(|summary| folder_membership(&summary, &keys))
+            .is_some_and(|(unread, date)| unread && date >= since));
+    }
+    let mut listed = conn.prepare_cached(
+        "SELECT 1 FROM thread_folders
+         WHERE account_id = ?1 AND thread_id = ?2 AND folder_key = ?3
+           AND unread = 1 AND last_date >= ?4",
+    )?;
+    for key in keys {
+        if listed.exists(params![account, thread.as_str(), key, since])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn label_page(

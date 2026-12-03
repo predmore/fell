@@ -63,6 +63,7 @@ pub use intents::PendingFlags;
 pub(crate) use summaries::folder_names as message_folder_names;
 pub(crate) use summaries::label_names;
 pub use summaries::{FolderPage, FolderSpan, ListFilter, ListKey, ListSource, ThreadList};
+pub(crate) use summaries::{untriaged_folder_thread, untriaged_folder_threads};
 pub use threads::{MergeCandidate, ThreadEditOutcome};
 
 #[derive(Clone, Debug, Default)]
