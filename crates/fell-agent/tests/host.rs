@@ -716,6 +716,10 @@ fn streams_turn_updates_and_sets_modes() {
                         draft_id: "draft\"-321".into(),
                         subject: "private subject".into(),
                     },
+                    ContextRef::AskThread {
+                        account: "account-123".into(),
+                        thread_id: "ask\"-789".into(),
+                    },
                 ],
             })
             .unwrap();
@@ -784,6 +788,10 @@ fn streams_turn_updates_and_sets_modes() {
         assert!(draft.contains("get_draft") && draft.contains("edit_draft"));
         assert!(draft.contains(r#""draft\"-321""#));
         assert!(!draft.contains("private account") && !draft.contains("private subject"));
+        let ask = prompt["prompt"][4]["text"].as_str().unwrap();
+        assert!(ask.contains("`get_thread_context`"));
+        assert!(ask.contains("`[m:<message_id>]`"));
+        assert!(ask.ends_with(r#"{"account":"account-123","thread_id":"ask\"-789"}"#));
         clean_exit(&mut host, &mut events);
     });
 }
