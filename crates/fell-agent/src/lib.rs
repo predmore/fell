@@ -112,6 +112,8 @@ pub struct Prompt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextRef {
+    /// The conversation attached to an Ask question.
+    AskThread { account: String, thread_id: String },
     Thread {
         account: String,
         thread_id: String,
