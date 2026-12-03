@@ -663,9 +663,13 @@ fn clean_text(text: &str, field: &str) -> Result<String> {
 /// Paragraphs in notes may retain line feeds.
 pub fn display_safe(text: &str, multiline: bool) -> String {
     text.chars()
-        .filter(|&ch| {
-            (multiline && ch == '\n')
-                || (!ch.is_control()
+        .filter(|&ch| display_safe_character(ch, multiline))
+        .collect()
+}
+
+pub(crate) fn display_safe_character(ch: char, multiline: bool) -> bool {
+    (multiline && ch == '\n')
+        || (!ch.is_control()
                     && ch.general_category() != GeneralCategory::Format
                     // Default_Ignorable_Code_Point ranges not covered by Format.
                     && !matches!(
@@ -682,8 +686,6 @@ pub fn display_safe(text: &str, multiline: bool) -> String {
                             | '\u{e0000}'..='\u{e0fff}'
                     )
                     && !matches!(ch, '\u{2028}' | '\u{2029}'))
-        })
-        .collect()
 }
 
 #[cfg(test)]
