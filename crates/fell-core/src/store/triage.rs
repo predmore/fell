@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::actions::{ActionKind, FOLDER_INBOX, ensure_action_schema, insert_local_action};
-use crate::{AccountId, Error, Result, Store, ThreadId};
+use crate::{AccountId, Error, LocalAction, Result, Store, ThreadId};
 
 /// Internal list keys, distinct from server folder names and absent from the folder picker.
 pub const SNOOZED: &str = "\x1fsnoozed";
@@ -109,36 +109,9 @@ impl Store {
     ) -> Result<(usize, Option<i64>)> {
         self.require_account(account)?;
         let tx = super::immediate_transaction(&self.conn)?;
-        ensure_action_schema(&tx)?;
-        let (kind, summary) = if until.is_some() {
-            (ActionKind::Snooze, "Snoozed")
-        } else {
-            (ActionKind::Unsnooze, "Unsnoozed")
-        };
-        let mut recorded = Vec::new();
-        for thread in threads {
-            let action = match until {
-                Some(until) => crate::agent::snooze_in(&tx, account, thread, until, "user"),
-                None => crate::agent::unsnooze_in(&tx, account, thread, "user"),
-            }?;
-            if let Some(action) = action {
-                recorded.push(action.id);
-            }
-        }
-        let action = if recorded.is_empty() {
-            None
-        } else {
-            let action = insert_local_action(&tx, account, kind, summary)?;
-            for id in &recorded {
-                tx.execute(
-                    "INSERT INTO local_snooze_actions VALUES (?1, ?2)",
-                    params![action.id, id],
-                )?;
-            }
-            Some(action.id)
-        };
+        let (count, action) = set_thread_snoozes_in(&tx, account, threads, until)?;
         tx.commit()?;
-        Ok((recorded.len(), action))
+        Ok((count, action.map(|action| action.id)))
     }
 
     /// Toggle the whole selection. A mixed selection is muted together.
@@ -411,6 +384,43 @@ fn inbox_for_wake(
              ) ORDER BY date_unix DESC, rowid DESC LIMIT 1",
             super::views::has_view_copy("m"),
         ))?.query_row(params![account, thread, inbox], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
+}
+
+pub(crate) fn set_thread_snoozes_in(
+    conn: &Connection,
+    account: &AccountId,
+    threads: &[ThreadId],
+    until: Option<i64>,
+) -> Result<(usize, Option<LocalAction>)> {
+    ensure_action_schema(conn)?;
+    let (kind, summary) = if until.is_some() {
+        (ActionKind::Snooze, "Snoozed")
+    } else {
+        (ActionKind::Unsnooze, "Unsnoozed")
+    };
+    let mut recorded = Vec::new();
+    for thread in threads {
+        let action = match until {
+            Some(until) => crate::agent::snooze_in(conn, account, thread, until, "user"),
+            None => crate::agent::unsnooze_in(conn, account, thread, "user"),
+        }?;
+        if let Some(action) = action {
+            recorded.push(action.id);
+        }
+    }
+    let action = if recorded.is_empty() {
+        None
+    } else {
+        let action = insert_local_action(conn, account, kind, summary)?;
+        for id in &recorded {
+            conn.execute(
+                "INSERT INTO local_snooze_actions VALUES (?1, ?2)",
+                params![action.id, id],
+            )?;
+        }
+        Some(action)
+    };
+    Ok((recorded.len(), action))
 }
 
 pub(crate) fn undo_snooze(

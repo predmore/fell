@@ -766,10 +766,17 @@ impl crate::Store {
             }
             result => result,
         };
-        if result? == UndoEffect::SnoozeChanged {
+        let restored = result? == UndoEffect::Restored;
+        if !restored {
             action.summary = SNOOZE_CHANGED_NOTICE.into();
-        } else if action.kind == "snooze" {
-            crate::notes::undo_snooze_acceptance(&tx, action.id)?;
+        }
+        if action.kind == "snooze" {
+            if restored {
+                crate::notes::undo_snooze_acceptance(&tx, action.id)?;
+            }
+            crate::triage_suggestions::undo_snooze_resolution(
+                &tx, account_id, action.id, restored,
+            )?;
         }
         tx.commit()?;
         self.seal_private_files()?;

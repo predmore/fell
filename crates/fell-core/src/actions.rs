@@ -945,7 +945,7 @@ impl Store {
             action.kind,
             ActionKind::AnnotateThread | ActionKind::AcceptSuggestion | ActionKind::DismissNote
         ) {
-            // The note and any linked snooze are restored below.
+            // Suggestion state and any linked note snooze are restored below.
         } else if matches!(action.kind, ActionKind::Snooze | ActionKind::Unsnooze) {
             (restored_threads, triage_notice) =
                 crate::store::triage::undo_snooze(&tx, account_id, action.id)?;
@@ -1026,10 +1026,17 @@ impl Store {
         // Undoing an annotation also closes its mirror in the agent log.
         let note =
             crate::notes::undo_local(&tx, account_id, action.id)?.map(|note| note.notice(&action));
+        let proposal = crate::triage_suggestions::undo_resolution(
+            &tx,
+            account_id,
+            action.id,
+            triage_notice.is_none(),
+        )?
+        .then_some("Triage suggestion restored");
         tx.commit()?;
         Ok((
             action,
-            note.map(str::to_owned).or(triage_notice),
+            note.or(proposal).map(str::to_owned).or(triage_notice),
             restored_threads,
         ))
     }
@@ -1477,6 +1484,7 @@ fn latest_open_action(
                    OR EXISTS (SELECT 1 FROM local_action_flags f WHERE f.action_id = a.id)
                    OR EXISTS (SELECT 1 FROM local_action_thread_members WHERE action_id = a.id)
                    OR EXISTS (SELECT 1 FROM local_thread_note_actions n WHERE n.action_id = a.id)
+                   OR EXISTS (SELECT 1 FROM triage_suggestion_resolutions t WHERE t.action_id = a.id)
                    OR EXISTS (SELECT 1 FROM local_mute_undo m WHERE m.action_id = a.id)
                    OR EXISTS (
                        SELECT 1 FROM local_snooze_actions s JOIN agent_actions agent

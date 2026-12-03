@@ -173,6 +173,8 @@ Triage classifications live in the mailbox store with the account, thread, and t
 
 The store captures the context, existing label names, and message-set hash in one read transaction. It saves a validated reply’s actions, plain-text explanation, and resolved message IDs alongside the classification. Review reads the newest current proposal while it is pending. Earlier classification-only rows still support search.
 
+Accepting one action resolves its proposal in the same transaction as the existing mail action. Undo restores a resolved proposal while its thread snapshot is current. Accepting a label checks the account’s current label set. Snoozing requires a future time.
+
 The filters `is:needs-reply`, `priority:urgent|normal|low`, and `category:people|work|finance|travel|orders|newsletters|notifications|other` use the newest current classification for each thread. They apply to keyword, hybrid, and MCP search. A thread with no current classification does not match these filters.
 
 ## Local actions
