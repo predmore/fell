@@ -127,6 +127,10 @@ impl Store {
         register_index(&tx, &target)?;
         let target_id = key_id(&tx, &target)?
             .ok_or_else(|| Error::Invalid("embedding index key is missing".into()))?;
+        tx.execute(
+            "DELETE FROM embedding_index_retirements WHERE index_id = ?1",
+            [target_id],
+        )?;
         let allowed_id = match authorized_active {
             Some(provider) => key_id(
                 &tx,

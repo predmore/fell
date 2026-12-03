@@ -38,6 +38,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::store::embedding_indexes::purge_retired_embedding_page;
 use crate::{Error, Result};
 
 mod keyed;
@@ -660,7 +661,11 @@ fn index_loop(path: &Path, stop: &Arc<AtomicBool>, pause: &AtomicBool, source: &
             return;
         }
         if !keyed::wants_local_model(&conn).unwrap_or(false) {
-            sleep_unless_stopped(IDLE_MIN, stop);
+            let delay = match purge_retired_embedding_page(&conn) {
+                Ok(true) => BATCH_YIELD,
+                _ => IDLE_MIN,
+            };
+            sleep_unless_stopped(delay, stop);
             continue;
         }
         match source.load() {
@@ -672,7 +677,7 @@ fn index_loop(path: &Path, stop: &Arc<AtomicBool>, pause: &AtomicBool, source: &
                     "Could not load the local embedding model; retrying",
                     retry_ms = retry.as_millis() as u64
                 );
-                sleep_unless_stopped(retry, stop);
+                retire_while_waiting_for_model(&conn, retry, stop);
                 retry = retry.saturating_mul(2).min(LOAD_RETRY_MAX);
             }
         }
@@ -713,11 +718,29 @@ fn index_batches(
                 Ok(IndexStep::Idle)
             }
         });
-    match (keyed_step, legacy_step) {
-        (Err(_), _) | (_, Err(_)) => AfterBatch::Retry,
-        (Ok(true), _) | (_, Ok(IndexStep::Wrote(_))) => AfterBatch::Progress,
+    let retired_step = if stop.load(Ordering::Relaxed) {
+        Ok(false)
+    } else {
+        purge_retired_embedding_page(conn)
+    };
+    match (keyed_step, legacy_step, retired_step) {
+        (Err(_), _, _) | (_, Err(_), _) | (_, _, Err(_)) => AfterBatch::Retry,
+        (Ok(true), _, _) | (_, Ok(IndexStep::Wrote(_)), _) | (_, _, Ok(true)) => {
+            AfterBatch::Progress
+        }
         _ => AfterBatch::Idle,
     }
+}
+
+fn retire_while_waiting_for_model(conn: &Connection, delay: Duration, stop: &AtomicBool) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < delay
+        && !stop.load(Ordering::Relaxed)
+        && matches!(purge_retired_embedding_page(conn), Ok(true))
+    {
+        sleep_unless_stopped(BATCH_YIELD, stop);
+    }
+    sleep_unless_stopped(delay.saturating_sub(started.elapsed()), stop);
 }
 
 fn wait_until_unpaused(stop: &AtomicBool, pause: &AtomicBool) -> bool {
@@ -2752,6 +2775,24 @@ mod tests {
             account: account.id,
             provider,
         };
+        let mut retired = key.clone();
+        retired.provider.revision = "previous".into();
+        store.register_embedding_index(&retired).unwrap();
+        let first_message = MessageId::new("m0@x");
+        assert!(
+            store
+                .replace_indexed_passages(
+                    &retired,
+                    &first_message,
+                    crate::EmbeddingInput {
+                        subject: "Subject",
+                        body: "pay invoice 0",
+                        hash: "previous"
+                    },
+                    &[model.embed("pay invoice 0").unwrap()],
+                )
+                .unwrap()
+        );
         store
             .select_embedding_index(&key.account, Some(&key.provider), None)
             .unwrap();
@@ -2774,6 +2815,12 @@ mod tests {
             vec![model.embed("an unindexed body").unwrap()]
         );
         assert_eq!(embedding_count(&store), 1);
+        wait_until(|| {
+            store
+                .indexed_passages(&retired, &first_message)
+                .unwrap()
+                .is_none()
+        });
         assert!(
             store
                 .indexed_passages(&key, &header_only.headers.message_id)
