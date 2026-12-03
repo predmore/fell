@@ -175,6 +175,8 @@ The store captures the context, existing label names, and message-set hash in on
 
 Accepting one action resolves its proposal in the same transaction as the existing mail action. Undo restores a resolved proposal while its thread snapshot is current. Accepting a label checks the account’s current label set. Snoozing requires a future time.
 
+For a triage Reply, the same transaction saves a normal reply draft whose parent is in the proposed thread. Undo restores the current proposal and keeps the draft and its edits. If opening the editor fails, Fell rolls back the new draft and its acceptance.
+
 The filters `is:needs-reply`, `priority:urgent|normal|low`, and `category:people|work|finance|travel|orders|newsletters|notifications|other` use the newest current classification for each thread. They apply to keyword, hybrid, and MCP search. A thread with no current classification does not match these filters.
 
 ## Local actions
