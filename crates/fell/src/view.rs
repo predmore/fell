@@ -12021,13 +12021,15 @@ impl ReaderColumns {
         let reading_prose = full.min(measure);
         let reading_wide = Self::reading_wide(window, split, measure);
         let card_progress = reflow.map_or(progress, |frame| frame.card);
-        let reading_left = |width: f32| motion::snap(((full - width) * 0.5).round(), scale);
-        let centered_inset = |to_width: f32| {
-            let left = motion::lerp(split_edge, reading_left(to_width), card_progress);
+        let center = |room: f32, width: f32| motion::snap(((room - width) * 0.5).round(), scale);
+        let centered_inset = |from: f32, to_width: f32| {
+            let left = motion::lerp(from, center(full, to_width), card_progress);
             (left - pane_left).max(0.0)
         };
-        let width = motion::lerp(split.min(measure), reading_prose, card_progress).min(available);
-        let inset = centered_inset(reading_prose).min((available - width).max(0.0));
+        let split_prose = split.min(measure);
+        let width = motion::lerp(split_prose, reading_prose, card_progress).min(available);
+        let inset = centered_inset(split_edge + center(split, split_prose), reading_prose)
+            .min((available - width).max(0.0));
         let card = ReaderColumn { width, inset };
         Self {
             header: card,
@@ -12035,7 +12037,7 @@ impl ReaderColumns {
             card,
             wide: ReaderColumn {
                 width: reading_wide,
-                inset: centered_inset(reading_wide),
+                inset: centered_inset(split_edge, reading_wide),
             },
             split_width: split,
             measure,
@@ -12113,6 +12115,7 @@ impl ReaderColumns {
                 (columns.card_right(), columns.pane_right),
                 fill,
             )
+            .center_wide()
         };
         match self.reflow {
             Some(frame) => crate::render::BlockColumns::reflow(
@@ -12901,8 +12904,8 @@ fn conversation(
     });
     let render_title = |title: &str, selectable: bool| {
         let title_width = columns.reflow.map_or(f32::INFINITY, |_| {
-            let style = conversation_line_style(window, theme, px(theme.ui_px + 11.0));
-            line_px_with_style(window, &style, title, FontWeight::BOLD).ceil() + 4.0
+            let style = conversation_line_style(window, theme, px(theme.ui_px + 5.0));
+            line_px_with_style(window, &style, title, FontWeight::SEMIBOLD).ceil() + 4.0
         });
         columns.flow(
             |columns| ReaderColumn {
@@ -12938,7 +12941,7 @@ fn conversation(
     .then(|| keymap::binding_text(&session.keymap, Action::SplitThread))
     .filter(|key| !key.is_empty())
     .map(|key| format!(" · {key}"));
-    let mut draw_message = |slot, message: &ConvMessage, cursor, live: Live| {
+    let mut draw_message = |slot, message: &ConvMessage, cursor, separator, live: Live| {
         let marker = message.grouping_marker();
         let previous = regroup.and_then(|frame| {
             frame
@@ -12953,14 +12956,13 @@ fn conversation(
             hint: split_hint.as_deref(),
             hint_alpha: cursor,
         };
-        if message.expanded {
-            let fill = expanded_card_fill(theme, cursor);
+        let block = if message.expanded {
             expanded_message(
                 theme,
                 session,
                 message,
                 slot,
-                (cursor, fill, marker),
+                (cursor, marker),
                 columns,
                 live,
                 frame,
@@ -12982,6 +12984,24 @@ fn conversation(
                 window,
                 cx,
             )
+        };
+        if separator > 0. {
+            div()
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(columns.card.inset + MESSAGE_PAD_PX))
+                        .w(px(columns.card.width))
+                        .h(px(1.))
+                        .opacity(separator)
+                        .bg(rgb(theme.border)),
+                )
+                .child(block)
+                .into_any_element()
+        } else {
+            block
         }
     };
     let cards = frame
@@ -12993,7 +13013,7 @@ fn conversation(
             let cards = frame.departing.get(&index)?;
             let opacity = 1. - (1.6 * frame.progress).min(1.);
             let height: f32 = cards.iter().map(|card| card.height).sum();
-            Some(
+            Some((
                 div()
                     .id(gpui::ElementId::named_usize("regroup-departures", index))
                     .h(px(height * (1. - frame.progress)))
@@ -13008,18 +13028,25 @@ fn conversation(
                                     (ElementId::named_usize("regroup-message", index), index),
                                     &card.message,
                                     0.,
+                                    if card.index == 0 { 0. } else { 1. },
                                     Live(false),
                                 )
                             }))
                     })),
-            )
+                opacity,
+            ))
         });
         if let Some(message) = shown.get(index) {
             let focused = !frame.hide_message_cursor && message_cursor == index;
             let cursor = if focused { focus } else { 0. };
             // Retain link focus when regrouping shifts the card's position.
             let id = ElementId::from((ElementId::from("message"), message.id.clone()));
-            let block = draw_message((id, index), message, cursor, live);
+            let separator = if index == 0 {
+                closing.as_ref().map_or(0., |(_, opacity)| *opacity)
+            } else {
+                1.
+            };
+            let block = draw_message((id, index), message, cursor, separator, live);
             let block = if index == 0 {
                 div()
                     .pt(px(CONVERSATION_TOP_PX))
@@ -13078,12 +13105,12 @@ fn conversation(
                 Some(probes) => probes.wrap(index, block),
                 None => block,
             };
-            messages.push(if let Some(closing) = closing {
+            messages.push(if let Some((closing, _)) = closing {
                 div().child(closing).child(block).into_any_element()
             } else {
                 block
             });
-        } else if let Some(closing) = closing {
+        } else if let Some((closing, _)) = closing {
             messages.push(closing.into_any_element());
         }
     }
@@ -13095,13 +13122,11 @@ fn conversation(
         .when(!subject.is_empty(), |pane| {
             pane.child(
                 div()
-                    .pt(px(22.))
-                    .pb(px(14.))
-                    .text_size(px(theme.ui_px + 11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .line_height(px(theme.ui_px + 16.0))
-                    .border_b(px(1.))
-                    .border_color(rgb(theme.border))
+                    .pt(px(20.))
+                    .pb(px(10.))
+                    .text_size(px(theme.ui_px + 5.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(px(theme.ui_px + 10.0))
                     .child(
                         div()
                             .relative()
@@ -13233,7 +13258,7 @@ fn conversation(
                         .overflow_hidden()
                         .flex()
                         .flex_col()
-                        .child(opening_reader_card(theme, columns, focus, opening))
+                        .child(opening_reader_placeholder(theme, columns, opening))
                         .child(body)
                         .into_any_element()
                 } else {
@@ -13289,14 +13314,12 @@ fn conversation(
         })
 }
 
-/// Reserve the first card's space until we have its real headers and body.
-fn opening_reader_card(
+/// Place the delayed loading status where the first message will appear.
+fn opening_reader_placeholder(
     theme: &Theme,
     columns: ReaderColumns,
-    focus: f32,
     opening: OpeningCard,
 ) -> gpui::Div {
-    let fill = expanded_card_fill(theme, focus);
     let alpha = if opening.pending {
         1.
     } else {
@@ -13308,19 +13331,13 @@ fn opening_reader_card(
         .left(px(CONVERSATION_PAD_PX + columns.card.inset))
         .w(px(columns.card.width + 2. * MESSAGE_PAD_PX))
         .h(px(20. + 3. * fell_render::reader_line_height(theme.ui_px)))
-        .rounded_md()
-        .bg(rgb(fill))
         .opacity(alpha)
-        .when(focus > 0., |card| {
-            card.border_1()
-                .border_color(rgb(motion::mix(fill, theme.accent, focus)))
-        })
         .when(opening.notice > 0., |card| {
             card.child(
                 div()
                     .absolute()
                     .top(px(14. + fell_render::reader_line_height(theme.ui_px)))
-                    .right(px(MESSAGE_PAD_PX))
+                    .left(px(MESSAGE_PAD_PX))
                     .text_color(rgb(theme.dimmed))
                     .text_size(px(theme.ui_px - 1.))
                     .opacity(opening.notice)
@@ -13347,12 +13364,15 @@ fn copy_button_colors(theme: &Theme) -> crate::render::CopyColors {
     }
 }
 
-fn expanded_card_fill(theme: &Theme, focus: f32) -> u32 {
-    motion::mix(
-        theme.background,
-        theme.surface,
-        motion::lerp(0.4, 1.0, focus),
-    )
+fn message_cursor_mark(theme: &Theme, cursor: f32, inset: f32, top: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(inset))
+        .top(px(top))
+        .w(px(2.))
+        .h(px(16.))
+        .bg(rgb(theme.accent))
+        .opacity(cursor)
 }
 
 enum BodyLanding {
@@ -13544,7 +13564,7 @@ fn collapsed_message(
 ) -> gpui::AnyElement {
     let now = now_unix();
     let mut date = present::relative_date(now, message.date_unix);
-    let dimmed = motion::mix(theme.dimmed, theme.on_selection, cursor);
+    let dimmed = theme.dimmed;
     let (body, outgoing) = frame.body_labels(message);
     let missing = (message.body_state == fell_core::BodyState::TooLarge)
         .then(|| present::missing_body_line(message.body_state, frame.syncing))
@@ -13632,14 +13652,11 @@ fn collapsed_message(
         .w(px(dates.width + 2.0 * MESSAGE_PAD_PX))
         .min_w(px(0.))
         .px(px(MESSAGE_PAD_PX))
+        .relative()
         .overflow_hidden()
-        .rounded_md()
-        .bg(rgb(motion::mix(theme.background, theme.selection, cursor)))
-        .text_color(rgb(motion::mix(
-            theme.foreground,
-            theme.on_selection,
-            cursor,
-        )))
+        .when(cursor > 0., |row| {
+            row.child(message_cursor_mark(theme, cursor, 0., 12.))
+        })
         .when(live.0, |row| {
             row.on_mouse_down(
                 MouseButton::Left,
@@ -14205,7 +14222,7 @@ fn expanded_message(
     session: &Session,
     message: &ConvMessage,
     (id, index): (ElementId, usize),
-    (cursor, fill, marker): (f32, u32, GroupingMarker<'_>),
+    (cursor, marker): (f32, GroupingMarker<'_>),
     columns: ReaderColumns,
     live: Live,
     frame: &ConvFrame,
@@ -14226,26 +14243,16 @@ fn expanded_message(
         && session.search.is_none()
         && session.list_label.is_none();
     let dim = theme.dimmed;
+    let fill = theme.background;
     let card = div()
         .id(id)
         .px(px(MESSAGE_PAD_PX))
         .py(px(10.))
         .mb(px(MESSAGE_GAP_PX))
         .relative()
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(columns.card.inset))
-                .w(px(columns.card.width + 2.0 * MESSAGE_PAD_PX))
-                .rounded_md()
-                .bg(rgb(fill))
-                .when(cursor > 0., |card| {
-                    card.border_1()
-                        .border_color(rgb(motion::mix(fill, theme.accent, cursor)))
-                }),
-        )
+        .when(cursor > 0., |message| {
+            message.child(message_cursor_mark(theme, cursor, columns.card.inset, 12.))
+        })
         .when(live.0, |card| {
             card.on_mouse_down(
                 MouseButton::Left,
@@ -24676,19 +24683,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unfocused_expanded_card_keeps_its_resting_fill() {
-        for theme in crate::theme::every_test_theme() {
-            let resting = motion::mix(theme.background, theme.surface, 0.4);
-            assert_eq!(super::expanded_card_fill(&theme, 0.0), resting);
-            assert_eq!(super::expanded_card_fill(&theme, 1.0), theme.surface);
-            assert_eq!(
-                super::expanded_card_fill(&theme, 0.5),
-                motion::mix(theme.background, theme.surface, 0.7)
-            );
-        }
-    }
-
-    #[test]
     fn expanded_header_gives_the_sender_first_use_of_room_after_the_date() {
         let fields = [900.0, 135.0, 35.0, 30.0];
         assert_eq!(expanded_header_widths(1_200.0, fields), fields);
@@ -25110,13 +25104,14 @@ mod tests {
     }
 
     #[test]
-    fn split_cards_and_headers_scale_with_the_ui_font() {
+    fn split_reader_centers_the_prose_and_header_at_the_themed_measure() {
         for ui_px in [15.0, 18.0, 20.0] {
             let split = ReaderColumns::new(1500.0, 430.0, false, 0.0, 1.0, ui_px, None);
             assert_eq!(split.card.width, ui_px * 40.0);
             assert_eq!(split.header.width, split.card.width);
             assert_eq!(split.prose.width, split.card.width);
             assert!(split.wide.width > split.card.width);
+            assert!((split.prose.inset - (split.wide.width - split.prose.width) / 2.).abs() <= 0.5);
         }
     }
 

@@ -355,6 +355,7 @@ struct ReaderTable {
     reading_wide: f32,
     table_measure: f32,
     progress: f32,
+    center_wide: bool,
     fill: u32,
     card_right: f32,
     pane_right: f32,
@@ -392,6 +393,7 @@ impl BlockColumn<'_> {
                 reading_wide,
                 table_measure: wide.min(measure),
                 progress,
+                center_wide: false,
                 fill,
                 card_right,
                 pane_right,
@@ -403,6 +405,13 @@ impl BlockColumn<'_> {
             in_table_cell: false,
             select: TextCtx::default(),
         }
+    }
+
+    pub(crate) fn center_wide(mut self) -> Self {
+        if let Some(reader) = &mut self.reader {
+            reader.center_wide = true;
+        }
+        self
     }
 
     fn without_images(self) -> BlockColumn<'static> {
@@ -482,6 +491,15 @@ impl BlockColumn<'_> {
         }
     }
 
+    fn wide_block_inset(self, width: f32, reader: ReaderTable) -> f32 {
+        let center = if reader.center_wide {
+            (self.width - width).max(0.0) * 0.5
+        } else {
+            0.0
+        };
+        fit_wide_inset(self.wide_inset + center, width, reader.pane_right)
+    }
+
     /// Indent the prose under the rule. Wide children stay in their column.
     fn history(self, indent: f32, rule: f32, rtl: bool) -> (Self, Option<f32>) {
         let edge = self.prose.map(|(width, inset)| {
@@ -525,14 +543,19 @@ impl BlockColumn<'_> {
         // at which a table is allowed to extend outside the card.
         let fits_near_prose = prose_grid && width - reader.measure <= TABLE_CELL_PAD_PX;
         if width > reader.measure && !fits_near_prose && table_columns_fit(widths, width) {
-            let reading_width = intrinsic.min(reader.reading_wide);
-            TableLayout {
-                width,
-                inset: fit_wide_inset(
+            let inset = if reader.center_wide {
+                self.wide_block_inset(width, reader)
+            } else {
+                let reading_width = intrinsic.min(reader.reading_wide);
+                fit_wide_inset(
                     self.wide_inset + (reader.reading_wide - reading_width) * 0.5 * reader.progress,
                     width,
                     reader.pane_right,
-                ),
+                )
+            };
+            TableLayout {
+                width,
+                inset,
                 right: reader.pane_right,
                 grid: true,
             }
@@ -4258,7 +4281,7 @@ fn image_el(
         let frame = match layout.reader {
             Some(reader) => crate::view::disclosure::clip_column(
                 if wide {
-                    fit_wide_inset(inset, shown_width, reader.pane_right)
+                    layout.wide_block_inset(shown_width, reader)
                 } else {
                     inset
                 },
@@ -4551,7 +4574,11 @@ fn remote_image_el(
     }
     match layout.reader {
         Some(reader) => crate::view::disclosure::clip_column(
-            inset,
+            if wide && reader.center_wide {
+                layout.wide_block_inset(drawn_width, reader)
+            } else {
+                inset
+            },
             drawn_width,
             if wide {
                 reader.pane_right
@@ -5439,6 +5466,18 @@ mod decode_tests {
         };
         assert!(super::table_columns_fit(&widths_for(2), 250.));
         assert!(!super::table_columns_fit(&widths_for(4), 250.));
+    }
+
+    #[test]
+    fn a_wide_grid_and_image_center_in_the_split_reader() {
+        use super::BlockColumn;
+
+        let layout =
+            BlockColumn::reading((800., 0.), (600., 100., 600.), (1040., 0.), (700., 800.), 0)
+                .center_wide();
+        let table = layout.table(700., &[]);
+        assert_eq!((table.inset, table.width), (50., 700.));
+        assert_eq!(layout.wide_block_inset(700., layout.reader.unwrap()), 50.);
     }
 
     #[test]

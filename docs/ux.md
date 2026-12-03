@@ -49,7 +49,7 @@ Decided with Jon on 2026-11-16. This is the bar the UX judges score against (eve
 - Density (Settings › Appearance, `Space t d`) is Compact, Comfortable (the default) or Spacious. It changes only row height and the space around the two lines, never the text. Rows resize over a short slide while the selected row stays where it is on screen; a list scrolled to the top stays at the top while the selection still fits, so cycling never leaves it scrolled.
 
 ## Conversation view
-- Prose wraps at 40 em of the current Omarchy UI font size, about 75 characters per line. The message card and header use that measure with 8 px padding on each side. Code blocks, wide images and tables with fitting columns can use the wider reader space when they need it.
+- Prose and headers share an unframed column centered in the reader. Prose wraps at 40 em of the current Omarchy UI font size, about 75 characters per line. A quiet rule separates messages, and a short accent marks the focused message. Code blocks, wide images and tables with fitting columns can use the wider reader space when they need it.
 - A dimmed “joined by subject” marker appears on replies whose subject and participants supplied the link. Help explains the marker. `Space c s` splits at the focused message and takes its replies along. `Space c m` opens a conversation picker for the current thread or the `x` or `V` selection. `u` undoes either edit.
 - Messages stacked oldest to newest; read messages collapsed to one line (sender, snippet, date), unread and the latest expanded.
 - Quoted history and signatures collapsed by default with a key to expand. CSS-hidden newsletter preheaders stay out of the styled reader and reply and forward quotes.
