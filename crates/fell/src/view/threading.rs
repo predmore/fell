@@ -45,6 +45,7 @@ pub(super) struct RegroupFrame {
 pub(super) struct DepartingMessage {
     pub message: ConvMessage,
     pub height: f32,
+    pub index: usize,
 }
 
 impl RegroupMotion {
@@ -389,6 +390,7 @@ impl Inbox {
                         .push(DepartingMessage {
                             message: old.clone(),
                             height: f32::from(bounds.size.height) + gap,
+                            index,
                         });
                 }
             }

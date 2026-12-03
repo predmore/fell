@@ -12116,6 +12116,7 @@ impl ReaderColumns {
                 (columns.card_right(), columns.pane_right),
                 fill,
             )
+            .center_wide()
         };
         match self.reflow {
             Some(frame) => crate::render::BlockColumns::reflow(
@@ -12941,8 +12942,7 @@ fn conversation(
     .then(|| keymap::binding_text(&session.keymap, Action::SplitThread))
     .filter(|key| !key.is_empty())
     .map(|key| format!(" · {key}"));
-    let mut draw_message = |slot: (ElementId, usize), message: &ConvMessage, cursor, live: Live| {
-        let separated = slot.1 > 0;
+    let mut draw_message = |slot, message: &ConvMessage, cursor, separator, live: Live| {
         let marker = message.grouping_marker();
         let previous = regroup.and_then(|frame| {
             frame
@@ -12986,7 +12986,7 @@ fn conversation(
                 cx,
             )
         };
-        if separated {
+        if separator > 0. {
             div()
                 .relative()
                 .child(
@@ -12996,6 +12996,7 @@ fn conversation(
                         .left(px(columns.card.inset + MESSAGE_PAD_PX))
                         .w(px(columns.card.width))
                         .h(px(1.))
+                        .opacity(separator)
                         .bg(rgb(theme.border)),
                 )
                 .child(block)
@@ -13013,7 +13014,7 @@ fn conversation(
             let cards = frame.departing.get(&index)?;
             let opacity = 1. - (1.6 * frame.progress).min(1.);
             let height: f32 = cards.iter().map(|card| card.height).sum();
-            Some(
+            Some((
                 div()
                     .id(gpui::ElementId::named_usize("regroup-departures", index))
                     .h(px(height * (1. - frame.progress)))
@@ -13028,18 +13029,25 @@ fn conversation(
                                     (ElementId::named_usize("regroup-message", index), index),
                                     &card.message,
                                     0.,
+                                    if card.index == 0 { 0. } else { 1. },
                                     Live(false),
                                 )
                             }))
                     })),
-            )
+                opacity,
+            ))
         });
         if let Some(message) = shown.get(index) {
             let focused = !frame.hide_message_cursor && message_cursor == index;
             let cursor = if focused { focus } else { 0. };
             // Retain link focus when regrouping shifts the card's position.
             let id = ElementId::from((ElementId::from("message"), message.id.clone()));
-            let block = draw_message((id, index), message, cursor, live);
+            let separator = if index == 0 {
+                closing.as_ref().map_or(0., |(_, opacity)| *opacity)
+            } else {
+                1.
+            };
+            let block = draw_message((id, index), message, cursor, separator, live);
             let block = if index == 0 {
                 div()
                     .pt(px(CONVERSATION_TOP_PX))
@@ -13098,12 +13106,12 @@ fn conversation(
                 Some(probes) => probes.wrap(index, block),
                 None => block,
             };
-            messages.push(if let Some(closing) = closing {
+            messages.push(if let Some((closing, _)) = closing {
                 div().child(closing).child(block).into_any_element()
             } else {
                 block
             });
-        } else if let Some(closing) = closing {
+        } else if let Some((closing, _)) = closing {
             messages.push(closing.into_any_element());
         }
     }
