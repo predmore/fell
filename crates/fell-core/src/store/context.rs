@@ -113,6 +113,25 @@ impl AiContext {
         self.items.iter().map(|item| item.text.len()).sum()
     }
 
+    /// Neutralize selected bodies and enforce their byte budget again, since
+    /// breaking instruction markers can expand the text.
+    pub fn neutralize_bodies(&mut self, budget_tokens: usize) {
+        let mut remaining = budget_tokens;
+        for item in self
+            .items
+            .iter_mut()
+            .filter(|item| item.body_state == BodyState::Stored)
+        {
+            let mut text = crate::untrusted_mail::neutralize(&item.text);
+            let clipped = text.len() > remaining;
+            text.truncate(text.floor_char_boundary(remaining));
+            remaining -= text.len();
+            self.omitted.truncated += usize::from(clipped && !item.truncated);
+            item.truncated |= clipped;
+            item.text = text;
+        }
+    }
+
     /// Includes omissions so a newly synced message can invalidate cached
     /// summaries even when the message itself falls outside the budget.
     pub fn content_hash(&self) -> [u8; 32] {
@@ -152,6 +171,19 @@ impl AiContext {
     }
 }
 
+/// Encode a context hash for the scoped MCP launch arguments.
+pub fn format_context_hash(hash: [u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    hash.into_iter()
+        .flat_map(|byte| {
+            [
+                HEX[(byte >> 4) as usize] as char,
+                HEX[(byte & 15) as usize] as char,
+            ]
+        })
+        .collect()
+}
+
 pub struct ContextBuilder<'a> {
     store: &'a Store,
 }
@@ -170,6 +202,14 @@ impl<'a> ContextBuilder<'a> {
         options: ContextOptions,
     ) -> Result<AiContext> {
         self.build_context(account, thread, options, None)
+    }
+
+    /// Build and budget the exact text a summary task receives through MCP.
+    pub fn build_for_summary(&self, account: &AccountId, thread: &ThreadId) -> Result<AiContext> {
+        let options = ContextOptions::default();
+        let mut context = self.build(account, thread, options)?;
+        context.neutralize_bodies(options.budget_tokens);
+        Ok(context)
     }
 
     /// Read the reply target first, then other messages from the same thread.

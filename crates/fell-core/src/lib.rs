@@ -36,6 +36,7 @@ pub mod test_support;
 pub mod thread_summary;
 pub mod threading;
 pub mod triage_suggestions;
+pub mod untrusted_mail;
 
 /// The largest message source sync downloads. A larger message keeps its
 /// headers and is marked [`BodyState::TooLarge`].

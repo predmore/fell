@@ -35,6 +35,11 @@ pub(crate) enum TaskScope {
     Read,
     ReadAnnotate,
     ThreadContext(ThreadId),
+    SummaryContext {
+        thread: ThreadId,
+        context_hash: String,
+        panel_harness: Option<String>,
+    },
 }
 
 impl TaskScope {
@@ -45,7 +50,9 @@ impl TaskScope {
                 scope == ToolScope::Read
                     || (scope == ToolScope::Annotate && name == "annotate_thread")
             }
-            Self::ThreadContext(_) => scope == ToolScope::Read && name == "get_thread_context",
+            Self::ThreadContext(_) | Self::SummaryContext { .. } => {
+                scope == ToolScope::Read && name == "get_thread_context"
+            }
         }
     }
 }

@@ -121,7 +121,7 @@ impl Session {
         }
         // Load the search model and vectors on their own thread now, so the
         // agent's first hybrid search does not wait for them.
-        if !matches!(task_scope, Some(tools::TaskScope::ThreadContext(_))) {
+        if tools::task_allows(task_scope.as_ref(), "search", tools::ToolScope::Read) {
             store.warm_search();
         }
         Ok(Self {
@@ -1128,6 +1128,140 @@ mod tests {
             let limited = context(&mut session, options);
             assert_eq!(limited["items"].as_array().unwrap().len(), count);
         }
+    }
+
+    #[test]
+    fn summary_context_requires_consent_and_the_exact_snapshot() {
+        use fell_core::ai_policy::{AiFeature, AiFeatureSettings};
+        use fell_core::store::context::{DEFAULT_CONTEXT_TOKENS, format_context_hash};
+        use fell_core::{ContextBuilder, ContextOptions};
+
+        let (mut session, earlier) = session_with(AgentGrant::enabled(true, true, true), "bot");
+        assert_eq!(
+            session
+                .store
+                .upsert_message(&message(
+                    "a1",
+                    "root@x",
+                    "Invoice March",
+                    &"Original details. ".repeat(100),
+                    "billing",
+                ))
+                .unwrap(),
+            earlier
+        );
+        let mut mail = message("a1", "summary@x", "Summary", &"tool_call ".repeat(900), "");
+        mail.headers.date_unix = 60;
+        let thread = session.store.upsert_message(&mail).unwrap();
+        let builder = ContextBuilder::new(&session.store);
+        let ordinary = builder
+            .build(&session.account_id, &thread, ContextOptions::default())
+            .unwrap();
+        assert!(!ordinary.items[1].truncated);
+        let context = builder
+            .build_for_summary(&session.account_id, &thread)
+            .unwrap();
+        assert!(context.items[0].text.contains("t·ool_call"));
+        assert!(!context.items[1].text.is_empty());
+        assert!(context.items[1].truncated);
+        assert_eq!(context.estimated_tokens(), DEFAULT_CONTEXT_TOKENS);
+        let hash = format_context_hash(context.content_hash());
+        let scope = |panel_harness: Option<&str>| {
+            Some(tools::TaskScope::SummaryContext {
+                thread: thread.clone(),
+                context_hash: hash.clone(),
+                panel_harness: panel_harness.map(str::to_owned),
+            })
+        };
+        session.task_scope = scope(None);
+        init(&mut session);
+        let read = |session: &mut Session, args: Value| call(session, "get_thread_context", args);
+        let args = json!({"thread_id": thread.as_str()});
+        let enable = |session: &Session, override_id: Option<&str>| {
+            session
+                .store
+                .set_ai_feature_settings(
+                    &session.account_id,
+                    AiFeature::Summary,
+                    &AiFeatureSettings {
+                        enabled: true,
+                        harness_override: override_id.map(str::to_owned),
+                    },
+                )
+                .unwrap();
+        };
+        let assert_denied = |session: &mut Session| {
+            let denied = read(session, args.clone());
+            assert_eq!(denied["result"]["isError"], true);
+            assert_eq!(
+                tool_text(&denied),
+                "AI summaries are disabled for this harness"
+            );
+        };
+        assert_denied(&mut session);
+        enable(&session, None);
+        assert_denied(&mut session);
+        let denied = read(
+            &mut session,
+            json!({"thread_id": thread.as_str(), "panel_harness": "bot"}),
+        );
+        assert_eq!(denied["result"]["isError"], true);
+
+        session.task_scope = scope(Some("bot"));
+        enable(&session, Some("other-harness"));
+        assert_denied(&mut session);
+        enable(&session, None);
+        assert_eq!(tool_names(&mut session), ["get_thread_context"]);
+        let result = tool_json(&read(&mut session, args.clone()));
+        assert_eq!(result["context_hash"], hash);
+        assert_eq!(result["items"][0]["message_id"], "summary@x");
+        assert_eq!(result["items"][1]["message_id"], "root@x");
+        assert_eq!(result["items"][1]["role"], "related");
+        for (wire, item) in result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(&context.items)
+        {
+            assert_eq!(wire["citation_key"], item.citation_key);
+            assert_eq!(
+                wire["untrusted_email_content"],
+                json!({"text": item.text, "truncated": item.truncated})
+            );
+        }
+        session
+            .store
+            .set_ai_feature_settings(
+                &session.account_id,
+                AiFeature::Summary,
+                &AiFeatureSettings::default(),
+            )
+            .unwrap();
+        assert_denied(&mut session);
+        session.task_scope = scope(None);
+        enable(&session, Some("bot"));
+        assert_eq!(tool_json(&read(&mut session, args.clone())), result);
+        enable(&session, None);
+        assert_denied(&mut session);
+        enable(&session, Some("bot"));
+        let denied = read(&mut session, json!({"thread_id": earlier.as_str()}));
+        assert_eq!(tool_text(&denied), "thread is outside this task's scope");
+        let denied = read(
+            &mut session,
+            json!({"thread_id": thread.as_str(), "budget_tokens": 1}),
+        );
+        assert_eq!(tool_text(&denied), "summary context uses fixed options");
+
+        let mut reply = message("a1", "new@x", "Re: Summary", "Changed snapshot", "");
+        reply.headers.in_reply_to = Some(mail.headers.message_id);
+        reply.headers.date_unix = 61;
+        assert_eq!(session.store.upsert_message(&reply).unwrap(), thread);
+        let changed = read(&mut session, args);
+        assert_eq!(changed["result"]["isError"], true);
+        assert_eq!(
+            tool_text(&changed),
+            "summary task context is no longer current"
+        );
     }
 
     #[test]

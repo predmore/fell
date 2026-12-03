@@ -1,4 +1,7 @@
-use fell_core::store::context::{MAX_CONTEXT_TOKENS, MAX_RELATED_CONTEXT_ITEMS};
+use fell_core::ai_policy::AiFeature;
+use fell_core::store::context::{
+    MAX_CONTEXT_TOKENS, MAX_RELATED_CONTEXT_ITEMS, format_context_hash,
+};
 use fell_core::{
     BodyState, ContextBuilder, ContextItem, ContextOptions, ContextRole, MessageId, ThreadId,
 };
@@ -6,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     MAX_TOOL_TEXT_BYTES, Session, TaskScope, Tool, ToolScope, object_schema, optional_bool,
-    optional_i64, optional_string, prop, require_string, store_error, untrusted,
+    optional_i64, optional_string, prop, require_string, store_error,
 };
 
 pub(super) fn tool() -> Tool {
@@ -57,7 +60,16 @@ pub(super) fn tool() -> Tool {
 pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
     let requested = require_string(args, "thread_id")?;
     let mut options = ContextOptions::default();
-    let thread = if let Some(TaskScope::ThreadContext(thread)) = &session.task_scope {
+    let (pinned_thread, summary) = match &session.task_scope {
+        Some(TaskScope::ThreadContext(thread)) => (Some(thread), None),
+        Some(TaskScope::SummaryContext {
+            thread,
+            context_hash,
+            panel_harness,
+        }) => (Some(thread), Some((context_hash, panel_harness.as_deref()))),
+        _ => (None, None),
+    };
+    let thread = if let Some(thread) = pinned_thread {
         if requested != thread.as_str() && session.resolve_id(&requested) != thread.as_str() {
             return Err("thread is outside this task's scope".into());
         }
@@ -65,6 +77,29 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
     } else {
         ThreadId(session.resolve_id(&requested))
     };
+    if let Some((_, panel_harness)) = summary {
+        if [
+            "reply_to",
+            "budget_tokens",
+            "include_related",
+            "related_limit",
+        ]
+        .iter()
+        .any(|key| args.get(key).is_some_and(|value| !value.is_null()))
+        {
+            return Err("summary context uses fixed options".into());
+        }
+        let settings = session
+            .store
+            .ai_feature_settings(&session.account_id, AiFeature::Summary)
+            .map_err(store_error)?;
+        if !settings.enabled
+            || settings.harness_override.as_deref().or(panel_harness)
+                != Some(session.agent_id.as_str())
+        {
+            return Err("AI summaries are disabled for this harness".into());
+        }
+    }
     let reply_to = optional_string(args, "reply_to")?.map(|id| MessageId(session.resolve_id(&id)));
     if let Some(budget) = optional_i64(args, "budget_tokens")? {
         if budget <= 0 {
@@ -89,24 +124,32 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
         options.include_related = false;
     }
 
+    let summary_hash = summary.map(|(hash, _)| hash);
     let builder = ContextBuilder::new(&session.store);
-    let context = match &reply_to {
-        Some(target) => {
+    let mut context = match (&reply_to, summary_hash) {
+        (_, Some(_)) => builder.build_for_summary(&session.account_id, &thread),
+        (Some(target), None) => {
             builder.build_for_reply(&session.account_id, &thread, target, options.budget_tokens)
         }
-        None => builder.build(&session.account_id, &thread, options),
+        (None, None) => builder.build(&session.account_id, &thread, options),
     }
     .map_err(store_error)?;
+    if let Some(expected) = summary_hash {
+        if format_context_hash(context.content_hash()) != *expected {
+            return Err("summary task context is no longer current".into());
+        }
+    } else {
+        context.neutralize_bodies(options.budget_tokens);
+    }
     let thread_id = session.show_id(thread.as_str());
     let mut omitted = context.omitted;
-    let mut remaining = options.budget_tokens;
     let mut items: Vec<_> = context
         .items
         .iter()
-        .map(|item| item_json(session, item, &mut remaining))
+        .map(|item| item_json(session, item))
         .collect();
     loop {
-        let body = json!({
+        let mut body = json!({
             "thread_id": thread_id,
             "budget_tokens": options.budget_tokens,
             "items": items,
@@ -118,12 +161,15 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
                     .count(),
             },
         });
+        if let Some(hash) = summary_hash {
+            body["context_hash"] = json!(hash);
+        }
         if body.to_string().len() <= MAX_TOOL_TEXT_BYTES {
             return Ok(body);
         }
         // Preserve priority order even when JSON escaping or unusually long
         // ids take the serialized result over the wire cap.
-        if items.len() <= usize::from(reply_to.is_some()) {
+        if summary_hash.is_some() || items.len() <= usize::from(reply_to.is_some()) {
             return Err("thread context exceeds the tool response limit".into());
         }
         items.pop();
@@ -135,14 +181,9 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
     }
 }
 
-fn item_json(session: &Session, item: &ContextItem, remaining: &mut usize) -> Value {
-    let content = (item.body_state == BodyState::Stored).then(|| {
-        let mut text = untrusted::neutralize(&item.text);
-        let clipped = text.len() > *remaining;
-        text.truncate(text.floor_char_boundary(*remaining));
-        *remaining -= text.len();
-        json!({ "text": text, "truncated": item.truncated || clipped })
-    });
+fn item_json(session: &Session, item: &ContextItem) -> Value {
+    let content = (item.body_state == BodyState::Stored)
+        .then(|| json!({ "text": item.text, "truncated": item.truncated }));
     json!({
         "citation_key": item.citation_key,
         "message_id": session.show_id(item.message_id.as_str()),
