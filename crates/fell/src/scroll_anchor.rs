@@ -2,6 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
     sync::{Arc, Weak},
@@ -1093,6 +1094,14 @@ impl WebRasterGeometry {
     }
 
     fn distance(&self, next: &Self, top: Pixels) -> Pixels {
+        self.raster_distance(next, top, false)
+    }
+
+    fn revocation_distance(&self, next: &Self, top: Pixels) -> Pixels {
+        self.raster_distance(next, top, true)
+    }
+
+    fn raster_distance(&self, next: &Self, top: Pixels, revoking: bool) -> Pixels {
         if top >= self.height {
             // Continuation controls and fallback links sit after the raster.
             // Their position follows the raster's size, including clipping.
@@ -1144,6 +1153,22 @@ impl WebRasterGeometry {
                 }
             }
         }
+        // A cached blocked raster can arrive without a native layout.
+        // Keep a text line when one crosses the top, and match shared
+        // paragraph edges when the viewport is inside an image gap.
+        if revoking
+            && top >= 0.
+            && crossing.is_none_or(|((layout_only, _), _)| layout_only)
+            && let Some(distance) = paragraph_distance(
+                self.paragraphs(),
+                next.paragraphs(),
+                px(top),
+                self.height,
+                next.height,
+            )
+        {
+            return distance;
+        }
         px(crossing
             .map(|(_, delta)| delta)
             .or_else(|| edge.map(|(_, delta)| delta))
@@ -1189,55 +1214,85 @@ fn paragraph_key(text: &str) -> Option<u64> {
 }
 
 fn paragraph_distance(
-    before: impl Iterator<Item = ReadingParagraph> + Clone,
+    before: impl Iterator<Item = ReadingParagraph>,
     after: impl IntoIterator<Item = ReadingParagraph>,
     top: Pixels,
     old_height: Pixels,
     new_height: Pixels,
 ) -> Option<Pixels> {
-    let (selected, paragraph) = before
-        .clone()
-        .enumerate()
-        .filter(|(_, paragraph)| paragraph.bottom > top)
-        .min_by(|(_, a), (_, b)| {
-            let rank = |paragraph: &ReadingParagraph| {
-                if paragraph.top <= top {
-                    top - paragraph.top
-                } else {
-                    paragraph.top - top
-                }
-            };
-            // Prefer the paragraph already crossing the viewport edge.
-            (a.top > top)
-                .cmp(&(b.top > top))
-                .then_with(|| f32::from(rank(a)).total_cmp(&f32::from(rank(b))))
-        })?;
-    let (occurrence, count) = before
-        .enumerate()
-        .filter(|(_, candidate)| candidate.key == paragraph.key)
-        .fold((0, 0), |(occurrence, count), (index, _)| {
-            (occurrence + usize::from(index < selected), count + 1)
-        });
-    let matches: Vec<_> = after
-        .into_iter()
-        .filter(|candidate| candidate.key == paragraph.key)
-        .collect();
-    let matched = if matches.len() == count {
-        matches.get(occurrence)
+    let mut after_by_key = HashMap::<_, smallvec::SmallVec<[ReadingParagraph; 1]>>::new();
+    for paragraph in after {
+        after_by_key
+            .entry(paragraph.key)
+            .or_default()
+            .push(paragraph);
+    }
+    let before: Vec<_> = before.collect();
+    let shared = || {
+        before
+            .iter()
+            .enumerate()
+            .filter(|(_, paragraph)| after_by_key.contains_key(&paragraph.key))
+    };
+    let matched = |(selected, paragraph): (usize, &ReadingParagraph)| {
+        let (occurrence, count) = before
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| candidate.key == paragraph.key)
+            .fold((0, 0), |(occurrence, count), (index, _)| {
+                (occurrence + usize::from(index < selected), count + 1)
+            });
+        let matches = after_by_key.get(&paragraph.key)?;
+        if matches.len() == count {
+            matches.get(occurrence)
+        } else {
+            // One renderer may omit an occurrence. Match the closest
+            // paragraph to its estimated position in the new layout.
+            let approximate =
+                paragraph.top * (f32::from(new_height) / f32::from(old_height).max(1.));
+            matches.iter().min_by(|a, b| {
+                f32::from((a.top - approximate).abs())
+                    .total_cmp(&f32::from((b.top - approximate).abs()))
+            })
+        }
+    };
+    if let Some(anchor) = shared()
+        .filter(|(_, paragraph)| paragraph.top <= top && top < paragraph.bottom)
+        .min_by(|(_, a), (_, b)| f32::from(b.top).total_cmp(&f32::from(a.top)))
+    {
+        return Some(matched(anchor)?.top - anchor.1.top);
+    }
+
+    let above = shared()
+        .filter(|(_, paragraph)| paragraph.bottom <= top)
+        .max_by(|(_, a), (_, b)| f32::from(a.bottom).total_cmp(&f32::from(b.bottom)))
+        .and_then(|anchor| Some((anchor.1.bottom, matched(anchor)?.bottom)));
+    let below = shared()
+        .filter(|(_, paragraph)| paragraph.top > top)
+        .min_by(|(_, a), (_, b)| f32::from(a.top).total_cmp(&f32::from(b.top)))
+        .and_then(|anchor| Some((anchor.1.top, matched(anchor)?.top)));
+    let destination = match (above, below) {
+        (Some((start, new_start)), Some((end, new_end))) => {
+            // A tall gap can shrink to nothing. Keep the same fraction
+            // between its shared edges so the reader cannot overshoot them.
+            let fraction = f32::from(top - start) / f32::from(end - start);
+            new_start + (new_end - new_start).max(px(0.)) * fraction
+        }
+        (Some((old, new)), None) => top + new - old,
+        // The first paragraph can move toward the body start while a layer
+        // fades in. Preserve its alignment through that boundary.
+        (None, Some((old, new))) => return Some(new - old),
+        (None, None) => return None,
+    };
+    if px(0.) <= top && top < old_height {
+        Some(destination.clamp(px(0.), (new_height - px(1.)).max(px(0.))) - top)
     } else {
-        // One renderer can omit a copy of the text. In that case the
-        // occurrence index is ambiguous, so fall back to the estimated top.
-        let approximate = paragraph.top * (f32::from(new_height) / f32::from(old_height).max(1.));
-        matches.iter().min_by(|a, b| {
-            f32::from((a.top - approximate).abs())
-                .total_cmp(&f32::from((b.top - approximate).abs()))
-        })
-    }?;
-    Some(matched.top - paragraph.top)
+        Some(destination - top)
+    }
 }
 
 impl WebRasterGeometry {
-    fn paragraphs(&self) -> impl Iterator<Item = ReadingParagraph> + Clone + '_ {
+    fn paragraphs(&self) -> impl Iterator<Item = ReadingParagraph> + '_ {
         self.text.iter().flat_map(|text| {
             text.blocks.iter().filter_map(|block| {
                 let key = paragraph_key(&text.text[block.range.clone()])?;
@@ -1268,9 +1323,9 @@ impl RevokeScroll {
         keep: bool,
     ) -> Option<BodyShift> {
         let mut position = self.0.borrow_mut();
-        if matches!(&*position, RevokeLayout::Web(web) if width != web.width) {
-            return None;
-        }
+        // Match text across widths as well as renderers. Consume the last
+        // consented layout once, so a failed snapshot cannot replay it after
+        // a later resize back to its width.
         let before = std::mem::replace(
             &mut *position,
             RevokeLayout::Native {
@@ -1288,7 +1343,9 @@ impl RevokeScroll {
         let old_height = web.bounds.1 - web.bounds.0;
         let height = bounds.1 - bounds.0;
         if -offset >= web.bounds.1 {
-            return Some(BodyShift::Above(old_height - height));
+            // A header hold uses the new positions of all the content
+            // above the viewport after a resize.
+            return (width == web.width).then_some(BodyShift::Above(old_height - height));
         }
         let RevokeLayout::Native { paragraphs, .. } = &*position else {
             unreachable!()
@@ -1320,8 +1377,13 @@ impl RevokeScroll {
     ) -> Option<BodyShift> {
         let mut position = self.0.borrow_mut();
         let top = -offset;
+        let resized = match &*position {
+            RevokeLayout::Web(old) => old.width != width,
+            RevokeLayout::Native { width: old, .. } => *old != width,
+            RevokeLayout::Shifting { .. } => false,
+        };
         let (old, distance, applied, landed) = match &*position {
-            RevokeLayout::Web(old) if width == old.width => {
+            RevokeLayout::Web(old) => {
                 let translation = old
                     .active
                     .as_ref()
@@ -1329,16 +1391,16 @@ impl RevokeScroll {
                 let local = top - old.bounds.0 - translation;
                 (
                     old.bounds,
-                    old.raster.distance(&frame.raster, local) - translation,
+                    old.raster.revocation_distance(&frame.raster, local) - translation,
                     px(0.),
                     None,
                 )
             }
             RevokeLayout::Native {
-                width: old_width,
                 bounds: old,
                 paragraphs,
-            } if width == *old_width => (
+                ..
+            } => (
                 *old,
                 paragraph_distance(
                     paragraphs.iter().copied(),
@@ -1357,7 +1419,6 @@ impl RevokeScroll {
                 applied,
                 landed,
             } => (*bounds, *distance, *applied, Some(*landed)),
-            _ => return None,
         };
         // An in-body anchor can land before the raster first paints, avoiding
         // independent rounding of the scroll and layer offsets. Keep the
@@ -1381,7 +1442,7 @@ impl RevokeScroll {
         }
         if top >= old.1 {
             let delta = old.1 - old.0 - (bounds.1 - bounds.0);
-            return (delta != px(0.)).then_some(BodyShift::Above(delta));
+            return (!resized && delta != px(0.)).then_some(BodyShift::Above(delta));
         }
         let delta = old.0 - bounds.0 + applied - next;
         (delta != px(0.)).then_some(BodyShift::Within(delta))
@@ -1946,8 +2007,9 @@ mod tests {
         let cached = position
             .frame(&blocked, None, 600., false, 1.)
             .with_revocation(Some(revoked));
+        let resized = Bounds::new(view.origin, size(px(620.), view.size.height));
         assert!(matches!(
-            cached.update_layout(view, px(-700.), true, Some(body)),
+            cached.update_layout(resized, px(-700.), true, Some(body)),
             Some(BodyShift::Within(delta)) if delta == px(190.)
         ));
     }
@@ -2043,7 +2105,75 @@ mod tests {
     }
 
     #[test]
-    fn revoke_waits_for_a_native_layout_at_the_consented_width() {
+    fn revocation_maps_a_shrinking_gap_between_shared_text_edges() {
+        let paragraph = |text, top, bottom| ReadingParagraph {
+            key: paragraph_key(text).unwrap(),
+            top: px(top),
+            bottom: px(bottom),
+        };
+        let before = [
+            paragraph("Above", 30., 80.),
+            paragraph("Web only", 470., 520.),
+            paragraph("Below", 900., 950.),
+        ];
+        let after = [
+            paragraph("Above", 40., 110.),
+            paragraph("Below", 420., 470.),
+        ];
+        let destination = |top| {
+            let top = px(top);
+            paragraph_distance(before.into_iter(), after, top, px(1000.), px(500.))
+                .map(|distance| top + distance)
+        };
+        // Unmatched text can cross the old viewport. The position still
+        // follows the shared edges before and after the disappearing gap.
+        assert_eq!(destination(285.), Some(px(187.5)));
+        assert_eq!(destination(490.), Some(px(265.)));
+        assert_eq!(destination(695.), Some(px(342.5)));
+        assert_eq!(
+            paragraph_distance(
+                before.into_iter(),
+                [after[0]],
+                px(900.),
+                px(1000.),
+                px(500.)
+            ),
+            Some(px(-401.))
+        );
+    }
+
+    #[test]
+    fn a_cached_blocked_raster_also_maps_the_image_gap_between_shared_edges() {
+        use crate::render::webview::SnapshotText;
+
+        let raster = |above, below| {
+            let mut raster = web_raster(below);
+            raster.text = Some(Arc::new(SnapshotText::fixture(&format!(
+                r#"[{{"quote":0,"list":0,"line":false,"cell":null,"marker":null,"runs":[{{"before":"","text":"Above","rects":[[20,{above},200,20]],"rtl":false}}]}},
+                    {{"quote":0,"list":0,"line":false,"cell":null,"marker":null,"runs":[{{"before":"","text":"Below","rects":[[20,{below},200,20]],"rtl":false}}]}}]"#
+            ))));
+            raster
+        };
+        let before = raster(80., 900.);
+        let blocked = raster(100., 400.);
+        let view = Bounds::new(point(px(0.), px(0.)), size(px(600.), px(600.)));
+        let body = Bounds::new(point(px(0.), px(200.)), size(px(600.), px(1500.)));
+        let position = WebBodyPosition::default();
+        let offset = px(-700.);
+        position
+            .frame(&before, None, 600., false, 1.)
+            .update_layout(view, offset, true, Some(body));
+        let cached = position
+            .frame(&blocked, None, 600., false, 1.)
+            .with_revocation(position.revoke());
+        assert!(matches!(
+            cached.update_layout(view, offset, true, Some(body)),
+            Some(BodyShift::Within(delta)) if delta == px(240.)
+        ));
+    }
+
+    #[test]
+    fn revoke_uses_the_consented_layout_once_even_after_a_resize() {
         let view = Bounds::new(point(px(0.), px(0.)), size(px(600.), px(600.)));
         let body = Bounds::new(point(px(0.), px(200.)), size(px(600.), px(1500.)));
         let mut before = web_raster(495.);
@@ -2069,11 +2199,11 @@ mod tests {
                 true,
             )
         };
-        assert!(native(580., offset).is_none());
         assert!(revoked.needs_native_layout());
-        assert!(
-            matches!(native(600., offset), Some(BodyShift::Within(delta)) if delta == px(185.))
-        );
+        assert!(matches!(
+            native(580., offset),
+            Some(BodyShift::Within(delta)) if delta == px(185.)
+        ));
         assert!(!revoked.needs_native_layout());
         assert!(native(600., offset + px(185.)).is_none());
     }
