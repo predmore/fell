@@ -637,13 +637,13 @@ impl Inbox {
                     self.start_agent(cx);
                 }
                 Effect::Send { text, chips } => {
-                    if chips
-                        .iter()
-                        .any(|chip| matches!(chip, Chip::AskThread { .. }))
-                    {
-                        self.send_ask_prompt(text, chips, cx);
-                    } else {
-                        self.send_agent_prompt(&account, text, chips);
+                    let panel = &mut self.session.agent_panel;
+                    if panel.account == account {
+                        self.send_panel_prompt(&account, text, chips, cx);
+                    } else if let Some(session) = panel.session_mut() {
+                        session.push_notice(Notice::TurnFailed(
+                            "Prompt was not sent because the account changed".into(),
+                        ));
                     }
                 }
                 Effect::Cancel => {
@@ -950,6 +950,7 @@ impl Inbox {
                         return;
                     }
                     if !inbox.session.agent_focused {
+                        // From the reader this opens the panel or moves focus into it.
                         inbox.session.toggle_agent_panel();
                     }
                     if !inbox.session.agent_panel.open {
@@ -985,12 +986,37 @@ impl Inbox {
         .detach();
     }
 
-    fn send_ask_prompt(&mut self, text: String, chips: Vec<Chip>, cx: &mut Context<Self>) {
-        let account = self.account_id.clone();
-        let Some(session) = self.session.agent_panel.session_mut() else {
+    fn send_agent_queue(&mut self, account: &str, cx: &mut Context<Self>) {
+        let panel = &mut self.session.agent_panel;
+        if panel.account == account
+            && let Some(Effect::Send { text, chips }) = panel.send_queue()
+        {
+            self.send_panel_prompt(account, text, chips, cx);
+        }
+    }
+
+    fn send_panel_prompt(
+        &mut self,
+        account: &str,
+        text: String,
+        chips: Vec<Chip>,
+        cx: &mut Context<Self>,
+    ) {
+        if !chips
+            .iter()
+            .any(|chip| matches!(chip, Chip::AskThread { .. }))
+        {
+            self.send_agent_prompt(account, text, chips);
+            return;
+        }
+        let panel = &mut self.session.agent_panel;
+        let Some(session) = panel
+            .session_mut()
+            .filter(|session| session.account == account)
+        else {
             return;
         };
-        if session.account != account.as_str() {
+        if self.account_id.as_str() != account {
             session.push_notice(Notice::TurnFailed(
                 "Ask was not sent because the account changed".into(),
             ));
@@ -999,6 +1025,7 @@ impl Inbox {
         }
         let generation = session.generation;
         session.checking_ask = true;
+        let account = self.account_id.clone();
         let reply = self.store.ask_harness(account.clone());
         cx.spawn(async move |this, cx| {
             let approved = reply.await.ok().and_then(Result::ok).flatten();
@@ -1043,8 +1070,8 @@ impl Inbox {
             ));
             false
         };
-        if !sent && let Some(effect) = self.session.agent_panel.send_queue() {
-            self.apply_agent_effects(vec![effect], cx);
+        if !sent {
+            self.send_agent_queue(account.as_str(), cx);
         }
         cx.notify();
     }
@@ -1159,13 +1186,8 @@ impl Inbox {
             };
             let _ = this.update(cx, |inbox, cx| {
                 inbox.agent.launching = false;
+                inbox.finish_ask_launch_wait(&account, waiting_generation);
                 let panel = &mut inbox.session.agent_panel;
-                if let Some(generation) = waiting_generation
-                    && let Some(session) =
-                        panel.session_at_generation_mut(account.as_str(), generation)
-                {
-                    session.waiting_for_ask_harness = false;
-                }
                 if account != inbox.account_id {
                     if panel
                         .session()
@@ -1180,9 +1202,7 @@ impl Inbox {
                         return;
                     };
                     if !session.state.can_retry() {
-                        if let Some(effect) = panel.send_queue() {
-                            inbox.apply_agent_effects(vec![effect], cx);
-                        }
+                        inbox.send_agent_queue(account.as_str(), cx);
                         cx.notify();
                         return;
                     }
@@ -1204,6 +1224,26 @@ impl Inbox {
             });
         })
         .detach();
+    }
+
+    fn finish_ask_launch_wait(&mut self, account: &super::AccountId, generation: Option<u64>) {
+        let Some(session) = generation.and_then(|generation| {
+            self.session
+                .agent_panel
+                .session_at_generation_mut(account.as_str(), generation)
+        }) else {
+            return;
+        };
+        session.waiting_for_ask_harness = false;
+        if *account != self.account_id
+            && let Some(queued) = session.queue.take()
+        {
+            session.steering = false;
+            session.push_user(queued.text, queued.chips);
+            session.push_notice(Notice::TurnFailed(
+                "Ask was not sent because the account changed".into(),
+            ));
+        }
     }
 
     fn launch_agent(&mut self, plan: Plan, cx: &mut Context<Self>) {
@@ -1454,13 +1494,7 @@ impl Inbox {
                         host.answer_permission(id, None);
                     }
                 }
-                Follow::SendQueue => {
-                    if self.session.agent_panel.account == account
-                        && let Some(effect) = self.session.agent_panel.send_queue()
-                    {
-                        self.apply_agent_effects(vec![effect], cx);
-                    }
-                }
+                Follow::SendQueue => self.send_agent_queue(account, cx),
                 Follow::Notify => {
                     if !self.session.agent_panel.open {
                         self.session
@@ -3432,6 +3466,104 @@ fn streamed_len(item: Option<&Item>) -> usize {
 mod tests {
     use super::*;
     use fell_agent::{McpSource, McpTool};
+
+    #[test]
+    fn an_abandoned_ask_launch_leaves_the_question_and_failure_in_its_transcript() {
+        let (mut app, window) = crate::view::tests::pending_inbox();
+        window
+            .update(&mut app, |inbox, _, _| {
+                let original = super::super::AccountId("original".into());
+                inbox.account_id = super::super::AccountId("current".into());
+                let panel = &mut inbox.session.agent_panel;
+                panel.account = original.as_str().into();
+                let mut session = Session::new(
+                    original.as_str().into(), "goose".into(), "Goose".into(), never_fell, Instant::now(),
+                );
+                session.state = HostState::Ready;
+                session.generation = 4;
+                session.waiting_for_ask_harness = true;
+                let chips = vec![Chip::AskThread {
+                    account: original.as_str().into(),
+                    id: "thread".into(),
+                    subject: "Lunch plans".into(),
+                }];
+                session.queue("When are we meeting?", chips.clone());
+                panel.begin_session(session, Instant::now());
+
+                inbox.finish_ask_launch_wait(&original, Some(4));
+
+                let session = inbox.session.agent_panel.session().unwrap();
+                assert!(!session.waiting_for_ask_harness);
+                assert!(session.queue.is_none());
+                assert!(matches!(
+                    &session.items[..],
+                    [Item::User { text, chips: attached }, Item::Notice(Notice::TurnFailed(message))]
+                        if text == "When are we meeting?" && *attached == chips && message.contains("account changed")
+                ));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_finished_turn_drains_its_own_mailbox_queue() {
+        let (mut app, window) = crate::view::tests::pending_inbox();
+        window
+            .update(&mut app, |inbox, _, cx| {
+                let now = Instant::now();
+                inbox.account_id = super::super::AccountId("current".into());
+                let panel = &mut inbox.session.agent_panel;
+                panel.account = "original".into();
+                for (account, generation) in [("original", 4), ("current", 5)] {
+                    let mut session = Session::new(
+                        account.into(),
+                        "goose".into(),
+                        "Goose".into(),
+                        never_fell,
+                        now,
+                    );
+                    session.state = HostState::Ready;
+                    session.generation = generation;
+                    panel.begin_session(session, now);
+                }
+                let turn = fell_agent::TurnId(1);
+                let session = panel.session_mut().unwrap();
+                session.apply(HostEvent::TurnStarted { turn }, now);
+                session.queue(
+                    "What changed?",
+                    vec![Chip::Thread {
+                        id: "thread".into(),
+                        subject: "Lunch plans".into(),
+                    }],
+                );
+
+                inbox.agent_event(
+                    "original",
+                    4,
+                    HostEvent::TurnEnded {
+                        turn,
+                        reason: fell_agent::TurnEndReason::EndTurn,
+                    },
+                    cx,
+                );
+
+                let panel = &mut inbox.session.agent_panel;
+                let original = panel.session().unwrap();
+                assert!(original.queue.is_none());
+                // Neither fixture has a host. Only the target of the send reports the failure.
+                assert!(matches!(
+                    original.items.last(),
+                    Some(Item::Notice(Notice::TurnFailed(_)))
+                ));
+                assert!(
+                    panel
+                        .session_at_generation_mut("current", 5)
+                        .unwrap()
+                        .items
+                        .is_empty()
+                );
+            })
+            .unwrap();
+    }
 
     #[test]
     fn finishing_ask_after_account_change_releases_only_the_original_session() {

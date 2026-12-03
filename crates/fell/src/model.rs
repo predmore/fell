@@ -4710,6 +4710,20 @@ mod tests {
     }
 
     #[test]
+    fn the_reader_can_focus_an_open_agent_panel() {
+        let mut session = session();
+        session.toggle_agent_panel();
+        assert!(session.open_thread_from_agent("b").is_some());
+        assert!(session.agent_panel.open);
+        assert!(!session.agent_focused);
+
+        session.toggle_agent_panel();
+
+        assert!(session.agent_panel.open);
+        assert!(session.agent_focused);
+    }
+
+    #[test]
     fn the_agent_panel_lets_only_window_actions_through() {
         for action in [
             Action::Archive,
