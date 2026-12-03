@@ -18,6 +18,7 @@ mod native_growth_tests;
 mod notification_actions;
 pub(crate) mod reader_links;
 mod reader_selection;
+mod reply_bar;
 #[cfg(test)]
 pub(crate) use reader_selection::menu_text as reader_selection_menu_text;
 mod search;
@@ -1107,6 +1108,8 @@ struct Inbox {
     /// The scroll handle has bounds for this conversation's current messages.
     conv_layout_current: bool,
     painted_reader: Option<ReaderLayout>,
+    /// The reply bar as last painted, for the reader that leaves with it.
+    painted_reply_bar: Option<reply_bar::ReplyBar>,
     sent_arrival_anchor: Option<ScrollAnchor>,
     regroup_to: Option<ThreadId>,
     regroup_motion: Option<threading::RegroupMotion>,
@@ -1404,6 +1407,7 @@ impl Inbox {
             body_landing: None,
             conv_layout_current: false,
             painted_reader: None,
+            painted_reply_bar: None,
             sent_arrival_anchor: None,
             regroup_to: None,
             regroup_motion: None,
@@ -5667,6 +5671,7 @@ impl Inbox {
             disclosures,
             feedback: self.reader_bodies.painted.clone(),
             web: HashMap::new(),
+            reply_bar: self.painted_reply_bar.clone(),
         })
     }
 
@@ -7524,6 +7529,14 @@ impl Render for Inbox {
             }
         }
         let preview_current = self.search_preview_current();
+        let reply_bar = if panes.1 && !picker_holds_reader {
+            self.reply_bar_frame(preview_current && !self.session.search_editing())
+        } else {
+            None
+        };
+        if !picker_holds_reader {
+            self.painted_reply_bar = reply_bar.clone();
+        }
         let feedback = self.reader_bodies.feedback(
             &self.session,
             reader_current && panes.1 && preview_current,
@@ -7800,6 +7813,7 @@ impl Render for Inbox {
                 (reader.snapshot.clone(), motion::lerp(1., 0.65, dim))
             }),
             picker_holds_reader,
+            reply_bar,
             selection: Some((
                 self.reader_selection.clone(),
                 (
@@ -8395,6 +8409,7 @@ struct LeavingReader {
     disclosures: Disclosures,
     feedback: Arc<ReaderFeedback>,
     web: HashMap<String, web_mail::Frame>,
+    reply_bar: Option<reply_bar::ReplyBar>,
 }
 
 struct WaitingReader {
@@ -8475,6 +8490,8 @@ struct ConvFrame {
     match_line: search::MatchLineFrame,
     image_key_alpha: Option<f32>,
     leaving: Option<(Rc<LeavingReader>, f32)>,
+    /// The quick reply field under the messages; `None` draws none.
+    reply_bar: Option<reply_bar::ReplyBar>,
     /// The reader's text selection, its highlight colour and motion.
     selection: Option<(crate::render::ReaderSelection, (u32, u32), motion::Motion)>,
 }
@@ -13288,6 +13305,13 @@ fn conversation(
         }
         None => content,
     };
+    // Below the scrolling messages, so it stays in view and a press on it
+    // leaves the reader's selection for the reply to quote.
+    let reply_bar = leaving
+        .map_or(frame.reply_bar.as_ref(), |(reader, _)| {
+            reader.reply_bar.as_ref()
+        })
+        .map(|bar| reply_bar::render(theme, session, columns, bar, arrival, live, window, cx));
     div()
         .id("conversation")
         .relative()
@@ -13306,6 +13330,7 @@ fn conversation(
             focus * (1.0 - columns.progress),
         )))
         .child(content)
+        .children(reply_bar)
         .when(retained, |pane| {
             pane.child(preview_shield(
                 theme,
