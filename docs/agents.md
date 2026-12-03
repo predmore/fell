@@ -248,8 +248,9 @@ since the most recent opt-in. Reservations pause if the system clock is
 behind the saved opt-in time. If the opt-in time was wrong, correct the clock
 and turn background triage off and on to start a new opt-in. Threads with a
 current proposal are skipped. The default budget is 100 threads per account
-per UTC day. A reservation uses one slot even if the task fails or is
-cancelled. Each thread can use one slot per day.
+per UTC day. A clock step backward over midnight uses the newer day's budget
+if it already has reservations. A reservation uses one slot even if the task
+fails or is cancelled. Each thread can use one slot per budget day.
 
 ### Compose assistance
 

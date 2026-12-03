@@ -62,6 +62,17 @@ fn inbox_name(conn: &Connection, account: &AccountId) -> Result<String> {
     Ok(roles.name(FolderRole::Inbox).to_owned())
 }
 
+/// Crossing back over midnight keeps the newer day's budget. A date more
+/// than one day ahead might come from a bad system clock.
+fn quota_day(conn: &Connection, account: &AccountId, observed_day: i64) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT coalesce(max(utc_day), ?2) FROM triage_batch_reservations
+         WHERE account_id = ?1 AND utc_day BETWEEN ?2 AND ?3",
+        params![account.as_str(), observed_day, observed_day + 1],
+        |row| row.get(0),
+    )?)
+}
+
 impl Store {
     pub fn triage_batch_settings(&self, account: &AccountId) -> Result<TriageBatchSettings> {
         Ok(self
@@ -122,9 +133,9 @@ impl Store {
     /// checks connectivity, power mode and the selected harness before claiming
     /// work, and rechecks consent before launching each task.
     ///
-    /// A reservation spends budget for this UTC day even if the task fails or
-    /// is cancelled. Each thread can be reserved once per account and UTC day.
-    /// The runner must start reserved tasks before the end of that day.
+    /// A reservation spends budget even if the task fails or is cancelled.
+    /// Each thread can be reserved once per account and UTC quota day.
+    /// The runner must start reserved tasks within the UTC day of this call.
     pub fn reserve_triage_batch(
         &self,
         account: &AccountId,
@@ -144,7 +155,8 @@ impl Store {
             }
             return Ok(Vec::new());
         }
-        let day = now_unix.div_euclid(SECONDS_PER_DAY);
+        let observed_day = now_unix.div_euclid(SECONDS_PER_DAY);
+        let day = quota_day(&read, account, observed_day)?;
         let reserved = read
             .prepare_cached(
                 "SELECT thread_digest FROM triage_batch_reservations
@@ -174,7 +186,7 @@ impl Store {
         if threads.is_empty() {
             return Ok(threads);
         }
-        self.commit_triage_batch(account, day, since, threads)
+        self.commit_triage_batch(account, observed_day, since, threads)
     }
 
     fn active_triage_batch(&self, account: &AccountId) -> Result<Option<(i64, usize)>> {
@@ -200,7 +212,7 @@ impl Store {
     fn commit_triage_batch(
         &self,
         account: &AccountId,
-        day: i64,
+        observed_day: i64,
         since: i64,
         candidates: Vec<ThreadId>,
     ) -> Result<Vec<ThreadId>> {
@@ -211,6 +223,7 @@ impl Store {
         if since != current_since {
             return Ok(Vec::new());
         }
+        let day = quota_day(&tx, account, observed_day)?;
         let spent = tx.query_row(
             "SELECT count(*) FROM triage_batch_reservations WHERE account_id = ?1 AND utc_day = ?2",
             params![account.as_str(), day],
@@ -455,9 +468,15 @@ mod tests {
                 .unwrap(),
             first
         );
-        assert!(
+        assert_eq!(
             store
                 .reserve_triage_batch(&account, before_midnight)
+                .unwrap(),
+            second
+        );
+        assert!(
+            store
+                .reserve_triage_batch(&account, SECONDS_PER_DAY)
                 .unwrap()
                 .is_empty()
         );
@@ -471,6 +490,53 @@ mod tests {
             peer.reserve_triage_batch(&account, SECONDS_PER_DAY)
                 .unwrap(),
             first
+        );
+    }
+
+    #[test]
+    fn a_midnight_clock_rollback_does_not_open_an_unused_previous_day_budget() {
+        let store = Store::open_in_memory().unwrap();
+        let account = seed_account(&store, "work");
+        allow_triage(&store, &account, true);
+        store
+            .set_triage_batch_settings(
+                &account,
+                TriageBatchSettings {
+                    enabled: true,
+                    daily_limit: 1,
+                },
+                100,
+            )
+            .unwrap();
+        message(&store, &account, "latest", "INBOX", 102, true);
+        message(&store, &account, "older", "INBOX", 101, true);
+
+        assert_eq!(
+            store
+                .reserve_triage_batch(&account, SECONDS_PER_DAY)
+                .unwrap(),
+            [ThreadId("latest".into())]
+        );
+        assert!(
+            store
+                .reserve_triage_batch(&account, SECONDS_PER_DAY - 1)
+                .unwrap()
+                .is_empty()
+        );
+        // A candidate selected before midnight might reach the write
+        // transaction after another connection uses the new day's budget.
+        assert!(
+            store
+                .commit_triage_batch(&account, 0, 100, vec![ThreadId("older".into())])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .reserve_triage_batch(&account, 2 * SECONDS_PER_DAY)
+                .unwrap()
+                .len(),
+            1
         );
     }
 
