@@ -7,8 +7,11 @@ use crate::embed::{decode_vector, encode_vector};
 use crate::{AccountId, Error, MessageId, ProviderId, ProviderKind, Result};
 
 mod legacy;
+mod retirement;
 mod selection;
 pub use legacy::LegacyEmbeddingImport;
+pub(super) use retirement::SCHEMA as RETIREMENT_SCHEMA;
+pub(crate) use retirement::{purge_retired_embedding_page, queue_retired_indexes};
 pub use selection::EmbeddingIndexStatus;
 pub(super) use selection::SCHEMA as SELECTION_SCHEMA;
 pub(crate) use selection::{
@@ -296,6 +299,87 @@ mod tests {
             body: "Due Friday",
             hash: "test-hash",
         }
+    }
+
+    #[test]
+    fn retirement_waits_for_full_coverage_and_reselection_cancels_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retirement.db");
+        let store = Store::open_for_part_fetch(&path).unwrap();
+        let old = key("a", ProviderKind::Local, 2);
+        let target = key("a", ProviderKind::Remote, 3);
+        let oldest = seed(&store, &old.account);
+        store.conn.execute_batch(
+            "WITH RECURSIVE dates(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM dates WHERE n < 2001)
+             INSERT INTO messages (account_id, message_id, remote_id, thread_id, references_header,
+                                   from_email, subject, date_unix, snippet)
+             SELECT 'a', 'new-' || n, 'remote-' || n, 'thread-' || n, '', '', '', n, '' FROM dates;",
+        ).unwrap();
+        store
+            .select_embedding_index(&old.account, Some(&old.provider), None)
+            .unwrap();
+        let target_id = |store: &Store| -> i64 {
+            store
+                .conn
+                .query_row(
+                    "SELECT target_id FROM embedding_index_selection",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let fill = |store: &Store, index_id: i64, after: i64| {
+            store.conn.execute(
+                "INSERT INTO embedding_index_messages (index_id, account_id, message_id, input_hash)
+                 SELECT ?1, account_id, message_id, '' FROM messages
+                 WHERE account_id = 'a' AND date_unix > ?2",
+                params![index_id, after],
+            ).unwrap();
+        };
+        let old_id = target_id(&store);
+        fill(&store, old_id, 0);
+        assert!(store.promote_embedding_index(&old).unwrap());
+        store
+            .select_embedding_index(&target.account, Some(&target.provider), Some(&old.provider))
+            .unwrap();
+        let new_id = target_id(&store);
+        fill(&store, new_id, 1);
+        assert!(store.promote_embedding_index(&target).unwrap());
+        queue_retired_indexes(&store.conn, new_id).unwrap();
+        assert!(!purge_retired_embedding_page(&store.conn).unwrap());
+
+        assert!(
+            store
+                .replace_indexed_passages(&target, &oldest, input(), &[])
+                .unwrap()
+        );
+        queue_retired_indexes(&store.conn, new_id).unwrap();
+        assert!(purge_retired_embedding_page(&store.conn).unwrap());
+        drop(store);
+
+        let store = Store::open_existing_without_index(&path).unwrap();
+        let remaining = || {
+            store
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM embedding_index_messages WHERE index_id = ?1",
+                    [old_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(remaining(), 2001 - 128);
+        assert!(purge_retired_embedding_page(&store.conn).unwrap());
+        assert_eq!(remaining(), 2001 - 256);
+        store
+            .select_embedding_index(&old.account, Some(&old.provider), Some(&target.provider))
+            .unwrap();
+        assert!(!purge_retired_embedding_page(&store.conn).unwrap());
+        assert_eq!(remaining(), 2001 - 256);
+        assert_eq!(
+            store.active_embedding_index(&old.account).unwrap(),
+            Some(target)
+        );
     }
 
     #[test]

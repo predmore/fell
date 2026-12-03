@@ -132,6 +132,12 @@ mailbox and the newest 2,000 messages, or all messages in a smaller mailbox.
 The build continues after that point. Turning embeddings off or purging the
 build target clears the account's search selection immediately.
 
+Once the replacement index is active and covers the whole mailbox, the
+worker queues that account's previous keys for removal. It removes up to 128
+messages and their passages per transaction. Cleanup resumes after reopen.
+Choosing a key again cancels its removal so the build can reuse the rows
+that remain.
+
 The legacy import checks up to 128 recent messages per transaction. It
 copies usable vectors into the matching local provider key and saves the
 position with those writes so a restart can continue at the next message.

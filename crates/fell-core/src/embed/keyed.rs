@@ -13,7 +13,7 @@ use super::{
     record_embed_failure,
 };
 use crate::store::begin_immediate;
-use crate::store::embedding_indexes::PROMOTION_WINDOW;
+use crate::store::embedding_indexes::{PROMOTION_WINDOW, queue_retired_indexes};
 use crate::{AccountId, EmbeddingIndexKey, ProviderId, ProviderKind, Result, Store};
 
 const IMPORT_PAGE: NonZeroU32 = NonZeroU32::new(128).unwrap();
@@ -130,6 +130,14 @@ impl Worker {
                 if let Some(scan) = self.scans.get_mut(&index_id) {
                     scan.idle_version = None;
                 }
+                return Err(err);
+            }
+            if check_promotion
+                && let Some(scan) = self.scans.get_mut(&index_id)
+                && scan.idle_version.is_some()
+                && let Err(err) = queue_retired_indexes(conn, index_id)
+            {
+                scan.idle_version = None;
                 return Err(err);
             }
             if progressed {
