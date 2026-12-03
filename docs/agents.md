@@ -204,6 +204,11 @@ the prompt the thread ID. The harness reads the hash from the tool result.
 For the Claude Code preset, Fell supplies a session allow rule for that one
 named MCP read. Any permission request the harness sends still ends the task.
 
+The summary prompt asks for statements supported by mail and for uncertain
+details to be marked as such. It treats omitted or truncated text as
+incomplete and asks for citation keys from the tool result. A task can run
+for up to 60 seconds, including queue time, and its reply is capped at 16 KiB.
+
 The runner accepts a single JSON value in the harness's answer. It checks the
 byte limit and validates against the schema before and after removing control
 characters and invisible formatting. Newlines and tabs stay in text fields.
