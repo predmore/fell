@@ -386,6 +386,7 @@ struct McpSession {
     agent_id: String,
     command: PathBuf,
     store: Option<PathBuf>,
+    scope_args: Vec<String>,
 }
 
 impl AcpHost {
@@ -402,6 +403,7 @@ impl AcpHost {
                 agent_id: session.agent_id,
                 command: session.fell_mcp,
                 store: session.store,
+                scope_args: Vec::new(),
             }),
         };
         Self::start_session(launch, setup, SessionMode::Panel, None)

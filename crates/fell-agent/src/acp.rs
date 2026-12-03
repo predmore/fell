@@ -637,6 +637,7 @@ fn session_request(
                 .map_err(|_| protocol_error("fell-mcp store path is not UTF-8"))?,
         );
     }
+    args.extend(mcp.scope_args);
     let mut mcp = wire::McpServerStdio::new(fell_server, mcp.command).args(args);
     if let Some(runtime_dir) = mcp_runtime_dir {
         let value = runtime_dir
