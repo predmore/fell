@@ -11,7 +11,9 @@ mod selection;
 pub use legacy::LegacyEmbeddingImport;
 pub use selection::EmbeddingIndexStatus;
 pub(super) use selection::SCHEMA as SELECTION_SCHEMA;
-pub(crate) use selection::{SearchSelection, ensure_search_log, search_selection};
+pub(crate) use selection::{
+    PROMOTION_WINDOW, SearchSelection, ensure_search_log, search_selection,
+};
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS embedding_index_keys (

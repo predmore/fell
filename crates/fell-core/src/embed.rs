@@ -681,20 +681,42 @@ fn index_loop(path: &Path, stop: &Arc<AtomicBool>, pause: &AtomicBool, source: &
     let mut keyed = keyed::Worker::default();
     let mut idle = IDLE_MIN;
     while wait_until_unpaused(stop, pause) {
-        let step = match keyed.step(&conn, embedder.as_ref(), stop) {
-            Ok(true) => Ok(IndexStep::Wrote(1)),
-            Ok(false) => scan.step(&conn, INDEX_BATCH, Some(stop.as_ref()), embedder.as_ref()),
-            Err(err) => Err(err),
-        };
-        let kind = match step {
-            Ok(IndexStep::Wrote(_)) => AfterBatch::Progress,
-            Ok(IndexStep::Idle) => AfterBatch::Idle,
-            // Busy and snapshot errors are not an empty index. Retry soon.
-            Err(_) => AfterBatch::Retry,
-        };
+        let kind = index_batches(&conn, &mut keyed, &mut scan, embedder.as_ref(), stop);
         let (next_idle_wait, delay) = pause_after(kind, idle);
         idle = next_idle_wait;
         sleep_unless_stopped(delay, stop);
+    }
+}
+
+fn index_batches(
+    conn: &Connection,
+    keyed: &mut keyed::Worker,
+    legacy: &mut Scan,
+    embedder: &dyn BodyEmbedder,
+    stop: &AtomicBool,
+) -> AfterBatch {
+    let keyed_step = keyed.step(conn, embedder, stop);
+    if stop.load(Ordering::Relaxed) {
+        return AfterBatch::Idle;
+    }
+    let legacy_step = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM accounts a
+         WHERE NOT EXISTS (SELECT 1 FROM embedding_index_managed m WHERE m.account_id = a.id))",
+        )
+        .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, bool>(0)))
+        .map_err(Error::from)
+        .and_then(|has_legacy| {
+            if has_legacy {
+                legacy.step(conn, INDEX_BATCH, Some(stop), embedder)
+            } else {
+                Ok(IndexStep::Idle)
+            }
+        });
+    match (keyed_step, legacy_step) {
+        (Err(_), _) | (_, Err(_)) => AfterBatch::Retry,
+        (Ok(true), _) | (_, Ok(IndexStep::Wrote(_))) => AfterBatch::Progress,
+        _ => AfterBatch::Idle,
     }
 }
 
@@ -3150,9 +3172,9 @@ mod tests {
         let path = temp.path().join("mail.db");
         let store = Store::open_for_part_fetch(&path).unwrap();
         store.upsert_account(&account("a1")).unwrap();
-        upsert_many(&store, INDEX_BATCH + 1);
+        upsert_many(&store, INDEX_BATCH * 3);
         let mut bad = message("a1", "bad@x", "poison pill");
-        bad.headers.date_unix += INDEX_BATCH as i64 + 1;
+        bad.headers.date_unix += (INDEX_BATCH * 3) as i64;
         store.upsert_message(&bad).unwrap();
         let model = Flaky {
             poisoned: Cell::new(0),
@@ -3181,7 +3203,7 @@ mod tests {
         assert_eq!(model.poisoned.get(), 1);
         assert!(
             store
-                .indexed_passages(&key, &MessageId::new("m0@x"))
+                .indexed_passages(&key, &MessageId::new("m95@x"))
                 .unwrap()
                 .is_some()
         );
@@ -3198,7 +3220,8 @@ mod tests {
                 .is_none()
         );
 
-        for _ in 0..4 {
+        for _ in 1..MAX_EMBED_FAILURES {
+            worker.testing_make_retries_due();
             worker.step(&conn, &model, &stop).unwrap();
         }
         assert_eq!(model.poisoned.get() as i64, MAX_EMBED_FAILURES);
@@ -3207,10 +3230,65 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(skipped.vectors.is_empty());
+        assert!(
+            store
+                .indexed_passages(&key, &MessageId::new("m0@x"))
+                .unwrap()
+                .is_none()
+        );
+        for _ in 0..3 {
+            worker.step(&conn, &model, &stop).unwrap();
+        }
         assert_eq!(
             store.active_embedding_index(&key.account).unwrap(),
             Some(key)
         );
+    }
+
+    #[test]
+    fn legacy_index_advances_during_selected_import_and_after_a_keyed_error() {
+        let store = open(&["a1", "b"]);
+        upsert_many(&store, INDEX_BATCH);
+        let model = Double {
+            calls: Cell::new(0),
+        };
+        let key = keyed::local_key(&account("a1").id, &model);
+        store
+            .select_embedding_index(&key.account, Some(&key.provider), None)
+            .unwrap();
+        store
+            .upsert_message(&message("b", "legacy@x", "legacy mail"))
+            .unwrap();
+        let mut worker = keyed::Worker::default();
+        let mut legacy = Scan::default();
+        let stop = AtomicBool::new(false);
+        assert!(matches!(
+            index_batches(&store.conn, &mut worker, &mut legacy, &model, &stop),
+            AfterBatch::Progress
+        ));
+        assert_eq!(stored(&store, "b", "legacy@x").model, model.id().model);
+        assert!(
+            store
+                .active_embedding_index(&key.account)
+                .unwrap()
+                .is_none()
+        );
+
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_keyed_result BEFORE INSERT ON embedding_index_messages
+             BEGIN SELECT RAISE(ABORT, 'fixture write error'); END;",
+            )
+            .unwrap();
+        store
+            .upsert_message(&message("b", "next@x", "next legacy mail"))
+            .unwrap();
+        assert!(matches!(
+            index_batches(&store.conn, &mut worker, &mut legacy, &model, &stop),
+            AfterBatch::Retry
+        ));
+        assert_eq!(stored(&store, "b", "next@x").model, model.id().model);
     }
 
     #[test]

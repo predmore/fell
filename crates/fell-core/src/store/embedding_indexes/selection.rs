@@ -3,6 +3,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::{EmbeddingIndexKey, Store, immediate_transaction, register_index};
 use crate::{AccountId, Error, ProviderId, ProviderKind, Result};
 
+pub(crate) const PROMOTION_WINDOW: i64 = 2_000;
+
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS embedding_index_selection (
     account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
@@ -303,14 +305,14 @@ fn newest_complete(conn: &Connection, account: &AccountId, index_id: i64) -> Res
         "SELECT NOT EXISTS (
             SELECT 1 FROM (
                 SELECT message_id FROM messages WHERE account_id = ?1
-                ORDER BY date_unix DESC, rowid DESC LIMIT 2000
+                ORDER BY date_unix DESC, rowid DESC LIMIT ?3
             ) newest
             WHERE NOT EXISTS (
                 SELECT 1 FROM embedding_index_messages e
                 WHERE e.index_id = ?2 AND e.message_id = newest.message_id
             )
          )",
-        params![account.as_str(), index_id],
+        params![account.as_str(), index_id, PROMOTION_WINDOW],
         |row| row.get(0),
     )
     .map_err(Into::into)

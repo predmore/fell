@@ -141,9 +141,11 @@ missing messages in bounded pages, newest first, with the same single-body
 input. It checks the selection and body again before saving a result. A
 body with no word pieces is recorded with zero passages. A repeated
 input failure can also be skipped after the local model passes a probe with
-synthetic text. Work stays pending when the model fails the probe. Accounts
-with a recorded selection use the keyed worker. Accounts set to Off have no
-build target.
+synthetic text. The worker retries failures in the promotion window on a
+timer during backfill. Work stays pending when the model fails the probe.
+Accounts with a recorded selection use the keyed worker. Accounts set to
+Off have no build target. Legacy accounts get a batch in each worker turn
+while keyed builds are in progress.
 
 ### Hybrid search
 

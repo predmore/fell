@@ -2,6 +2,7 @@
 //! index until passage ranking is enabled. Import matching vectors first.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use std::{collections::HashMap, num::NonZeroU32};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -12,10 +13,12 @@ use super::{
     record_embed_failure,
 };
 use crate::store::begin_immediate;
+use crate::store::embedding_indexes::PROMOTION_WINDOW;
 use crate::{AccountId, EmbeddingIndexKey, ProviderId, ProviderKind, Result, Store};
 
 const IMPORT_PAGE: NonZeroU32 = NonZeroU32::new(128).unwrap();
 const MAX_BATCH_BODY_BYTES: usize = 8 * 1024 * 1024;
+const RECENT_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(super) struct Worker {
@@ -31,6 +34,7 @@ struct Scan {
     recent: Option<RecentScan>,
     idle_version: Option<i64>,
     had_failures: bool,
+    retry_after: Option<Instant>,
 }
 
 struct RecentScan {
@@ -54,6 +58,15 @@ pub(super) fn wants_local_model(conn: &Connection) -> Result<bool> {
 }
 
 impl Worker {
+    #[cfg(test)]
+    pub(super) fn testing_make_retries_due(&mut self) {
+        for scan in self.scans.values_mut() {
+            if let Some(retry_after) = &mut scan.retry_after {
+                *retry_after = Instant::now();
+            }
+        }
+    }
+
     pub(super) fn step(
         &mut self,
         conn: &Connection,
@@ -156,26 +169,30 @@ impl Scan {
             return Ok((false, false));
         }
         let start_version = *self.version.get_or_insert(version);
-        let mut recent = Vec::new();
-        if let Some(before) = self.before
+        let mut candidates = Vec::new();
+        if self.retry_after.is_some_and(|at| at <= Instant::now()) {
+            candidates = recent_failures(conn, index_id, account, embedder.id())?;
+            self.retry_after =
+                (!candidates.is_empty()).then(|| Instant::now() + RECENT_RETRY_INTERVAL);
+        }
+        let retrying = !candidates.is_empty();
+        if !retrying
+            && let Some(before) = self.before
             && (self.recent.is_some() || self.recent_version.unwrap_or(start_version) != version)
         {
             let scan = self.recent.get_or_insert(RecentScan {
                 version,
                 before: None,
             });
-            recent = recent_page(conn, index_id, account, before, scan.before, embedder.id())?;
-            if recent.is_empty() {
+            candidates = recent_page(conn, index_id, account, before, scan.before, embedder.id())?;
+            if candidates.is_empty() {
                 self.recent_version = Some(scan.version);
                 self.recent = None;
             }
         }
-        let prioritizing_recent = !recent.is_empty();
-        let candidates = if prioritizing_recent {
-            recent
-        } else {
-            missing_page(conn, index_id, account, self.before)?
-        };
+        if candidates.is_empty() {
+            candidates = missing_page(conn, index_id, account, self.before)?;
+        }
         if candidates.is_empty() {
             // Sync may have added work above the cursor. Start again if writes
             // landed during this pass. Failed inputs are retried after a pause.
@@ -230,12 +247,20 @@ impl Scan {
         }
         let tx = begin_immediate(conn)?;
         let mut wrote = false;
+        let mut failed = false;
         for row in prepared {
-            self.had_failures |= matches!(row.result, PreparedVector::Retry);
+            failed |= matches!(row.result, PreparedVector::Retry);
             wrote |= store_row(&tx, index_id, account, row, dims, embedder.id())?;
         }
         tx.commit()?;
-        if let Some(last) = last {
+        self.had_failures |= failed;
+        if retrying {
+            self.retry_after = Some(Instant::now() + RECENT_RETRY_INTERVAL);
+        } else if failed {
+            self.retry_after
+                .get_or_insert_with(|| Instant::now() + RECENT_RETRY_INTERVAL);
+        }
+        if !retrying && let Some(last) = last {
             if let Some(scan) = self.recent.as_mut() {
                 scan.before = Some(last);
             } else {
@@ -244,6 +269,37 @@ impl Scan {
         }
         Ok((wrote, wrote))
     }
+}
+
+fn recent_failures(
+    conn: &Connection,
+    index_id: i64,
+    account: &AccountId,
+    embedder: EmbedderId,
+) -> Result<Vec<(MailKey, String)>> {
+    let mut select = conn.prepare_cached(
+        "SELECT m.date_unix, m.rowid, m.message_id FROM (
+             SELECT date_unix, rowid, message_id FROM messages WHERE account_id = ?1
+             ORDER BY date_unix DESC, rowid DESC LIMIT ?6
+         ) m
+         JOIN embedding_queue q ON q.account_id = ?1 AND q.message_id = m.message_id
+         WHERE q.failures > 0 AND q.failed_model = ?4 AND q.failed_version = ?5
+           AND NOT EXISTS (SELECT 1 FROM embedding_index_messages e
+                           WHERE e.index_id = ?2 AND e.message_id = m.message_id)
+         ORDER BY m.date_unix DESC, m.rowid DESC LIMIT ?3",
+    )?;
+    let rows = select.query_map(
+        params![
+            account.as_str(),
+            index_id,
+            INDEX_BATCH as i64,
+            embedder.model,
+            embedder.version,
+            PROMOTION_WINDOW
+        ],
+        read_candidate,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 fn missing_page(
