@@ -327,14 +327,12 @@ impl Scan {
                 None => {}
             }
         }
-        if (wrote || failed)
-            && let Some(healthy) = health
-        {
-            set_build_problem(
-                &tx,
-                index_id,
-                (!healthy).then_some(EmbeddingIndexProblem::InferenceFailed),
-            )?;
+        match health {
+            Some(true) if wrote || failed => set_build_problem(&tx, index_id, None)?,
+            Some(false) if failed => {
+                set_build_problem(&tx, index_id, Some(EmbeddingIndexProblem::InferenceFailed))?;
+            }
+            _ => {}
         }
         tx.commit()?;
         self.had_failures |= failed;

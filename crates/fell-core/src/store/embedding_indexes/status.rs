@@ -45,11 +45,23 @@ END;
 CREATE TRIGGER embedding_progress_message_delete AFTER DELETE ON messages
 BEGIN
     UPDATE embedding_mailbox_progress SET total = total - 1 WHERE account_id = old.account_id;
+    -- The message's indexed rows have already been deleted by the cascade.
+    -- Only a pending inference failure expires when the build is complete.
+    UPDATE embedding_index_progress SET problem = NULL
+    WHERE problem = 3 AND indexed = (SELECT total FROM embedding_mailbox_progress
+                                     WHERE account_id = old.account_id)
+      AND index_id IN (SELECT id FROM embedding_index_keys WHERE account_id = old.account_id);
 END;
 
 CREATE TRIGGER embedding_progress_index_insert AFTER INSERT ON embedding_index_messages
 BEGIN
-    UPDATE embedding_index_progress SET indexed = indexed + 1 WHERE index_id = new.index_id;
+    UPDATE embedding_index_progress
+    SET indexed = indexed + 1,
+        problem = CASE WHEN problem = 3
+                            AND indexed + 1 = (SELECT total FROM embedding_mailbox_progress
+                                               WHERE account_id = new.account_id)
+                       THEN NULL ELSE problem END
+    WHERE index_id = new.index_id;
 END;
 
 CREATE TRIGGER embedding_progress_index_delete AFTER DELETE ON embedding_index_messages

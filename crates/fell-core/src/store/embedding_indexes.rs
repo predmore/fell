@@ -388,6 +388,65 @@ mod tests {
     }
 
     #[test]
+    fn inference_error_does_not_return_when_new_work_arrives_after_completion() {
+        let store = Store::open_in_memory().unwrap();
+        let target = key("a", ProviderKind::Local, 2);
+        let id = seed(&store, &target.account);
+        store
+            .select_embedding_index(&target.account, Some(&target.provider), None)
+            .unwrap();
+        let index_id = store
+            .conn
+            .query_row(
+                "SELECT target_id FROM embedding_index_selection",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fail = || {
+            set_build_problem(
+                &store.conn,
+                index_id,
+                Some(EmbeddingIndexProblem::InferenceFailed),
+            )
+            .unwrap();
+        };
+        let status = || {
+            store
+                .embedding_index_status(&target.account)
+                .unwrap()
+                .unwrap()
+        };
+        fail();
+        assert_eq!(
+            status().last_error,
+            Some(EmbeddingIndexProblem::InferenceFailed)
+        );
+        assert!(
+            store
+                .replace_indexed_passages(&target, &id, input(), &[])
+                .unwrap()
+        );
+        assert!(store.promote_embedding_index(&target).unwrap());
+
+        let mut pending = msg("pending@x", None, None, "New mail", "");
+        pending.account_id = target.account.clone();
+        store.upsert_message(&pending).unwrap();
+        assert_eq!(status().state, EmbeddingIndexState::Building);
+        assert_eq!(status().last_error, None);
+
+        fail();
+        store
+            .conn
+            .execute("DELETE FROM messages WHERE message_id = 'pending@x'", [])
+            .unwrap();
+        store.upsert_message(&pending).unwrap();
+        assert_eq!((status().indexed, status().total), (1, 2));
+        assert_eq!(status().state, EmbeddingIndexState::Building);
+        assert_eq!(status().last_error, None);
+    }
+
+    #[test]
     fn retirement_waits_for_full_coverage_and_reselection_cancels_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("retirement.db");

@@ -174,13 +174,8 @@ impl Store {
         let active_key = active_id
             .map(|id| read_key_id(&tx, account, id))
             .transpose()?;
-        let (indexed, total, mut last_error) = progress(&tx, account, target_id)?;
-        let complete = indexed == total;
-        if complete && last_error == Some(EmbeddingIndexProblem::InferenceFailed) {
-            // The failing inputs may have been deleted while retries were pending.
-            last_error = None;
-        }
-        let ready = active_id == Some(target_id) && complete;
+        let (indexed, total, last_error) = progress(&tx, account, target_id)?;
+        let ready = active_id == Some(target_id) && indexed == total;
         let building_key = if ready {
             None
         } else {
