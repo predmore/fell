@@ -467,6 +467,19 @@ impl Panel {
         }
     }
 
+    pub fn discard_thread_ask(&mut self, account: &str) {
+        let Some(chips) = &mut self.held_chips else {
+            return;
+        };
+        let before = chips.len();
+        chips.retain(|chip| {
+            !matches!(chip, Chip::AskThread { account: attached, .. } if attached == account)
+        });
+        if chips.is_empty() && before > 0 {
+            self.drop_chip();
+        }
+    }
+
     pub fn has_thread_ask(&self, account: &str) -> bool {
         let queued = self
             .session()
