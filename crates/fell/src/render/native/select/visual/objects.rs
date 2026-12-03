@@ -49,34 +49,61 @@ impl ReaderSelection {
         count: usize,
     ) -> Option<Bounds<Pixels>> {
         let mut state = self.0.borrow_mut();
-        state.visual?;
+        let block = state.visual?.kind == VisualKind::Block;
         if state.press.is_some() {
             return None;
         }
         let current = state.current.clone()?;
         let anchor = state.resolve(&current.anchor.0)?;
         let head = state.resolve(&current.head)?;
+        let spans_source_lines = block
+            && matches!(object, Object::Quote(_) | Object::Paragraph)
+            && (anchor.0 != head.0
+                || state.leaves[head.0].source_line(anchor.1)
+                    != state.leaves[head.0].source_line(head.1));
+        // Vim leaves a block spanning source lines alone for quote objects.
+        if block && spans_source_lines && matches!(object, Object::Quote(_)) {
+            return state.head_line();
+        }
+        let keep_block = block
+            && match object {
+                Object::Word | Object::Big | Object::Quote(_) => true,
+                Object::Sentence => anchor != head,
+                Object::Paragraph => spans_source_lines,
+                Object::Bracket(_, _) => false,
+            };
+        let (kind, unit) = if keep_block {
+            (VisualKind::Block, Unit::Block)
+        } else if object == Object::Paragraph {
+            (VisualKind::Line, Unit::Line)
+        } else {
+            (VisualKind::Char, Unit::Char)
+        };
         let count = count.clamp(1, 10_000);
-        let (start, last) = state.object_span(object, around, count, anchor, head)?;
-        let lines = object == Object::Paragraph;
+        let (start, mut last) = state.object_span(object, around, count, anchor, head)?;
+        if keep_block && object == Object::Paragraph {
+            last.1 = state.leaves[last.0].source_line(last.1).start;
+        }
+        let block_edges = [
+            (keep_block && start == anchor)
+                .then_some(current.block_edges[0])
+                .flatten(),
+            (keep_block && last == head)
+                .then_some(current.block_edges[1])
+                .flatten(),
+        ];
         let (start_point, last_point) =
             (state.point(start.0, start.1), state.point(last.0, last.1));
         if let Some(current) = state.current.as_mut() {
             current.anchor = (start_point.clone(), start_point);
             current.head = last_point;
-            current.unit = if lines { Unit::Line } else { Unit::Char };
-            current.inclusive = !lines;
+            current.unit = unit;
+            current.inclusive = unit != Unit::Line;
             current.block_to_end = false;
-            current.block_edges = [None; 2];
+            current.block_edges = block_edges;
         }
         if let Some(visual) = state.visual.as_mut() {
-            // `ip` and `ap` select whole lines, and the others characters,
-            // as in Vim: `Viw` is characterwise.
-            visual.kind = if lines {
-                VisualKind::Line
-            } else {
-                VisualKind::Char
-            };
+            visual.kind = kind;
             visual.goal_x = None;
             visual.goal_row = None;
             visual.line_end = false;

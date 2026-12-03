@@ -837,6 +837,60 @@ fn a_missing_bracket_object_keeps_the_visual_block() {
 }
 
 #[test]
+fn word_and_quote_objects_keep_the_visual_block() {
+    for (key, expected) in [('w', "ed\ned"), ('W', "ed\ned"), ('"', "e\ne")] {
+        let (_app, mut window, state) = reader(
+            r#"<pre>one "red blue"
+two "red blue"</pre>"#,
+        );
+        start_block_at(&mut window, &state, 6);
+        moved(&mut window, &state, Move::Down, 1);
+        object(&mut window, &state, key, false, 1);
+        redraw(&mut window);
+        assert_eq!(state.visual(), Some(VisualKind::Block));
+        assert_eq!(state.text().as_deref(), Some(expected));
+    }
+    let (_app, mut window, state) = reader(r#"<pre>one "red blue"</pre>"#);
+    start_block_at(&mut window, &state, 6);
+    object(&mut window, &state, '"', false, 1);
+    redraw(&mut window);
+    assert_eq!(state.visual(), Some(VisualKind::Block));
+    assert_eq!(state.text().as_deref(), Some("red blue"));
+}
+
+#[test]
+fn sentence_and_paragraph_objects_keep_extended_visual_blocks() {
+    let (_app, mut window, state) = reader("<pre>one red. Next.\ntwo red. Next.</pre>");
+    start_block_at(&mut window, &state, 5);
+    moved(&mut window, &state, Move::Down, 1);
+    object(&mut window, &state, 's', false, 1);
+    redraw(&mut window);
+    assert_eq!(state.visual(), Some(VisualKind::Block));
+    assert_eq!(state.text().as_deref(), Some("ed.\ned."));
+
+    for (html, around, expected) in [
+        (
+            "<pre>abc def\nabc def\nabc def\n\nx</pre>",
+            false,
+            "abc d\nabc d\nabc d",
+        ),
+        (
+            "<pre>abc def\nabc def\n\nlast line</pre>",
+            true,
+            "abc d\nabc d\n\nlast",
+        ),
+    ] {
+        let (_app, mut window, state) = reader(html);
+        start_block_at(&mut window, &state, 4);
+        moved(&mut window, &state, Move::Down, 1);
+        object(&mut window, &state, 'p', around, 1);
+        redraw(&mut window);
+        assert_eq!(state.visual(), Some(VisualKind::Block));
+        assert_eq!(state.text().as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn swapping_block_corners_keeps_the_same_columns_in_proportional_text() {
     let (_app, mut window, state) =
         reader("<p>mmmm</p><p>iiiiiiiiiiiiiiii</p><p>iiiiiiiiiiiiiiii</p>");
@@ -994,6 +1048,32 @@ fn visual_block_keeps_blank_middle_table_cells() {
     let expected = "Northfield\t\t97.6\nPass\t48\t61.3";
     assert_eq!(state.text().as_deref(), Some(expected));
     assert_eq!(state.reply_text().as_deref(), Some(expected));
+}
+
+#[test]
+fn nested_table_blocks_keep_outer_fields_without_an_empty_outer_record() {
+    let (_app, mut window, state) = reader(concat!(
+        "<table border=1><tr><td>Outside</td><td><table border=1>",
+        "<tr><td>North</td><td>10</td></tr><tr><td>South</td><td>22</td></tr>",
+        "</table></td></tr><tr><td>Other</td><td>End</td></tr></table>",
+    ));
+    let texts = state.leaf_texts();
+    let leaf = |name| texts.iter().position(|text| text == name).unwrap();
+    for (start, expected) in [
+        ("North", "North\t10\nSouth\t22"),
+        ("Outside", "Outside\nNorth\t10\nSouth\t22"),
+    ] {
+        place(&mut window, &state, leaf(start), 0);
+        state.set_visual_kind(VisualKind::Block);
+        {
+            let mut inner = state.0.borrow_mut();
+            let end = inner.point(leaf("22"), 1);
+            inner.current.as_mut().unwrap().head = end;
+        }
+        redraw(&mut window);
+        assert_eq!(state.text().as_deref(), Some(expected));
+        assert_eq!(state.reply_text().as_deref(), Some(expected));
+    }
 }
 
 #[test]

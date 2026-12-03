@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 
@@ -98,6 +98,7 @@ struct BlockRow {
 
 struct TableLine {
     top: Pixels,
+    parent: Option<(u32, u32)>,
     quote: u8,
     depth: Option<u8>,
     fields: Vec<Option<(Pixels, String)>>,
@@ -327,6 +328,7 @@ impl Block {
                     left,
                     TableLine {
                         top,
+                        parent: row.parent,
                         quote: row.quote,
                         depth: None,
                         fields: row
@@ -388,9 +390,29 @@ impl Block {
                 ));
             }
         }
+        // An outer row with selected text keeps its fields. If only a
+        // nested table contributes text, its rows already carry the copy.
+        let mut containing_rows = HashSet::new();
+        for (_, line) in table_lines
+            .values()
+            .filter(|(_, line)| line.depth.is_some())
+        {
+            let mut parent = line.parent;
+            while let Some(id) = parent {
+                if !containing_rows.insert(id) {
+                    break;
+                }
+                parent = table_lines.get(&id).and_then(|(_, line)| line.parent);
+            }
+        }
         // Rows side by side (nested tables in one outer row) share a top:
         // left to right, the same on every copy. The sort below is stable.
-        let mut tables: Vec<_> = table_lines.into_values().collect();
+        let mut tables: Vec<_> = table_lines
+            .into_iter()
+            .filter_map(|(id, row)| {
+                (row.1.depth.is_some() || !containing_rows.contains(&id)).then_some(row)
+            })
+            .collect();
         tables.sort_by(|a, b| {
             f32::from(a.1.top)
                 .total_cmp(&f32::from(b.1.top))

@@ -2026,10 +2026,11 @@ impl TableElement {
         continuations: Vec<select::RowspanContinuation>,
     ) -> gpui::Div {
         let id = (self.id, index as u32);
+        let parent = self.layout.select.cell.map(|(table, row, _)| (table, row));
         let quote = self.layout.select.quote;
         let continuations = (!continuations.is_empty()).then(|| Rc::from(continuations));
         row.on_children_prepainted(move |cells, _, _| {
-            select::register_table_row(id, quote, cells, continuations.clone());
+            select::register_table_row(id, parent, quote, cells, continuations.clone());
         })
     }
 
