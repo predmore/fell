@@ -57,9 +57,9 @@ impl Density {
                 gap: 1.0,
             },
             Self::Comfortable => Rows {
-                height: 68.0,
-                ink: 44.0,
-                gap: 3.0,
+                height: 72.0,
+                ink: 46.0,
+                gap: 4.0,
             },
             Self::Spacious => Rows {
                 height: 80.0,
@@ -159,7 +159,7 @@ mod tests {
         assert_eq!(from.lerp(to, 0.0, 1.0), from);
         assert_eq!(from.lerp(to, 1.0, 1.0), to);
         let half = from.lerp(to, 0.5, 2.0);
-        assert_eq!(half.height, 62.0);
+        assert_eq!(half.height, 64.0);
         assert_eq!((half.height * 2.0).fract(), 0.0);
         let third = from.lerp(to, 0.33, 2.0);
         assert_eq!((third.height * 2.0).fract(), 0.0);

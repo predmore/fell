@@ -295,6 +295,8 @@ impl Preference {
 const SPLIT_RANGE: std::ops::RangeInclusive<f64> = 0.22..=0.52;
 /// [`SPLIT_RANGE`] in thousandths, the unit [`Values::pane_split`] keeps.
 pub const SPLIT_THOUSANDTHS: std::ops::RangeInclusive<u16> = 220..=520;
+/// Default list share for profiles without a saved split.
+pub(crate) const DEFAULT_SPLIT_THOUSANDTHS: u16 = 420;
 /// `h` and `l` move the divider in steps of 2 % of the window.
 const SPLIT_STEP: u16 = 20;
 
@@ -390,7 +392,7 @@ impl Default for Values {
             theme: ColorScheme::System,
             font_size: None,
             density: Density::default(),
-            pane_split: 380,
+            pane_split: DEFAULT_SPLIT_THOUSANDTHS,
             agent_panel_width: None,
             reduce_motion: Motion::environment_preference(),
             read_dwell_ms: 0,

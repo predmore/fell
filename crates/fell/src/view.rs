@@ -885,16 +885,14 @@ fn unconfirmed_move_notice(session: &Session, outcome: UnconfirmedServerMove) ->
     (outcome.id, toast)
 }
 
-/// Height of one thread row. Rows never change height, so the list can
-/// place, scroll to and animate any row from its index.
-#[cfg(test)]
-const ROW_PX: f32 = 68.0;
-#[cfg(test)]
-const ROW_INK_PX: f32 = 44.0;
-#[cfg(test)]
-const ROW_INK_INSET: f32 = 12.0;
 #[cfg(test)]
 const TEST_ROWS: Rows = density::Density::Comfortable.rows();
+#[cfg(test)]
+const ROW_PX: f32 = TEST_ROWS.height;
+#[cfg(test)]
+const ROW_INK_PX: f32 = TEST_ROWS.ink;
+#[cfg(test)]
+const ROW_INK_INSET: f32 = (ROW_PX - ROW_INK_PX) / 2.0;
 use crate::motion::LONG_GLIDE_PX;
 
 const FIRST_PREVIEW_WAIT: Duration = Duration::from_millis(1500);
@@ -11379,7 +11377,8 @@ fn thread_line_two(
     } else {
         theme.foreground
     };
-    let max_subject = row_widths::SUBJECT_MAX.min(text_width);
+    // Cap long subjects to keep room for the preview in a narrow split.
+    let max_subject = row_widths::SUBJECT_MAX.min((text_width * 0.5).floor());
     let box_w = frame.subject_w.min(max_subject);
     let room = frame.subject_room.min(max_subject);
     // Shape at the new weight once and reveal it through the moving box.
@@ -18478,17 +18477,19 @@ mod tests {
 
     #[test]
     fn visible_arrivals_keep_their_painted_start_when_only_padding_overlaps() {
-        use super::{ROW_PX, keep_ordered_starts};
+        use super::{TEST_ROWS, keep_ordered_starts};
 
-        let h = ROW_PX;
+        let h = TEST_ROWS.height;
+        let padding_only = TEST_ROWS.ink_inset() - 1.0;
+        let overlaps_ink = TEST_ROWS.ink_inset() + 1.0;
         let indices = [("above", 0), ("arrival", 1), ("below", 2)].into();
         for (above, below, visible, kept) in [
-            (8.0, 2.0 * h - 8.0, true, true),
-            (13.0, 2.0 * h - 8.0, true, false),
-            (8.0, 2.0 * h - 13.0, true, false),
+            (padding_only, 2.0 * h - padding_only, true, true),
+            (overlaps_ink, 2.0 * h - padding_only, true, false),
+            (padding_only, 2.0 * h - overlaps_ink, true, false),
             (2.0 * h, 3.0 * h, true, false),
             (-2.0 * h, -h, true, false),
-            (8.0, 2.0 * h - 8.0, false, false),
+            (padding_only, 2.0 * h - padding_only, false, false),
         ] {
             let mut before = vec![
                 ("above".into(), above),
@@ -18499,7 +18500,7 @@ mod tests {
                 &mut before,
                 &indices,
                 &[("arrival", visible)].into(),
-                crate::view::TEST_ROWS,
+                TEST_ROWS,
             );
             assert_eq!(
                 before
