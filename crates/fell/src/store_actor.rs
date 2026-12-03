@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use fell_agent::MailCitation;
 use fell_core::{
     AccountId, ListKey, MessageId, Result as CoreResult, Store, ThreadId,
-    ai_policy::{AiFeature, AiPolicy},
+    ai_policy::{AiFeature, AiFeatureSettings, AiPolicy},
     diagnostic,
 };
 use futures::channel::{mpsc::UnboundedSender, oneshot};
@@ -39,6 +39,22 @@ impl std::fmt::Display for AskHarnessError {
             Self::Configuration(problem) => std::fmt::Display::fmt(problem, out),
         }
     }
+}
+
+fn ask_harness_for(
+    settings: &AiFeatureSettings,
+    config: impl FnOnce() -> Result<crate::agent_config::Config, crate::agent_config::Problem>,
+) -> Result<Option<String>, AskHarnessError> {
+    if !settings.enabled {
+        return Ok(None);
+    }
+    let config = config().map_err(AskHarnessError::Configuration)?;
+    Ok(
+        match settings.policy(config.selected(), |id| config.locality(id)) {
+            AiPolicy::Allowed { harness_id, .. } => Some(harness_id),
+            AiPolicy::Denied(_) => None,
+        },
+    )
 }
 
 #[derive(Default)]
@@ -224,16 +240,7 @@ impl StoreClient {
                 let settings = store
                     .ai_feature_settings(&account, AiFeature::Ask)
                     .map_err(|_| AskHarnessError::Storage)?;
-                if !settings.enabled {
-                    return Ok(None);
-                }
-                let config =
-                    crate::agent_config::current().map_err(AskHarnessError::Configuration)?;
-                let policy = settings.policy(config.selected(), |id| config.locality(id));
-                Ok(match policy {
-                    AiPolicy::Allowed { harness_id, .. } => Some(harness_id),
-                    AiPolicy::Denied(_) => None,
-                })
+                ask_harness_for(&settings, crate::agent_config::current)
             },
             None,
         );
@@ -653,52 +660,22 @@ mod tests {
 
     #[test]
     fn enabled_ask_reports_an_invalid_harness_config() {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-        let Some(_root) = fell_core::test_support::in_isolated_process() else {
-            return;
+        let settings = AiFeatureSettings {
+            enabled: true,
+            harness_override: None,
         };
-        let config = crate::agent_config::path().unwrap();
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(config.parent().unwrap())
-            .unwrap();
-        std::fs::write(&config, "[unfinished").unwrap();
-        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-        let fixture = crate::fixtures::fixture_account();
-        let account = fixture.id.clone();
-        let (client, ready) = spawn(move || {
-            let store = Store::open_in_memory().unwrap();
-            store.upsert_account(&fixture).unwrap();
-            (store, ())
-        });
-        futures::executor::block_on(async {
-            ready.await.unwrap();
-            assert!(client.ask_harness(account.clone()).await.unwrap().is_none());
-            let enabled = account.clone();
-            client
-                .call(move |store| {
-                    store.set_ai_feature_settings(
-                        &enabled,
-                        AiFeature::Ask,
-                        &fell_core::ai_policy::AiFeatureSettings {
-                            enabled: true,
-                            harness_override: None,
-                        },
-                    )
-                })
-                .await
+        let invalid_config = || crate::agent_config::parse("[unfinished");
+        assert!(matches!(
+            ask_harness_for(&settings, invalid_config),
+            Err(AskHarnessError::Configuration(
+                crate::agent_config::Problem::Invalid(_)
+            ))
+        ));
+        assert!(
+            ask_harness_for(&AiFeatureSettings::default(), invalid_config)
                 .unwrap()
-                .unwrap();
-            assert!(matches!(
-                client.ask_harness(account).await,
-                Err(AskHarnessError::Configuration(
-                    crate::agent_config::Problem::Invalid(_)
-                ))
-            ));
-        });
+                .is_none()
+        );
     }
 
     #[test]
