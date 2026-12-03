@@ -33,6 +33,7 @@ pub mod store;
 pub mod sync;
 #[doc(hidden)]
 pub mod test_support;
+pub mod thread_summary;
 pub mod threading;
 pub mod triage_suggestions;
 

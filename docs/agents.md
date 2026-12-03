@@ -244,6 +244,14 @@ Use `[m:<message_id>]` or `[t:<thread_id>]` to cite a Fell tool result in an
 agent answer, using the ID as returned. Short citation keys such as `m1`
 belong to the context result that assigned them.
 
+## Thread summaries
+
+The local thread-summary cache stores the generated text, the message
+targets of its citations, the context hash, the harness ID and generation
+time. A changed context makes the saved summary stale. It remains readable
+with its original citation targets until it is replaced, purged, or the
+conversation leaves the local mailbox.
+
 ## Thread notes
 
 Turn on Annotate for an agent in Fell's Agents section, or run `fell-mcp grant AGENT --annotate` with any other scope flags the agent should retain. The scope starts off. `annotate_thread` takes a thread ID, a reason for the action log, and a plain-text summary of up to 1,024 UTF-8 bytes, suggested actions, or both. An agent's newest note replaces its previous note on the thread.
