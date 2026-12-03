@@ -184,6 +184,17 @@ impl Panel {
             .find(|session| session.account == account)
     }
 
+    pub fn session_at_generation_mut(
+        &mut self,
+        account: &str,
+        generation: u64,
+    ) -> Option<&mut Session> {
+        self.sessions
+            .iter_mut()
+            .rev()
+            .find(|session| session.account == account && session.generation == generation)
+    }
+
     pub fn mode_session(&self) -> Option<&Session> {
         self.session()
             .filter(|session| session.state == HostState::Ready && !session.modes.is_empty())
@@ -455,9 +466,10 @@ impl Panel {
         }
     }
 
-    pub fn has_thread_ask(&self) -> bool {
+    pub fn has_thread_ask(&self, account: &str) -> bool {
         let queued = self
             .session()
+            .filter(|session| session.account == account)
             .and_then(|session| session.queue.as_ref())
             .map_or(&[][..], |queue| queue.chips.as_slice());
         self.held_chips
@@ -465,7 +477,7 @@ impl Panel {
             .unwrap_or_default()
             .iter()
             .chain(queued)
-            .any(|chip| matches!(chip, Chip::AskThread { .. }))
+            .any(|chip| matches!(chip, Chip::AskThread { account: attached, .. } if attached == account))
     }
 
     /// Send what the prompt holds: now, or queued behind a running turn or
