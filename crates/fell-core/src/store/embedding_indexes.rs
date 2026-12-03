@@ -2,21 +2,24 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{Store, immediate_transaction};
+use super::{Store, begin_immediate, immediate_transaction};
 use crate::embed::{decode_vector, encode_vector};
 use crate::{AccountId, Error, MessageId, ProviderId, ProviderKind, Result};
 
 mod legacy;
 mod retirement;
 mod selection;
+mod status;
 pub use legacy::LegacyEmbeddingImport;
 pub(super) use retirement::SCHEMA as RETIREMENT_SCHEMA;
 pub(crate) use retirement::{purge_retired_embedding_page, queue_retired_indexes};
-pub use selection::EmbeddingIndexStatus;
 pub(super) use selection::SCHEMA as SELECTION_SCHEMA;
 pub(crate) use selection::{
     PROMOTION_WINDOW, SearchSelection, ensure_search_log, search_selection,
 };
+pub(super) use status::ensure_progress;
+pub(crate) use status::set_build_problem;
+pub use status::{EmbeddingIndexProblem, EmbeddingIndexState, EmbeddingIndexStatus};
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS embedding_index_keys (
@@ -299,6 +302,168 @@ mod tests {
             body: "Due Friday",
             hash: "test-hash",
         }
+    }
+
+    #[test]
+    fn progress_migrates_existing_keys_and_follows_source_changes_and_purges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.db");
+        let store = Store::open_for_part_fetch(&path).unwrap();
+        let target = key("a", ProviderKind::Local, 2);
+        let id = seed(&store, &target.account);
+        // Recreate the schema and writes from the previous release.
+        store
+            .conn
+            .execute_batch(
+                "DROP TRIGGER embedding_progress_register;
+             DROP TRIGGER embedding_progress_purge;
+             DROP TRIGGER embedding_progress_message_insert;
+             DROP TRIGGER embedding_progress_message_delete;
+             DROP TRIGGER embedding_progress_index_insert;
+             DROP TRIGGER embedding_progress_index_delete;
+             DROP TABLE embedding_index_progress;
+             DROP TABLE embedding_mailbox_progress;",
+            )
+            .unwrap();
+        store
+            .select_embedding_index(&target.account, Some(&target.provider), None)
+            .unwrap();
+        assert!(
+            store
+                .replace_indexed_passages(&target, &id, input(), &[])
+                .unwrap()
+        );
+        drop(store);
+
+        let store = Store::open_existing_without_index(&path).unwrap();
+        let status = || {
+            store
+                .embedding_index_status(&target.account)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!((status().indexed, status().total), (1, 1));
+        assert_eq!(status().state, EmbeddingIndexState::Building);
+        assert!(store.promote_embedding_index(&target).unwrap());
+        assert_eq!(status().state, EmbeddingIndexState::Ready);
+        assert!(
+            store
+                .replace_indexed_passages(&target, &id, input(), &[vec![1.0, 0.0]])
+                .unwrap()
+        );
+        assert_eq!((status().indexed, status().total), (1, 1));
+
+        let mut edited = msg("m@x", None, None, "Invoice", "Changed body");
+        edited.account_id = target.account.clone();
+        store.upsert_message(&edited).unwrap();
+        assert_eq!((status().indexed, status().total), (0, 1));
+        assert_eq!(status().state, EmbeddingIndexState::Building);
+        let edited_input = EmbeddingInput {
+            body: "Changed body",
+            ..input()
+        };
+        assert!(
+            store
+                .replace_indexed_passages(&target, &id, edited_input, &[])
+                .unwrap()
+        );
+        store
+            .conn
+            .execute("DELETE FROM messages WHERE account_id = 'a'", [])
+            .unwrap();
+        assert_eq!((status().indexed, status().total), (0, 0));
+
+        store.purge_embedding_index(&target).unwrap();
+        assert!(
+            store
+                .embedding_index_status(&target.account)
+                .unwrap()
+                .is_none()
+        );
+        store.upsert_message(&edited).unwrap();
+        store
+            .select_embedding_index(&target.account, Some(&target.provider), None)
+            .unwrap();
+        assert_eq!((status().indexed, status().total), (0, 1));
+    }
+
+    #[test]
+    fn inference_errors_follow_coverage_when_messages_are_indexed_or_deleted() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .pragma_update(None, "recursive_triggers", false)
+            .unwrap();
+        let target = key("a", ProviderKind::Local, 2);
+        let id = seed(&store, &target.account);
+        store
+            .select_embedding_index(&target.account, Some(&target.provider), None)
+            .unwrap();
+        let index_id = store
+            .conn
+            .query_row(
+                "SELECT target_id FROM embedding_index_selection",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fail = || {
+            set_build_problem(
+                &store.conn,
+                index_id,
+                Some(EmbeddingIndexProblem::InferenceFailed),
+            )
+            .unwrap();
+        };
+        let status = || {
+            store
+                .embedding_index_status(&target.account)
+                .unwrap()
+                .unwrap()
+        };
+        fail();
+        assert_eq!(
+            status().last_error,
+            Some(EmbeddingIndexProblem::InferenceFailed)
+        );
+        assert!(
+            store
+                .replace_indexed_passages(&target, &id, input(), &[])
+                .unwrap()
+        );
+        assert!(store.promote_embedding_index(&target).unwrap());
+
+        let mut pending = msg("pending@x", None, None, "New mail", "");
+        pending.account_id = target.account.clone();
+        store.upsert_message(&pending).unwrap();
+        assert_eq!(status().state, EmbeddingIndexState::Building);
+        assert_eq!(status().last_error, None);
+
+        fail();
+        assert!(
+            store
+                .delete_message(&target.account, &pending.headers.message_id)
+                .unwrap()
+        );
+        store.upsert_message(&pending).unwrap();
+        assert_eq!((status().indexed, status().total), (1, 2));
+        assert_eq!(status().state, EmbeddingIndexState::Building);
+        assert_eq!(status().last_error, None);
+
+        // Deleting an indexed message leaves the unindexed one pending.
+        // Its error remains and fresh mail cannot make this look complete.
+        fail();
+        assert!(store.delete_message(&target.account, &id).unwrap());
+        assert_eq!((status().indexed, status().total), (0, 1));
+        let mut fresh = msg("fresh@x", None, None, "More mail", "");
+        fresh.account_id = target.account.clone();
+        store.upsert_message(&fresh).unwrap();
+        assert_eq!((status().indexed, status().total), (0, 2));
+        assert_eq!(status().state, EmbeddingIndexState::Error);
+        assert_eq!(
+            status().last_error,
+            Some(EmbeddingIndexProblem::InferenceFailed)
+        );
     }
 
     #[test]
