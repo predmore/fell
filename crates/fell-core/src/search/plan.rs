@@ -5,14 +5,20 @@ use serde::{Deserialize, Serialize};
 use super::{operator_values, parse_date_bound, scan_query};
 use crate::{Error, Result};
 
+mod assistance;
 mod correspondents;
 mod dates;
 
+pub use assistance::SearchPlanHints;
 pub use correspondents::{PlanCandidate, PlanOutcome, plan};
 
 pub(super) const OPERATORS: &[&str] = &[
     "from", "to", "subject", "in", "label", "has", "is", "before", "after", "priority", "category",
 ];
+
+const MAX_TEXT_CHARS: usize = 4096;
+const MAX_FILTERS: usize = 32;
+const MAX_FILTER_VALUE_CHARS: usize = 512;
 
 /// A query in the same grammar used by keyword, hybrid and MCP search.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +89,7 @@ impl Operator {
     fn validate(&self) -> Result<()> {
         let (key, value) = self.parts();
         if value.is_empty()
-            || value.len() > 512
+            || value.chars().take(MAX_FILTER_VALUE_CHARS + 1).count() > MAX_FILTER_VALUE_CHARS
             || value.trim() != value
             || value.chars().any(char::is_control)
         {
@@ -108,8 +114,8 @@ impl Operator {
 impl QueryPlan {
     /// Validate a plan from an untrusted source before using its rendered query.
     pub fn validate(&self) -> Result<()> {
-        if self.text.len() > 4096
-            || self.filters.len() > 32
+        if self.text.chars().take(MAX_TEXT_CHARS + 1).count() > MAX_TEXT_CHARS
+            || self.filters.len() > MAX_FILTERS
             || self.text.chars().any(char::is_control)
         {
             return Err(Error::Search("invalid search plan size or text".into()));

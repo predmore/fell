@@ -15,6 +15,7 @@ use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 pub use acp_runner::{AcpRunner, AiLaunch, AiSummaryMcp};
 pub use fell_api::ai::AiFeature;
+pub(super) use fell_api::ai::is_text_shaping_control;
 pub(crate) use queue::TaskSlot;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -99,7 +100,7 @@ impl AiTaskOutput {
         if !schema.is_valid(&value) {
             return Err(AiError::InvalidOutput);
         }
-        sanitize(&mut value, task.feature == AiFeature::DraftAssist)?;
+        sanitize(&mut value, Some(task.feature))?;
         if !schema.is_valid(&value) {
             return Err(AiError::InvalidOutput);
         }
@@ -111,43 +112,42 @@ fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, AiError> {
     jsonschema::validator_for(schema).map_err(|_| AiError::RunnerFailed)
 }
 
-fn sanitize(value: &mut Value, preserve_draft_shaping: bool) -> Result<(), AiError> {
+fn sanitize(value: &mut Value, feature: Option<AiFeature>) -> Result<(), AiError> {
+    let search_plan = feature.filter(|feature| *feature == AiFeature::PlainEnglishSearch);
     match value {
+        Value::String(text) if search_plan.is_some() => {
+            *text = text
+                .chars()
+                .filter(|&ch| safe_character(ch) || is_text_shaping_control(ch))
+                .map(|ch| match ch {
+                    '\n' | '\t' => ' ',
+                    _ => ch,
+                })
+                .collect();
+        }
         Value::String(text) => text.retain(safe_character),
         Value::Array(items) => items
             .iter_mut()
-            .try_for_each(|item| sanitize(item, false))?,
+            .try_for_each(|item| sanitize(item, search_plan))?,
         Value::Object(fields) => {
             for (key, value) in fields {
                 // Rewriting a key could change its meaning or overwrite another field.
                 if !key.chars().all(|ch| !ch.is_control() && safe_character(ch)) {
                     return Err(AiError::InvalidOutput);
                 }
-                if preserve_draft_shaping
+                if feature == Some(AiFeature::DraftAssist)
                     && key == "body"
                     && let Value::String(text) = value
                 {
                     text.retain(|ch| is_text_shaping_control(ch) || safe_character(ch));
                 } else {
-                    sanitize(value, false)?;
+                    sanitize(value, search_plan)?;
                 }
             }
         }
         _ => {}
     }
     Ok(())
-}
-
-pub(super) fn is_text_shaping_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{180b}'..='\u{180d}'
-            | '\u{180f}'
-            | '\u{200c}'
-            | '\u{200d}'
-            | '\u{fe00}'..='\u{fe0f}'
-            | '\u{e0100}'..='\u{e01ef}'
-    )
 }
 
 fn safe_character(ch: char) -> bool {
@@ -378,7 +378,22 @@ mod tests {
     }
 
     #[test]
-    fn only_an_assisted_draft_body_keeps_shaping_controls() {
+    fn plain_english_search_preserves_shaping_in_text_and_filter_values() {
+        let mut task = task();
+        task.feature = AiFeature::PlainEnglishSearch;
+        task.input_ids.clear();
+        task.max_output_bytes = 512;
+        let runner = ScriptedRunner::new([ScriptedResponse::json(json!({
+            "text": "نامه\u{200c}ها\n❤\u{fe0f}\u{202e}",
+            "filters": [{"operator": "from", "value": "علی\u{200c}رضا\tمیرزایی"}]
+        }))]);
+        let answer = runner.run(task).unwrap().into_json();
+        assert_eq!(answer["text"], "نامه\u{200c}ها ❤\u{fe0f}");
+        assert_eq!(answer["filters"][0]["value"], "علی\u{200c}رضا میرزایی");
+    }
+
+    #[test]
+    fn draft_assistance_keeps_shaping_controls_in_its_body() {
         let shaped = "❤\u{fe0f}\u{200d}🔥";
         let raw = json!({"body": shaped, "other": shaped}).to_string();
         let mut task = task();

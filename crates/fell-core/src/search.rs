@@ -37,7 +37,7 @@ mod plan;
 pub(crate) mod semantic;
 
 pub use fell_api::search::operator_values;
-pub use plan::{Operator, PlanCandidate, PlanOutcome, QueryPlan, plan};
+pub use plan::{Operator, PlanCandidate, PlanOutcome, QueryPlan, SearchPlanHints, plan};
 
 #[cfg(test)]
 mod hybrid_tests;

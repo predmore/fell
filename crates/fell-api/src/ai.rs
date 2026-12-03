@@ -152,3 +152,16 @@ impl TriagePriority {
         }
     }
 }
+
+/// Controls and selectors needed to shape ordinary text in some scripts and emoji.
+pub fn is_text_shaping_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{180b}'..='\u{180d}'
+            | '\u{180f}'
+            | '\u{200c}'
+            | '\u{200d}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
+}
