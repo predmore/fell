@@ -290,6 +290,46 @@ fn headless_task_collects_one_validated_answer() {
 }
 
 #[test]
+fn headless_search_has_no_mailbox_tools_or_input_ids() {
+    isolated(
+        "headless_search_has_no_mailbox_tools_or_input_ids",
+        true,
+        |root| {
+            use fell_agent::ai::search::SearchTranslation;
+
+            let plan = json!({"text": "receipts", "filters": []});
+            let fixture = Fixture::new(root, json!({"turns": [[message(&plan.to_string())]]}));
+            let task = SearchTranslation {
+                query: "find receipts",
+                labels: &["Finance".into()],
+                sender_names: &["Ada".into()],
+            }
+            .task(
+                "private-account-id".into(),
+                json!({"type": "object"}),
+                AiCancel::default(),
+            )
+            .unwrap();
+            assert_eq!(ai_runner(&fixture).run(task).unwrap().json(), &plan);
+            assert_eq!(fixture.records("new")[0]["mcpServers"], json!([]));
+            let prompt = fixture.records("prompt").pop().unwrap();
+            let text = prompt["prompt"][1]["text"].as_str().unwrap();
+            assert!(text.contains("Mailbox IDs: []"));
+            assert!(text.contains(r#""query":"find receipts""#));
+            assert!(text.contains(r#""untrusted_label_names":["Finance"]"#));
+            assert!(text.contains(r#""untrusted_sender_names":["Ada"]"#));
+            assert!(text.contains("needs-reply"));
+            assert!(text.contains("YYYY-MM-DD"));
+            assert!(
+                !std::fs::read_to_string(&fixture.report)
+                    .unwrap()
+                    .contains("private-account-id")
+            );
+        },
+    );
+}
+
+#[test]
 fn headless_summary_offers_only_its_scoped_fell_mcp_server() {
     isolated(
         "headless_summary_offers_only_its_scoped_fell_mcp_server",

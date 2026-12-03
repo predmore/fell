@@ -225,6 +225,13 @@ harness text.
 Feature tests use `ScriptedRunner` for canned replies and failures. The
 headless ACP tests use the same fake harness as the agent panel.
 
+### Plain-English search tasks
+
+The translation prompt contains the query, allowed search operators and
+their fixed values, and bounded lists of label and sender display names from
+the account. The names are untrusted data. The task has no mailbox tools
+and returns a search plan for review.
+
 ### Compose assistance
 
 Reply drafting names the thread and the message the draft replies to in the
