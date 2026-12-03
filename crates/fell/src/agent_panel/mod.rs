@@ -522,6 +522,10 @@ impl Panel {
         if !has_text {
             return Vec::new();
         }
+        if session.queue.is_some() {
+            session.queue(&text, chips);
+            return self.send_queue().into_iter().collect();
+        }
         session.push_user(text.clone(), chips.clone());
         vec![Effect::Send { text, chips }]
     }

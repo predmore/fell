@@ -474,8 +474,27 @@ fn later_prompts_wait_for_the_ask_consent_check() {
     panel.key(enter(), &Context::default(), now);
     assert!(panel.session().unwrap().queue.is_some());
     assert!(panel.send_queue().is_none());
-    panel.session_mut().unwrap().checking_ask = false;
-    assert!(matches!(panel.send_queue(), Some(Effect::Send { .. })));
+    let session = panel.session_mut().unwrap();
+    session.checking_ask = false;
+    session.turn = Some(TurnId(1));
+    type_text(&mut panel, "What about Thursday?", now);
+    assert_eq!(press(&mut panel, enter(), now), Outcome::done());
+    assert!(panel.send_queue().is_none());
+    panel.session_mut().unwrap().apply(
+        HostEvent::TurnEnded {
+            turn: TurnId(1),
+            reason: TurnEndReason::Cancelled,
+        },
+        now,
+    );
+    type_text(&mut panel, "And Friday?", now);
+    assert_eq!(
+        press(&mut panel, enter(), now),
+        Outcome::one(Effect::Send {
+            text: "And what about Wednesday?\n\nWhat about Thursday?\n\nAnd Friday?".into(),
+            chips: Vec::new(),
+        })
+    );
 }
 
 #[test]
