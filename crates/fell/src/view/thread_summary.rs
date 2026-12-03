@@ -22,11 +22,17 @@ use super::{Inbox, InboxWindow, Live, MESSAGE_PAD_PX, ReaderColumns, Theme, acco
 #[derive(Default)]
 pub(super) struct View {
     card: Option<Card>,
-    related: Option<ThreadId>,
+    related: Option<RelatedThread>,
     generation: u64,
     pub(super) scroll_to_card: bool,
     /// Paint state retained while the reader is leaving the screen.
     pub(super) painted: Option<Rc<Frame>>,
+}
+
+#[derive(Clone)]
+struct RelatedThread {
+    thread: ThreadId,
+    opened: bool,
 }
 
 struct Card {
@@ -105,7 +111,7 @@ impl View {
         } else if self
             .related
             .as_ref()
-            .is_some_and(|id| id.as_str() == thread)
+            .is_some_and(|related| related.opened && related.thread.as_str() == thread)
         {
             Some(Frame::Back(button(Control::Back)))
         } else {
@@ -120,9 +126,16 @@ impl View {
             .as_ref()
             .is_some_and(|card| card.thread.as_str() == thread)
         {
-            return self.related.take().is_some();
+            // The source may refresh while a citation's target is still loading.
+            return self.related.take_if(|related| related.opened).is_some();
         }
-        if self.related.as_ref().is_none_or(|id| id.as_str() != thread) {
+        if let Some(related) = self
+            .related
+            .as_mut()
+            .filter(|related| related.thread.as_str() == thread)
+        {
+            related.opened = true;
+        } else {
             self.card = None;
             self.related = None;
             self.scroll_to_card = false;
@@ -324,11 +337,9 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.session.agent_focused
-            || self
-                .summary
-                .related
-                .as_ref()
-                .is_none_or(|thread| self.open_thread.as_deref() != Some(thread.as_str()))
+            || self.summary.related.as_ref().is_none_or(|related| {
+                !related.opened || self.open_thread.as_deref() != Some(related.thread.as_str())
+            })
         {
             return false;
         }
@@ -361,11 +372,9 @@ impl Inbox {
                             .any(|text| text.citations.contains(citation))
                     })
             }
-            None => self
-                .summary
-                .related
-                .as_ref()
-                .is_some_and(|thread| displayed == Some(thread.as_str())),
+            None => self.summary.related.as_ref().is_some_and(|related| {
+                related.opened && displayed == Some(related.thread.as_str())
+            }),
         };
         if !current || self.open_thread != self.session.cursor_id {
             return;
@@ -413,7 +422,10 @@ impl Inbox {
                 if let Some((thread, message)) = resolved {
                     let previous_related = inbox.summary.related.clone();
                     if thread.as_str() != source.as_str() {
-                        inbox.summary.related = Some(ThreadId::new(thread.as_str()));
+                        inbox.summary.related = Some(RelatedThread {
+                            thread: ThreadId::new(thread.as_str()),
+                            opened: false,
+                        });
                     }
                     if !inbox.open_citation_thread(thread, message, location, window, cx) {
                         inbox.summary.related = previous_related;
@@ -924,6 +936,42 @@ mod tests {
                     inbox.conv_scroll.bounds_for_item(0).unwrap().size.height,
                     height
                 );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn refreshing_the_source_does_not_consume_a_pending_citation_return() {
+        let (mut app, window) = reader();
+        window
+            .update(&mut app, |inbox, _, cx| {
+                inbox.toggle_summary(cx);
+                let source = inbox.open_thread.clone().unwrap();
+                let target = "earlier-mail";
+                inbox.summary.scroll_to_card = false;
+                inbox.summary.related = Some(RelatedThread {
+                    thread: ThreadId::new(target),
+                    opened: false,
+                });
+
+                // A refresh can arrive before the citation's folder and thread load.
+                inbox.mark_open(source.clone(), None);
+                assert!(inbox.summary.related.is_some());
+                assert!(!inbox.summary.scroll_to_card);
+
+                inbox.mark_open(target.into(), None);
+                assert!(inbox.summary.card.is_some());
+                assert!(matches!(
+                    inbox.summary.frame(target, cx),
+                    Some(Frame::Back(_))
+                ));
+
+                // The reader may clear the old messages while loading the source again.
+                inbox.clear_open_message();
+                inbox.mark_open(source, None);
+                assert!(inbox.summary.related.is_none());
+                assert!(inbox.summary.scroll_to_card);
+                assert!(inbox.summary.card.is_some());
             })
             .unwrap();
     }
