@@ -45,7 +45,8 @@ END;
 CREATE TRIGGER embedding_progress_message_delete AFTER DELETE ON messages
 BEGIN
     UPDATE embedding_mailbox_progress SET total = total - 1 WHERE account_id = old.account_id;
-    -- The message's indexed rows have already been deleted by the cascade.
+    -- The cascade runs the indexed-row delete trigger before this one,
+    -- even with recursive_triggers disabled.
     -- Only a pending inference failure expires when the build is complete.
     UPDATE embedding_index_progress SET problem = NULL
     WHERE problem = 3 AND indexed = (SELECT total FROM embedding_mailbox_progress

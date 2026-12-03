@@ -388,8 +388,12 @@ mod tests {
     }
 
     #[test]
-    fn inference_error_does_not_return_when_new_work_arrives_after_completion() {
+    fn inference_errors_follow_coverage_when_messages_are_indexed_or_deleted() {
         let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .pragma_update(None, "recursive_triggers", false)
+            .unwrap();
         let target = key("a", ProviderKind::Local, 2);
         let id = seed(&store, &target.account);
         store
@@ -436,14 +440,30 @@ mod tests {
         assert_eq!(status().last_error, None);
 
         fail();
-        store
-            .conn
-            .execute("DELETE FROM messages WHERE message_id = 'pending@x'", [])
-            .unwrap();
+        assert!(
+            store
+                .delete_message(&target.account, &pending.headers.message_id)
+                .unwrap()
+        );
         store.upsert_message(&pending).unwrap();
         assert_eq!((status().indexed, status().total), (1, 2));
         assert_eq!(status().state, EmbeddingIndexState::Building);
         assert_eq!(status().last_error, None);
+
+        // Deleting an indexed message leaves the unindexed one pending.
+        // Its error remains and fresh mail cannot make this look complete.
+        fail();
+        assert!(store.delete_message(&target.account, &id).unwrap());
+        assert_eq!((status().indexed, status().total), (0, 1));
+        let mut fresh = msg("fresh@x", None, None, "More mail", "");
+        fresh.account_id = target.account.clone();
+        store.upsert_message(&fresh).unwrap();
+        assert_eq!((status().indexed, status().total), (0, 2));
+        assert_eq!(status().state, EmbeddingIndexState::Error);
+        assert_eq!(
+            status().last_error,
+            Some(EmbeddingIndexProblem::InferenceFailed)
+        );
     }
 
     #[test]
