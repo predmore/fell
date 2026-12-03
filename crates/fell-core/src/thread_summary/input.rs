@@ -1,6 +1,6 @@
 //! Prepare a summary from one account and compare cached summaries to current mail.
 
-use super::CachedThreadSummary;
+use super::{CachedThreadSummary, purge_revision};
 use crate::ai_policy::{AiDenial, AiFeature, AiPolicy, Locality};
 use crate::{AccountId, AiContext, ContextBuilder, Result, Store, ThreadId};
 
@@ -17,6 +17,7 @@ pub struct SummaryTaskInput {
     harness_id: String,
     locality: Locality,
     uses_panel_default: bool,
+    purge_revision: i64,
     context: AiContext,
 }
 
@@ -44,6 +45,10 @@ impl SummaryTaskInput {
 
     pub fn context(&self) -> &AiContext {
         &self.context
+    }
+
+    pub(super) fn purge_revision(&self) -> i64 {
+        self.purge_revision
     }
 }
 
@@ -86,6 +91,7 @@ impl Store {
             harness_id,
             locality,
             uses_panel_default: policy.harness_override.is_none(),
+            purge_revision: purge_revision(&read, account)?,
             context,
         }))
     }

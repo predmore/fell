@@ -3,9 +3,12 @@
 mod reply;
 
 use fell_api::ai::{ThreadSummary, valid_harness_id};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
 
-use crate::{AccountId, Error, Result, Store, ThreadId};
+use crate::ai_policy::{AiFeature, AiPolicy};
+use crate::store::begin_immediate;
+use crate::{AccountId, ContextBuilder, Error, Result, Store, ThreadId};
 
 pub use reply::{parse_summary_reply, summary_output_schema};
 
@@ -18,6 +21,10 @@ CREATE TABLE IF NOT EXISTS ai_thread_summaries (
     generated_unix INTEGER NOT NULL,
     summary_json TEXT NOT NULL,
     PRIMARY KEY (account_id, thread_id)
+);
+CREATE TABLE IF NOT EXISTS ai_summary_purge (
+    account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL
 );
 CREATE TRIGGER IF NOT EXISTS ai_thread_summaries_message_delete AFTER DELETE ON messages BEGIN
     DELETE FROM ai_thread_summaries
@@ -37,6 +44,14 @@ END;
 
 mod input;
 pub use input::{SummaryPreparation, SummaryTaskInput, ThreadSummaryStatus};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SummaryRecordOutcome {
+    Saved(Box<CachedThreadSummary>),
+    ContextChanged,
+    PolicyChanged,
+    Purged,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedThreadSummary {
@@ -91,21 +106,90 @@ impl Store {
         }))
     }
 
-    /// Store one complete, validated summary with the hash and citations of
-    /// the context used to generate it.
-    pub fn set_thread_summary(
+    /// Store a complete reply only while its consent and captured context
+    /// still apply. Sync and purge cannot race the final check and write.
+    pub fn record_thread_summary(
         &self,
-        account: &AccountId,
-        thread: &ThreadId,
-        row: &CachedThreadSummary,
-    ) -> Result<()> {
-        if !valid_harness_id(&row.harness_id) {
-            return Err(Error::Invalid("Invalid summary harness ID".into()));
+        input: &SummaryTaskInput,
+        value: Value,
+        generated_unix: i64,
+    ) -> Result<SummaryRecordOutcome> {
+        let summary = parse_summary_reply(value, input.context())?;
+        let context_hash = input.context().content_hash();
+        let account = input.account();
+        let thread = input.thread();
+        let tx = begin_immediate(&self.conn)?;
+        let settings = self.ai_feature_settings(account, AiFeature::Summary)?;
+        let policy = settings.policy(input.panel_harness(), |id| {
+            (id == input.harness_id()).then_some(input.locality())
+        });
+        if matches!(policy, AiPolicy::Denied(_)) {
+            return Ok(SummaryRecordOutcome::PolicyChanged);
         }
-        let summary_json = serde_json::to_string(&row.summary)
-            .map_err(|_| Error::Invalid("Could not store thread summary".into()))?;
-        let saved = self.conn.execute(
-            "INSERT INTO ai_thread_summaries
+        if purge_revision(&tx, account)? != input.purge_revision() {
+            return Ok(SummaryRecordOutcome::Purged);
+        }
+        match ContextBuilder::new(self).build_for_summary_in(&tx, account, thread) {
+            Ok(current) if current.content_hash() == context_hash => {}
+            Ok(_) | Err(Error::UnknownThread) => return Ok(SummaryRecordOutcome::ContextChanged),
+            Err(error) => return Err(error),
+        }
+        let row = CachedThreadSummary {
+            context_hash,
+            harness_id: input.harness_id().to_owned(),
+            generated_unix,
+            summary,
+        };
+        write_thread_summary(&tx, account, thread, &row)?;
+        self.seal_private_files()?;
+        tx.commit()?;
+        Ok(SummaryRecordOutcome::Saved(Box::new(row)))
+    }
+
+    /// Delete this feature's derived data for one account and invalidate
+    /// pending writes captured before the purge.
+    pub fn purge_thread_summaries(&self, account: &AccountId) -> Result<usize> {
+        let tx = begin_immediate(&self.conn)?;
+        let deleted = tx.execute(
+            "DELETE FROM ai_thread_summaries WHERE account_id = ?1",
+            [account.as_str()],
+        )?;
+        tx.execute(
+            "INSERT INTO ai_summary_purge (account_id, revision)
+             SELECT id, 1 FROM accounts WHERE id = ?1
+             ON CONFLICT(account_id) DO UPDATE SET revision = revision + 1",
+            [account.as_str()],
+        )?;
+        self.seal_private_files()?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+}
+
+fn purge_revision(conn: &Connection, account: &AccountId) -> Result<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT revision FROM ai_summary_purge WHERE account_id = ?1",
+            [account.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+fn write_thread_summary(
+    conn: &Connection,
+    account: &AccountId,
+    thread: &ThreadId,
+    row: &CachedThreadSummary,
+) -> Result<()> {
+    if !valid_harness_id(&row.harness_id) {
+        return Err(Error::Invalid("Invalid summary harness ID".into()));
+    }
+    let summary_json = serde_json::to_string(&row.summary)
+        .map_err(|_| Error::Invalid("Could not store thread summary".into()))?;
+    let saved = conn.execute(
+        "INSERT INTO ai_thread_summaries
                  (account_id, thread_id, context_hash, harness_id, generated_unix, summary_json)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE EXISTS (
                  SELECT 1 FROM messages WHERE account_id = ?1 AND thread_id = ?2
@@ -113,36 +197,26 @@ impl Store {
              ON CONFLICT(account_id, thread_id) DO UPDATE SET
                  context_hash = excluded.context_hash, harness_id = excluded.harness_id,
                  generated_unix = excluded.generated_unix, summary_json = excluded.summary_json",
-            params![
-                account.as_str(),
-                thread.as_str(),
-                row.context_hash.as_slice(),
-                row.harness_id,
-                row.generated_unix,
-                summary_json,
-            ],
-        )?;
-        if saved == 0 {
-            return Err(Error::UnknownThread);
-        }
-        self.seal_private_files()
+        params![
+            account.as_str(),
+            thread.as_str(),
+            row.context_hash.as_slice(),
+            row.harness_id,
+            row.generated_unix,
+            summary_json,
+        ],
+    )?;
+    if saved == 0 {
+        return Err(Error::UnknownThread);
     }
-
-    /// Delete this feature's derived data for one account.
-    pub fn purge_thread_summaries(&self, account: &AccountId) -> Result<usize> {
-        let deleted = self.conn.execute(
-            "DELETE FROM ai_thread_summaries WHERE account_id = ?1",
-            [account.as_str()],
-        )?;
-        self.seal_private_files()?;
-        Ok(deleted)
-    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ai_policy::{AiDenial, AiFeature, AiFeatureSettings, Locality};
+    use crate::store::context::format_context_hash;
     use crate::{Account, BackendKind};
     use fell_api::ai::{CitedSummaryText, SummaryActionItem, SummaryCitation};
 
@@ -218,9 +292,7 @@ mod tests {
                 store.cached_thread_summary(&account.id, &thread).unwrap(),
                 None
             );
-            store
-                .set_thread_summary(&account.id, &thread, &saved)
-                .unwrap();
+            write_thread_summary(&store.conn, &account.id, &thread, &saved).unwrap();
         }
         let store = Store::open(&db).unwrap();
         let read = store
@@ -244,10 +316,10 @@ mod tests {
         seed_thread(&store, &work.id, &thread);
         let saved = example();
         assert!(matches!(
-            store.set_thread_summary(&personal.id, &thread, &saved),
+            write_thread_summary(&store.conn, &personal.id, &thread, &saved),
             Err(Error::UnknownThread)
         ));
-        store.set_thread_summary(&work.id, &thread, &saved).unwrap();
+        write_thread_summary(&store.conn, &work.id, &thread, &saved).unwrap();
         assert_eq!(
             store.cached_thread_summary(&personal.id, &thread).unwrap(),
             None
@@ -255,12 +327,8 @@ mod tests {
         seed_thread(&store, &personal.id, &thread);
         let mut replacement = saved.clone();
         replacement.context_hash = [8; 32];
-        store
-            .set_thread_summary(&personal.id, &thread, &saved)
-            .unwrap();
-        store
-            .set_thread_summary(&personal.id, &thread, &replacement)
-            .unwrap();
+        write_thread_summary(&store.conn, &personal.id, &thread, &saved).unwrap();
+        write_thread_summary(&store.conn, &personal.id, &thread, &replacement).unwrap();
         assert_eq!(store.purge_thread_summaries(&work.id).unwrap(), 1);
         assert_eq!(
             store.cached_thread_summary(&work.id, &thread).unwrap(),
@@ -281,9 +349,7 @@ mod tests {
         let moved = ThreadId("merged".into());
         store.upsert_account(&account).unwrap();
         seed_thread(&store, &account.id, &original);
-        store
-            .set_thread_summary(&account.id, &original, &example())
-            .unwrap();
+        write_thread_summary(&store.conn, &account.id, &original, &example()).unwrap();
         store
             .conn
             .execute(
@@ -295,9 +361,7 @@ mod tests {
             store.cached_thread_summary(&account.id, &original).unwrap(),
             None
         );
-        store
-            .set_thread_summary(&account.id, &moved, &example())
-            .unwrap();
+        write_thread_summary(&store.conn, &account.id, &moved, &example()).unwrap();
         store
             .delete_message(&account.id, &crate::MessageId("message".into()))
             .unwrap();
@@ -315,9 +379,7 @@ mod tests {
         store.upsert_account(&account).unwrap();
         seed_thread(&store, &account.id, &thread);
         let saved = example();
-        store
-            .set_thread_summary(&account.id, &thread, &saved)
-            .unwrap();
+        write_thread_summary(&store.conn, &account.id, &thread, &saved).unwrap();
         store
             .conn
             .execute("UPDATE ai_thread_summaries SET summary_json = '{}'", [])
@@ -326,9 +388,7 @@ mod tests {
             store.cached_thread_summary(&account.id, &thread).unwrap(),
             None
         );
-        store
-            .set_thread_summary(&account.id, &thread, &saved)
-            .unwrap();
+        write_thread_summary(&store.conn, &account.id, &thread, &saved).unwrap();
         assert_eq!(
             store.cached_thread_summary(&account.id, &thread).unwrap(),
             Some(saved)
@@ -429,9 +489,7 @@ mod tests {
         assert_eq!(input.panel_harness(), Some("goose"));
         let mut cached = example();
         cached.context_hash = input.context().content_hash();
-        store
-            .set_thread_summary(&account.id, &thread, &cached)
-            .unwrap();
+        write_thread_summary(&store.conn, &account.id, &thread, &cached).unwrap();
         assert!(matches!(prepare(false), SummaryPreparation::Cached(row) if row == cached));
         assert!(matches!(prepare(true), SummaryPreparation::Generate(_)));
         let status = || {
@@ -451,9 +509,7 @@ mod tests {
         };
         assert_eq!(input.context().items[1].thread_id, earlier);
         cached.context_hash = input.context().content_hash();
-        store
-            .set_thread_summary(&account.id, &thread, &cached)
-            .unwrap();
+        write_thread_summary(&store.conn, &account.id, &thread, &cached).unwrap();
 
         insert_mail(&store, &account.id, &thread, "new-reply", 30);
         assert!(status().stale);
@@ -466,5 +522,127 @@ mod tests {
             )
             .unwrap();
         assert_eq!(status().cached, cached);
+    }
+
+    #[test]
+    fn recording_uses_the_original_citations_and_keeps_the_previous_summary_on_failure() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account("work");
+        let thread = ThreadId("thread".into());
+        store.upsert_account(&account).unwrap();
+        enable_summary(&store, &account.id);
+        insert_mail(&store, &account.id, &thread, "original", 10);
+        let original = prepare_run(&store, &account.id, &thread);
+        let SummaryRecordOutcome::Saved(saved) = store
+            .record_thread_summary(&original, valid_reply(&original), 20)
+            .unwrap()
+        else {
+            panic!("the captured reply should be saved");
+        };
+        let citations = &saved.summary.bullets[0].citations;
+        assert_eq!(citations.len(), 1);
+        assert_eq!(citations[0].message_id.as_str(), "original");
+        assert_eq!(saved.context_hash, original.context().content_hash());
+        assert_eq!(saved.generated_unix, 20);
+        assert!(
+            store
+                .record_thread_summary(&original, serde_json::json!({}), 21)
+                .is_err()
+        );
+        insert_mail(&store, &account.id, &thread, "reply", 30);
+        assert_eq!(
+            store
+                .record_thread_summary(&original, valid_reply(&original), 40)
+                .unwrap(),
+            SummaryRecordOutcome::ContextChanged
+        );
+        let status = store
+            .thread_summary_status(&account.id, &thread)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.cached, *saved);
+        assert!(status.stale);
+    }
+
+    #[test]
+    fn recording_checks_live_consent_and_does_not_repopulate_a_purged_cache() {
+        let store = Store::open_in_memory().unwrap();
+        let account = account("work");
+        let thread = ThreadId("thread".into());
+        store.upsert_account(&account).unwrap();
+        enable_summary(&store, &account.id);
+        seed_thread(&store, &account.id, &thread);
+        let pending = prepare_run(&store, &account.id, &thread);
+        store
+            .set_ai_feature_settings(
+                &account.id,
+                AiFeature::Summary,
+                &AiFeatureSettings::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .record_thread_summary(&pending, valid_reply(&pending), 20)
+                .unwrap(),
+            SummaryRecordOutcome::PolicyChanged
+        );
+        enable_summary(&store, &account.id);
+        assert_eq!(store.purge_thread_summaries(&account.id).unwrap(), 0);
+        assert_eq!(
+            store
+                .record_thread_summary(&pending, valid_reply(&pending), 30)
+                .unwrap(),
+            SummaryRecordOutcome::Purged
+        );
+        assert!(
+            store
+                .cached_thread_summary(&account.id, &thread)
+                .unwrap()
+                .is_none()
+        );
+
+        let fresh = prepare_run(&store, &account.id, &thread);
+        assert!(matches!(
+            store
+                .record_thread_summary(&fresh, valid_reply(&fresh), 40)
+                .unwrap(),
+            SummaryRecordOutcome::Saved(_)
+        ));
+    }
+
+    fn enable_summary(store: &Store, account: &AccountId) {
+        store
+            .set_ai_feature_settings(
+                account,
+                AiFeature::Summary,
+                &AiFeatureSettings {
+                    enabled: true,
+                    harness_override: None,
+                },
+            )
+            .unwrap();
+    }
+
+    fn prepare_run(store: &Store, account: &AccountId, thread: &ThreadId) -> SummaryTaskInput {
+        let SummaryPreparation::Generate(input) = store
+            .prepare_thread_summary(account, thread, true, Some("goose"), |_| {
+                Some(Locality::Local)
+            })
+            .unwrap()
+        else {
+            panic!("summary should run");
+        };
+        input
+    }
+
+    fn valid_reply(input: &SummaryTaskInput) -> Value {
+        serde_json::json!({
+            "context_hash": format_context_hash(input.context().content_hash()),
+            "headline": "Lunch plans",
+            "bullets": [{"text": "Lunch details", "citations": ["m1", "forged"]}],
+            "open_questions": [],
+            "action_items": [],
+            "background": null,
+        })
     }
 }
