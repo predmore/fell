@@ -260,6 +260,11 @@ belong to the context result that assigned them.
 
 ## Thread summaries
 
+To prepare a summary, Fell checks feature consent and resolves the harness
+before reading context. An unchanged context can reuse the saved summary.
+Regenerating explicitly requests a fresh run. The saved text stays readable
+locally when consent is turned off.
+
 The local thread-summary cache stores the generated text, the message
 targets of its citations, the context hash, the harness ID and generation
 time. A changed context makes the saved summary stale. It remains readable
