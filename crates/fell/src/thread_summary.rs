@@ -5,7 +5,7 @@
 use std::fmt;
 
 use fell_agent::ai::{
-    AcpRunner, AiCancel, AiError, AiLaunch, AiRunner, AiSummaryMcp, AiTaskOutput, AiTaskSpec,
+    AcpRunner, AiCancel, AiContextMcp, AiError, AiLaunch, AiRunner, AiTaskOutput, AiTaskSpec,
 };
 use fell_api::{AccountId, ThreadId, ai::CachedThreadSummary};
 use futures::{channel::oneshot, executor::block_on};
@@ -123,7 +123,7 @@ fn run_acp(
             supervisor: Some(fell_agent::SupervisorSpec {
                 subcommand: Some("agent-supervisor".into()),
             }),
-            summary_mcp: Some(AiSummaryMcp {
+            context_mcp: Some(AiContextMcp {
                 command,
                 store: Some(path.clone()),
                 harness_id: work.harness_id().to_owned(),
