@@ -952,7 +952,7 @@ impl Inbox {
             }
             return;
         }
-        let first_message = usize::from(self.conv_note_slot);
+        let first_message = self.conv_message_start;
         let selected = self.message_selected();
         let clipped = selected
             .then(|| {
@@ -1516,7 +1516,7 @@ mod tests {
                 .agent_notes
                 .update(Some(id), vec![note(1, true)]);
             inbox.note_band = pinned_header_height(inbox.theme.ui_px);
-            inbox.conv_note_slot = true;
+            inbox.conv_message_start = 1;
             inbox.conv_scroll.set_offset(point(px(0.), px(-140.)));
             inbox.reader_took_over(false);
             assert_eq!(clamped_offset(&inbox.conv_scroll), px(-140.));

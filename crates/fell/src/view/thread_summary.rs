@@ -850,10 +850,11 @@ mod tests {
             .unwrap()
             .remove(0)
             .1;
-        let source = window
+        let (source, mut source_row) = window
             .update(&mut app, |inbox, window, cx| {
                 let source = ThreadId::new(inbox.open_thread.as_deref().unwrap());
                 assert_ne!(source.as_str(), related.as_str());
+                let source_row = inbox.session.cursor_thread().unwrap().clone();
                 let focus = cx.focus_handle().tab_stop(true);
                 inbox.summary.card = Some(Card {
                     thread: source.clone(),
@@ -886,7 +887,7 @@ mod tests {
                 });
                 window.focus(&focus);
                 cx.notify();
-                source
+                (source, source_row)
             })
             .unwrap();
         draw(&mut app, window);
@@ -895,6 +896,11 @@ mod tests {
             .update(&mut app, |inbox, window, cx| {
                 let card = inbox.summary.card.as_ref().unwrap();
                 assert!(card.saved.as_ref().unwrap().stale);
+                assert_eq!(inbox.conv_message_start, 1);
+                assert_eq!(
+                    inbox.conv_scroll.children_count(),
+                    inbox.session.messages.len() + inbox.conv_message_start
+                );
                 assert_eq!(
                     window.focused(cx).as_ref(),
                     card.buttons.get(&Control::Citation(0, 0))
@@ -910,6 +916,24 @@ mod tests {
                     .get(inbox.session.message_cursor)
                     .is_some_and(|row| row.id == message)
         });
+        // Returning to an already-read row on the current list must issue
+        // its own reader request, even when no read flag change follows.
+        source_row.unread = false;
+        window
+            .update(&mut app, |inbox, _, cx| {
+                if let Some(row) = inbox
+                    .session
+                    .threads
+                    .iter_mut()
+                    .find(|row| row.id == source_row.id)
+                {
+                    row.unread = false;
+                } else {
+                    inbox.session.threads.push(source_row);
+                }
+                cx.notify();
+            })
+            .unwrap();
         draw(&mut app, window);
         app.simulate_keystrokes(handle, "backspace");
         wait_until(&mut app, window, |inbox| {

@@ -3016,11 +3016,8 @@ impl Inbox {
         let selected = self.session.message_cursor;
         if self.conv_layout_current
             && let Some(message) = self.session.messages.get(selected)
-            && let Some(anchor) = ScrollAnchor::capture_message(
-                &self.conv_scroll,
-                selected,
-                usize::from(self.conv_note_slot),
-            )
+            && let Some(anchor) =
+                ScrollAnchor::capture_message(&self.conv_scroll, selected, self.conv_message_start)
         {
             self.landing.hold_position(&message.id, anchor.y);
         }
@@ -4845,7 +4842,7 @@ mod tests {
             .unwrap();
         view.update(|window, app| window.draw(app).clear());
         let header = |inbox: &Inbox| {
-            ScrollAnchor::capture_message(&inbox.conv_scroll, 1, usize::from(inbox.conv_note_slot))
+            ScrollAnchor::capture_message(&inbox.conv_scroll, 1, inbox.conv_message_start)
                 .expect("cursor header is visible")
                 .y
         };
@@ -6082,12 +6079,9 @@ mod tests {
         handle
             .update(&mut app, |inbox, _, cx| {
                 assert_eq!(reading_key_target(&inbox.session), Some("newer"));
-                let before = ScrollAnchor::capture_message(
-                    &inbox.conv_scroll,
-                    0,
-                    usize::from(inbox.conv_note_slot),
-                )
-                .expect("selected header is visible");
+                let before =
+                    ScrollAnchor::capture_message(&inbox.conv_scroll, 0, inbox.conv_message_start)
+                        .expect("selected header is visible");
                 inbox.html_reading_key_action(Action::ToggleWebView, cx);
 
                 assert_eq!(inbox.session.pane, Pane::List);

@@ -206,7 +206,8 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) -> bool {
         let before = self.before_step();
-        if let Some(step) = self.session.open_thread_from_agent(thread.as_str()) {
+        if let Some(mut step) = self.session.open_thread_from_agent(thread.as_str()) {
+            step.reload_messages = self.open_thread.as_deref() != Some(thread.as_str());
             self.agent.citation_landing = message.map(|id| (thread, id));
             window.focus(&self.focus);
             self.apply_step(step, before, cx);

@@ -1025,7 +1025,8 @@ struct Inbox {
     summary: thread_summary::View,
     /// The agent panel's harnesses and drawing state.
     agent: agent_panel::AgentView,
-    conv_note_slot: bool,
+    /// Number of cards before the messages in the laid-out scroll content.
+    conv_message_start: usize,
     instant_conversation_scroll: bool,
     reader_column_settle: ColumnSettle,
     note_pin: agent_notes::NotePin,
@@ -1344,7 +1345,7 @@ impl Inbox {
             note_view: agent_notes::NoteView::default(),
             summary: thread_summary::View::default(),
             agent: agent_panel::AgentView::new(values.agent_panel_width),
-            conv_note_slot: false,
+            conv_message_start: 0,
             instant_conversation_scroll: false,
             reader_column_settle: ColumnSettle::default(),
             note_pin: agent_notes::NotePin::default(),
@@ -4394,7 +4395,7 @@ impl Inbox {
         let follow = self.conversation_at_bottom()
             && self.session.message_cursor + 1 == self.session.messages.len();
         let anchor = if self.conv_layout_current && self.motion.conv_glide.is_none() {
-            ScrollAnchor::capture(&self.conv_scroll, usize::from(self.conv_note_slot))
+            ScrollAnchor::capture(&self.conv_scroll, self.conv_message_start)
         } else {
             None
         };
@@ -5649,7 +5650,7 @@ impl Inbox {
             && (present::conversation_fits(max)
                 || self
                     .conv_scroll
-                    .bounds_for_item(layout.message_cursor + usize::from(self.conv_note_slot))
+                    .bounds_for_item(layout.message_cursor + self.conv_message_start)
                     .is_some_and(|item| {
                         let target = present::offset_to_message_top(
                             item.top().into(),
@@ -6585,14 +6586,14 @@ impl Inbox {
             && ScrollAnchor::capture_message_at(
                 &self.conv_scroll,
                 cursor,
-                usize::from(self.conv_note_slot),
+                self.conv_message_start,
                 offset,
             )
             .is_some()
         {
             return cursor;
         }
-        ScrollAnchor::capture_at(&self.conv_scroll, usize::from(self.conv_note_slot), offset)
+        ScrollAnchor::capture_at(&self.conv_scroll, self.conv_message_start, offset)
             .filter(|anchor| anchor.index < self.session.messages.len())
             .map_or(cursor, |anchor| anchor.index)
     }
@@ -6755,7 +6756,7 @@ impl Inbox {
             self.reveal.body_anchor(
                 &self.conv_scroll,
                 self.session.message_cursor,
-                usize::from(self.conv_note_slot),
+                self.conv_message_start,
             )
         } else {
             None
@@ -6781,7 +6782,7 @@ impl Inbox {
                 self.tail_card_height.get()
             } else {
                 scroll
-                    .bounds_for_item(index + usize::from(self.conv_note_slot))?
+                    .bounds_for_item(index + self.conv_message_start)?
                     .size
                     .height
             };
@@ -6803,11 +6804,8 @@ impl Inbox {
         if self.reveal.pending()
             && self.motion.body_growth_running(now)
             && layout_current
-            && let Some(placeholder) = ScrollAnchor::capture_message(
-                &self.conv_scroll,
-                selected,
-                usize::from(self.conv_note_slot),
-            )
+            && let Some(placeholder) =
+                ScrollAnchor::capture_message(&self.conv_scroll, selected, self.conv_message_start)
             && let Some(slide) = self.motion.motion.start(motion::PANE, now)
         {
             self.body_landing = Some((self.conv_scroll.bounds().top() + placeholder.y, slide));
@@ -6856,9 +6854,10 @@ impl Inbox {
             }
             Reveal::Following(RevealPhase::Ready) => {
                 self.reveal = Reveal::Following(RevealPhase::Idle);
-                let Some(item) = self.conv_scroll.bounds_for_item(
-                    self.session.message_cursor + usize::from(self.conv_note_slot),
-                ) else {
+                let Some(item) = self
+                    .conv_scroll
+                    .bounds_for_item(self.session.message_cursor + self.conv_message_start)
+                else {
                     return;
                 };
                 let view = self.conv_scroll.bounds();
@@ -6965,7 +6964,7 @@ impl Inbox {
             .conv_layout_current
             .then(|| {
                 self.conv_scroll
-                    .bounds_for_item(index + usize::from(self.conv_note_slot))
+                    .bounds_for_item(index + self.conv_message_start)
             })
             .flatten()
         else {
@@ -7009,7 +7008,7 @@ impl Inbox {
         let measured = self.conv_scroll.offset();
         let scrollport_top = f32::from(self.conv_scroll.bounds().top());
         let mut item_bounds = Vec::new();
-        let mut index = usize::from(self.conv_note_slot);
+        let mut index = self.conv_message_start;
         while let Some(bounds) = self.conv_scroll.bounds_for_item(index) {
             item_bounds.push((f32::from(bounds.top()), f32::from(bounds.bottom())));
             index += 1;
@@ -7384,7 +7383,7 @@ impl Render for Inbox {
                 && self.conv_layout_current
                 && self.motion.conv_glide.is_none()
             {
-                ScrollAnchor::capture(&self.conv_scroll, usize::from(self.conv_note_slot))
+                ScrollAnchor::capture(&self.conv_scroll, self.conv_message_start)
             } else {
                 None
             }
@@ -7406,7 +7405,7 @@ impl Render for Inbox {
             && self.conv_layout_current
             && self.motion.conv_glide.is_none()
             && offset < px(-0.5))
-        .then(|| ScrollAnchor::capture(&self.conv_scroll, usize::from(self.conv_note_slot)))
+        .then(|| ScrollAnchor::capture(&self.conv_scroll, self.conv_message_start))
         .flatten();
         let selected = (self.note_pin.arriving()
             && self.conv_layout_current
@@ -7416,7 +7415,7 @@ impl Render for Inbox {
             ScrollAnchor::capture_message(
                 &self.conv_scroll,
                 self.session.message_cursor,
-                usize::from(self.conv_note_slot),
+                self.conv_message_start,
             )
         })
         .flatten();
@@ -7424,8 +7423,8 @@ impl Render for Inbox {
         // menu is built before that, from the note that is on screen now.
         let rendered_note_visible = self.note_in_view();
         let agent_note = self.note_view.frame(now);
-        self.conv_note_slot = agent_note.is_some() && !self.session.messages.is_empty();
-        let pinnable = note.filter(|_| self.conv_note_slot && self.search_conversation_live());
+        let note_slot = agent_note.is_some() && !self.session.messages.is_empty();
+        let pinnable = note.filter(|_| note_slot && self.search_conversation_live());
         let visiting = self
             .note_visit
             .as_ref()
@@ -7579,7 +7578,7 @@ impl Render for Inbox {
                     self.conv_layout_current
                         && self
                             .conv_scroll
-                            .bounds_for_item(index + usize::from(self.conv_note_slot))
+                            .bounds_for_item(index + self.conv_message_start)
                             .is_some_and(|card| card.intersects(&viewport))
                 })
                 .collect();
@@ -7629,7 +7628,7 @@ impl Render for Inbox {
             && let Some(placeholder) = ScrollAnchor::capture_message(
                 &self.conv_scroll,
                 self.session.message_cursor,
-                usize::from(self.conv_note_slot),
+                self.conv_message_start,
             )
             && placeholder.y > px(0.)
             && let Some(slide) = self.motion.motion.start(motion::PANE, now)
@@ -7716,6 +7715,14 @@ impl Render for Inbox {
         {
             opening.notice.get_or_insert(now);
         }
+        let summary = self
+            .open_thread
+            .as_deref()
+            .filter(|_| {
+                reader_current && preview_current && self.session.pane == Pane::Conversation
+            })
+            .and_then(|thread| self.summary.frame(thread, cx));
+        self.conv_message_start = usize::from(note_slot) + usize::from(summary.is_some());
         let opening_title = self.active_opening_reader();
         // The pane transition already provides the narrow reader's title fade.
         let animate_title = width >= present::NARROW_WIDTH && animate;
@@ -7786,13 +7793,7 @@ impl Render for Inbox {
             missing_fade: self.pending_bodies.fade(now),
             feedback,
             agent_note,
-            summary: self
-                .open_thread
-                .as_deref()
-                .filter(|_| {
-                    reader_current && preview_current && self.session.pane == Pane::Conversation
-                })
-                .and_then(|thread| self.summary.frame(thread, cx)),
+            summary,
             pin,
             note_details_only,
             note_expanded_in_band: !self.session.agent_notes.collapsed,
@@ -13281,7 +13282,7 @@ fn conversation(
                     thread_summary::render(summary, theme, columns, live, window, cx)
                 });
                 let body = conversation_body(
-                    summary.into_iter().chain(note).chain(messages),
+                    note.into_iter().chain(summary).chain(messages),
                     scroll.clone(),
                     hold,
                     (
@@ -23501,7 +23502,7 @@ mod tests {
                     let scroll = &inbox.conv_scroll;
                     let viewport = scroll.bounds();
                     let card = scroll
-                        .bounds_for_item(target + usize::from(inbox.conv_note_slot))
+                        .bounds_for_item(target + inbox.conv_message_start)
                         .expect("the target message was laid out");
                     let offset = scroll.offset().y;
                     assert!(
