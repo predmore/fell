@@ -18477,17 +18477,19 @@ mod tests {
 
     #[test]
     fn visible_arrivals_keep_their_painted_start_when_only_padding_overlaps() {
-        use super::{ROW_PX, keep_ordered_starts};
+        use super::{TEST_ROWS, keep_ordered_starts};
 
-        let h = ROW_PX;
+        let h = TEST_ROWS.height;
+        let padding_only = TEST_ROWS.ink_inset() - 1.0;
+        let overlaps_ink = TEST_ROWS.ink_inset() + 1.0;
         let indices = [("above", 0), ("arrival", 1), ("below", 2)].into();
         for (above, below, visible, kept) in [
-            (8.0, 2.0 * h - 8.0, true, true),
-            (13.0, 2.0 * h - 8.0, true, false),
-            (8.0, 2.0 * h - 13.0, true, false),
+            (padding_only, 2.0 * h - padding_only, true, true),
+            (overlaps_ink, 2.0 * h - padding_only, true, false),
+            (padding_only, 2.0 * h - overlaps_ink, true, false),
             (2.0 * h, 3.0 * h, true, false),
             (-2.0 * h, -h, true, false),
-            (8.0, 2.0 * h - 8.0, false, false),
+            (padding_only, 2.0 * h - padding_only, false, false),
         ] {
             let mut before = vec![
                 ("above".into(), above),
@@ -18498,7 +18500,7 @@ mod tests {
                 &mut before,
                 &indices,
                 &[("arrival", visible)].into(),
-                crate::view::TEST_ROWS,
+                TEST_ROWS,
             );
             assert_eq!(
                 before
