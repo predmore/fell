@@ -289,6 +289,11 @@ time. A changed context makes the saved summary stale. It remains readable
 with its original citation targets until it is replaced, purged, or the
 conversation leaves the local mailbox.
 
+Fell saves a completed summary only while its context and consent still
+apply. A changed conversation leaves the previous summary available as
+stale. Purging summaries also discards any later reply from a task that
+started before the purge.
+
 A summary reply echoes the context hash returned by the tool. Fell validates
 the hash against the captured context and uses that context to resolve citations.
 Bullets cite mail in the thread. Fell keeps bullets whose citations were invalid
