@@ -13333,7 +13333,8 @@ fn conversation(
                         summary_probe
                             .map(BodyLanding::Summary)
                             .or_else(|| {
-                                live.0
+                                leaving
+                                    .is_none()
                                     .then(|| {
                                         frame.web.values().find_map(|web| {
                                             web.continuation.clone().map(BodyLanding::Continuation)
