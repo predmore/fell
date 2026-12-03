@@ -384,6 +384,7 @@ struct Shown {
     native_position: Option<crate::scroll_anchor::NativeBodyPosition>,
     web_position: Option<crate::scroll_anchor::WebBodyPosition>,
     revoke_scroll: Option<crate::scroll_anchor::RevokeScroll>,
+    restore_native_alpha: Option<f32>,
     raster_limit: Option<Key>,
 }
 
@@ -496,6 +497,7 @@ impl Shown {
             native_position: None,
             web_position: None,
             revoke_scroll: None,
+            restore_native_alpha: None,
             raster_limit: None,
         }
     }
@@ -509,12 +511,22 @@ impl Shown {
         now: Instant,
     ) {
         self.reserves_tag |= web;
+        if let Some(alpha) = self.restore_native_alpha.take()
+            && let Some(fade) = motion.start(motion::FADE, now)
+        {
+            self.body_start = BodyPaint {
+                alpha: [0., alpha],
+                ..BodyPaint::settled(&self.body)
+            };
+            self.fade = Some(fade);
+            self.body_painted = Some(Rc::default());
+        }
         if !self.body.same_as(&body) {
             if self.placeholder_resize.is_some() && matches!(self.body, Body::Placeholder) {
                 self.placeholder_height = self.placeholder_height(now);
                 self.placeholder_resize = None;
             }
-            let mut painted = if self.outgoing.is_some() {
+            let mut painted = if self.outgoing.is_some() || self.restoring_native(now) {
                 self.body_painted
                     .as_ref()
                     .and_then(|paint| paint.get())
@@ -636,6 +648,14 @@ impl Shown {
         self.body_painted = None;
         self.outgoing = None;
         self.from_height = None;
+        self.restore_native_alpha = None;
+    }
+
+    fn restoring_native(&self, now: Instant) -> bool {
+        matches!(self.body, Body::Native)
+            && self.outgoing.is_none()
+            && (self.restore_native_alpha.is_some()
+                || self.body_start.alpha[1] < 1. && self.fade.is_some_and(|fade| fade.running(now)))
     }
 
     fn revoke_images(&mut self, blocked: Option<(Snapshot, Key)>) {
@@ -647,12 +667,16 @@ impl Shown {
                 .as_ref()
                 .and_then(|position| position.revoke());
         }
-        let painted_tag = self
+        let painted = self
             .body_painted
             .as_ref()
             .map(|paint| paint.get().unwrap_or(self.body_start))
-            .unwrap_or_else(|| BodyPaint::settled(&self.body))
-            .web_tag;
+            .unwrap_or_else(|| BodyPaint::settled(&self.body));
+        let restore_native = (matches!(self.outgoing, Some(Body::Native))
+            && self.picture_key.as_ref().is_some_and(|key| key.images)
+            && painted.alpha[0] > 0.
+            && painted.alpha[0] < 1.)
+            .then_some(painted.alpha[0]);
         self.image_consent = false;
         self.reallow_caption = None;
         self.native_images = None;
@@ -671,7 +695,7 @@ impl Shown {
         if already_blocked {
             return;
         }
-        if let Some((picture, key)) = blocked {
+        if let Some((picture, key)) = blocked.filter(|_| restore_native.is_none()) {
             self.picture_key = Some(key);
             self.body = Body::Web(picture);
         } else {
@@ -681,7 +705,8 @@ impl Shown {
             if !matches!(self.body, Body::StoredText) {
                 self.body = Body::Native;
             }
-            self.blocked_web_tag = Some(painted_tag);
+            self.blocked_web_tag = Some(painted.web_tag);
+            self.restore_native_alpha = restore_native;
         }
     }
 
@@ -857,6 +882,9 @@ impl Shown {
                 [outgoing, incoming]
             }
             Some(_) if linear < 1. => [from, incoming],
+            None if self.restoring_native(now) => {
+                [0., self.restore_native_alpha.unwrap_or(incoming)]
+            }
             _ => [0., 1.],
         };
         let leaving_clipped = from > 0.
@@ -1231,7 +1259,10 @@ impl Frame {
     }
 
     pub(super) fn owns_body(&self) -> bool {
-        !matches!(self.body, Body::Native) || self.outgoing.is_some() || self.continuation.is_some()
+        !matches!(self.body, Body::Native)
+            || self.outgoing.is_some()
+            || self.body_alpha[1] < 1.
+            || self.continuation.is_some()
     }
 
     fn image_animating(&self) -> bool {
@@ -2465,6 +2496,11 @@ impl Reader {
             // its incoming raster. A fast request can otherwise discard
             // the still-visible native text underneath the blocked page.
             let image = image.filter(|(_, key)| {
+                if !key.images && motion.enabled() && shown.restoring_native(now) {
+                    // The visible offline text recovers before its blocked
+                    // raster takes over.
+                    return false;
+                }
                 !key.images
                     || !shown.replacing_blocked_tile()
                     || !shown
@@ -5747,6 +5783,74 @@ mod tests {
             now + motion::QUICK,
         );
         assert!(!settled.frame(now + motion::QUICK).steady_images);
+    }
+
+    #[test]
+    fn revoking_a_web_fade_restores_the_painted_native_opacity() {
+        let mail = Arc::new(WebMail::prepare("<img src='https://example.test/map.png'>"));
+        let key = Key {
+            id: "map".into(),
+            sender: None,
+            mail: mail.clone(),
+            width: 440,
+            scheme: "dark",
+            background: None,
+            text: None,
+            images: true,
+            output: WebOutput::FITTED,
+            folds_open: false,
+        };
+        let now = Instant::now();
+        for enabled in [true, false] {
+            let mut shown = Shown::new(Arc::downgrade(&mail), None, false, false, None);
+            shown.update(Body::Web(snapshot()), None, true, Motion::new(true), now);
+            shown.image_consent = true;
+            shown.picture_key = Some(key.clone());
+            shown.body_painted.as_ref().unwrap().set(Some(BodyPaint {
+                alpha: [0.4, 0.],
+                ..shown.body_start
+            }));
+
+            shown.revoke_images(Some((
+                snapshot(),
+                Key {
+                    images: false,
+                    ..key.clone()
+                },
+            )));
+            assert!(matches!(shown.body, Body::Native));
+            assert!(shown.outgoing.is_none());
+            assert!(shown.picture_key.is_none());
+            assert!(!shown.image_consent);
+            assert!(shown.restoring_native(now));
+            shown.update(Body::Native, None, true, Motion::new(enabled), now);
+            if enabled {
+                let first = shown.frame(now);
+                assert!(first.owns_body());
+                assert_eq!(first.body_alpha, [0., 0.4]);
+                let midpoint = now + motion::FADE / 2;
+                let frame = shown.frame(midpoint);
+                let midway = frame.body_alpha[1];
+                assert!((0.4..1.).contains(&midway));
+                assert!(!shown.frame(now + motion::FADE).owns_body());
+                assert!(!shown.restoring_native(now + motion::FADE));
+
+                // A user can allow images again before the recovery settles.
+                let (slot, paint) = frame.body_paint.unwrap();
+                slot.set(Some(paint));
+                shown.update(
+                    Body::Web(snapshot()),
+                    None,
+                    true,
+                    Motion::new(true),
+                    midpoint,
+                );
+                assert_eq!(shown.frame(midpoint).body_alpha, [midway, 0.]);
+            } else {
+                assert_eq!(shown.frame(now).body_alpha, [0., 1.]);
+                assert!(!shown.frame(now).owns_body());
+            }
+        }
     }
 
     #[test]
