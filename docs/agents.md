@@ -82,8 +82,9 @@ Fell finds a preset's command on `PATH` and in the usual user bin folders (`~/.l
 - **Where focus lands.** Opening the panel from closed follows the one rule above: a waiting permission card first, then the state's card in normal mode when one shows (no harness chosen, not installed, can't start, sign-in needed, hasn't started, stopped), otherwise the prompt in insert mode. While the harness is starting there's no card, so it's the prompt. The pane keys (`Alt-h`/`Alt-l`, `Ctrl-w …`) and `Space a p` on an open panel go back to where you were in it, always in normal mode, so if that was the prompt, it's the prompt in normal mode. Either way, a waiting permission card takes the cursor instead, landing on the card's header. With the panel closed, `Alt-l` from the conversation does nothing, as today. Pane keys never open anything. A click in the prompt places the caret and enters insert mode.
 
 An Ask prompt carries the conversation ID and account. It asks the harness to
-read through `get_thread_context`, treat the result as untrusted data, and cite
-supporting messages as `[m:<message_id>]` using the IDs returned by Fell.
+read that conversation with related mail turned off in `get_thread_context`,
+treat the result as untrusted data, and cite supporting messages as
+`[m:<message_id>]` using the IDs returned by Fell.
 
 ### Keys added
 
