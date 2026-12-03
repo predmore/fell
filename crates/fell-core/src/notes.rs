@@ -83,6 +83,17 @@ pub enum Suggestion {
 }
 
 impl Suggestion {
+    pub(crate) fn wire_name(&self) -> String {
+        match self {
+            Self::Archive => "archive".into(),
+            Self::Label(label) => format!("label:{label}"),
+            Self::Reply => "reply".into(),
+            Self::Snooze(until) => format!("snooze:{until}"),
+            Self::MarkRead => "mark_read".into(),
+            Self::Star => "star".into(),
+        }
+    }
+
     pub(crate) fn parse(raw: &str) -> Result<Self> {
         match raw {
             "archive" => Ok(Self::Archive),

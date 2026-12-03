@@ -2,17 +2,21 @@
 
 mod reply;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub use fell_api::ai::{TriageCategory, TriagePriority};
 pub use reply::TriageReply;
 
-use crate::notes::display_safe;
-use crate::store::immediate_transaction;
-use crate::{AccountId, Error, Result, Store, ThreadId};
+use crate::notes::{Suggestion, display_safe};
+use crate::store::{WriteTx, immediate_transaction, label_names};
+use crate::{
+    AccountId, AiContext, ContextBuilder, ContextOptions, Error, MessageId, Result, Store, ThreadId,
+};
 
-pub(crate) const SCHEMA: &str = "
+const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS triage_suggestions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -27,7 +31,8 @@ CREATE TABLE IF NOT EXISTS triage_suggestions (
     created_unix INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (
         status IN ('pending', 'accepted', 'dismissed', 'stale')
-    )
+    ),
+    details TEXT
 );
 CREATE INDEX IF NOT EXISTS triage_suggestions_thread
     ON triage_suggestions(account_id, thread_id);
@@ -68,6 +73,17 @@ BEGIN
 END;
 ";
 
+pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    if !crate::store::bodies::has_column(conn, "triage_suggestions", "details")?
+        && let Err(err) = conn.execute("ALTER TABLE triage_suggestions ADD COLUMN details TEXT", [])
+        && !crate::store::duplicate_column(&err)
+    {
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TriageClassification {
     pub category: TriageCategory,
@@ -80,6 +96,51 @@ pub struct TriageSnapshot {
     account: AccountId,
     thread: ThreadId,
     message_set_hash: [u8; 32],
+}
+
+/// A same-thread context and the storage snapshot it describes.
+pub struct TriageTaskInput {
+    snapshot: TriageSnapshot,
+    context: AiContext,
+    labels: Vec<String>,
+}
+
+impl TriageTaskInput {
+    pub fn thread(&self) -> &ThreadId {
+        &self.snapshot.thread
+    }
+
+    pub fn context(&self) -> &AiContext {
+        &self.context
+    }
+
+    pub fn labels(&self) -> &[String] {
+        &self.labels
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordedTriageReply {
+    pub id: i64,
+    pub dropped_actions: usize,
+}
+
+/// The newest reviewable proposal for a thread.
+pub struct TriageSuggestion {
+    pub id: i64,
+    pub classification: TriageClassification,
+    pub harness: String,
+    pub created_unix: i64,
+    pub actions: Vec<Suggestion>,
+    pub explanation: String,
+    pub citations: Vec<MessageId>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredDetails {
+    actions: Vec<String>,
+    explanation: String,
+    citations: Vec<String>,
 }
 
 impl Store {
@@ -110,6 +171,141 @@ impl Store {
         harness: &str,
         created_unix: i64,
     ) -> Result<Option<i64>> {
+        let Some(tx) = self.triage_write(snapshot, harness)? else {
+            return Ok(None);
+        };
+        let id = insert_suggestion(&tx, snapshot, classification, harness, created_unix, None)?;
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    /// Capture the exact context and label names used to validate a task reply.
+    pub fn triage_task_input(
+        &self,
+        account: &AccountId,
+        thread: &ThreadId,
+    ) -> Result<Option<TriageTaskInput>> {
+        let read = self.connection().unchecked_transaction()?;
+        let Some(snapshot) = self.triage_snapshot(account, thread)? else {
+            return Ok(None);
+        };
+        let context = ContextBuilder::new(self).build_in(
+            &read,
+            account,
+            thread,
+            ContextOptions {
+                include_related: false,
+                ..ContextOptions::default()
+            },
+            None,
+        )?;
+        let labels = label_names(&read, account)?;
+        read.commit()?;
+        Ok(Some(TriageTaskInput {
+            snapshot,
+            context,
+            labels,
+        }))
+    }
+
+    /// Record a task reply whose citation keys refer to the captured input.
+    /// A changed thread discards the reply. Recording does not change the mail.
+    pub fn record_triage_reply(
+        &self,
+        input: &TriageTaskInput,
+        value: Value,
+        harness: &str,
+        created_unix: i64,
+    ) -> Result<Option<RecordedTriageReply>> {
+        let reply =
+            TriageReply::parse(value, input.thread(), input.labels(), &input.context.items)?;
+        let details = serde_json::to_string(&StoredDetails {
+            actions: reply.actions().iter().map(Suggestion::wire_name).collect(),
+            explanation: reply.explanation().to_owned(),
+            citations: reply
+                .citations()
+                .iter()
+                .map(|id| id.as_str().to_owned())
+                .collect(),
+        })
+        .map_err(|_| invalid_details())?;
+        let Some(tx) = self.triage_write(&input.snapshot, harness)? else {
+            return Ok(None);
+        };
+        let id = insert_suggestion(
+            &tx,
+            &input.snapshot,
+            reply.classification(),
+            harness,
+            created_unix,
+            Some(&details),
+        )?;
+        tx.commit()?;
+        Ok(Some(RecordedTriageReply {
+            id,
+            dropped_actions: reply.dropped_actions(),
+        }))
+    }
+
+    pub fn pending_triage_suggestion(
+        &self,
+        account: &AccountId,
+        thread: &ThreadId,
+    ) -> Result<Option<TriageSuggestion>> {
+        let row = self.connection().query_row(
+            "SELECT id, category, priority, needs_reply, harness, created_unix, details
+             FROM current_triage_suggestions
+             WHERE account_id = ?1 AND thread_id = ?2 AND status = 'pending' AND details IS NOT NULL",
+            params![account.as_str(), thread.as_str()],
+            |row| Ok((
+                row.get(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get::<_, String>(6)?,
+            )),
+        ).optional()?;
+        let Some((id, category, priority, needs_reply, harness, created_unix, details)) = row
+        else {
+            return Ok(None);
+        };
+        let category = TriageCategory::ALL
+            .into_iter()
+            .find(|value| value.as_str() == category)
+            .ok_or_else(invalid_details)?;
+        let priority = TriagePriority::ALL
+            .into_iter()
+            .find(|value| value.as_str() == priority)
+            .ok_or_else(invalid_details)?;
+        let details: StoredDetails =
+            serde_json::from_str(&details).map_err(|_| invalid_details())?;
+        let actions = details
+            .actions
+            .iter()
+            .map(|raw| Suggestion::parse(raw))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(TriageSuggestion {
+            id,
+            classification: TriageClassification {
+                category,
+                priority,
+                needs_reply,
+            },
+            harness,
+            created_unix,
+            actions,
+            explanation: details.explanation,
+            citations: details.citations.into_iter().map(MessageId).collect(),
+        }))
+    }
+
+    fn triage_write(
+        &self,
+        snapshot: &TriageSnapshot,
+        harness: &str,
+    ) -> Result<Option<WriteTx<'_>>> {
         if harness.is_empty() || harness.len() > 128 || display_safe(harness, false) != harness {
             return Err(Error::Invalid("invalid triage harness name".into()));
         }
@@ -119,10 +315,22 @@ impl Store {
         {
             return Ok(None);
         }
-        let id = tx.query_row(
+        Ok(Some(tx))
+    }
+}
+
+fn insert_suggestion(
+    conn: &Connection,
+    snapshot: &TriageSnapshot,
+    classification: TriageClassification,
+    harness: &str,
+    created_unix: i64,
+    details: Option<&str>,
+) -> Result<i64> {
+    Ok(conn.query_row(
             "INSERT INTO triage_suggestions
-             (account_id, thread_id, message_set_hash, category, priority, needs_reply, harness, created_unix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id",
+             (account_id, thread_id, message_set_hash, category, priority, needs_reply, harness, created_unix, details)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id",
             params![
                 snapshot.account.as_str(),
                 snapshot.thread.as_str(),
@@ -132,12 +340,14 @@ impl Store {
                 classification.needs_reply,
                 harness,
                 created_unix,
+                details,
             ],
             |row| row.get(0),
-        )?;
-        tx.commit()?;
-        Ok(Some(id))
-    }
+        )?)
+}
+
+fn invalid_details() -> Error {
+    Error::Invalid("Invalid stored triage suggestion".into())
 }
 
 pub(crate) fn drop_thread(conn: &Connection, account: &str, thread: &str) -> Result<()> {
@@ -177,7 +387,6 @@ fn message_set_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::OptionalExtension;
 
     fn message(store: &Store, account: &str, id: &str, thread: &str) {
         store
@@ -190,6 +399,127 @@ mod tests {
                 params![account, id, thread],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn reply_details_migrate_and_follow_the_current_thread_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("mail.db");
+        let account = AccountId("a".into());
+        let other = AccountId("b".into());
+        let thread = ThreadId("t".into());
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .connection()
+                .execute_batch(
+                    "INSERT INTO accounts VALUES ('a', 'One', 'a@example.test', 'bridge'),
+                                             ('b', 'Two', 'b@example.test', 'bridge');",
+                )
+                .unwrap();
+            message(&store, "a", "first", "t");
+            message(&store, "b", "first", "t");
+            let snapshot = store.triage_snapshot(&account, &thread).unwrap().unwrap();
+            store
+                .record_triage_classification(
+                    &snapshot,
+                    TriageClassification {
+                        category: TriageCategory::Work,
+                        priority: TriagePriority::Normal,
+                        needs_reply: false,
+                    },
+                    "fixture",
+                    100,
+                )
+                .unwrap()
+                .unwrap();
+            store
+                .connection()
+                .execute("ALTER TABLE triage_suggestions DROP COLUMN details", [])
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let legacy: String = store
+            .connection()
+            .query_row(
+                "SELECT category FROM current_triage_suggestions WHERE account_id = 'a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy, "work");
+        assert!(
+            store
+                .pending_triage_suggestion(&account, &thread)
+                .unwrap()
+                .is_none()
+        );
+        let input = store.triage_task_input(&account, &thread).unwrap().unwrap();
+        assert_eq!(input.context().items[0].message_id.as_str(), "first");
+        let reply = serde_json::json!({
+            "category": "finance",
+            "priority": "urgent",
+            "needs_reply": true,
+            "actions": ["archive", "label:Unknown", "reply", "snooze:2000000000"],
+            "explanation": "The invoice is due.",
+            "citations": ["m1"]
+        });
+        let saved = store
+            .record_triage_reply(&input, reply.clone(), "fixture", 101)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.dropped_actions, 1);
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let pending = store
+            .pending_triage_suggestion(&account, &thread)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.id, saved.id);
+        assert_eq!(pending.classification.category, TriageCategory::Finance);
+        assert_eq!(pending.classification.priority, TriagePriority::Urgent);
+        assert!(pending.classification.needs_reply);
+        assert_eq!(pending.harness, "fixture");
+        assert_eq!(pending.created_unix, 101);
+        assert_eq!(pending.explanation, "The invoice is due.");
+        assert_eq!(
+            pending.actions,
+            [
+                Suggestion::Archive,
+                Suggestion::Reply,
+                Suggestion::Snooze(2_000_000_000)
+            ]
+        );
+        assert_eq!(pending.citations, [MessageId("first".into())]);
+        assert!(
+            store
+                .pending_triage_suggestion(&other, &thread)
+                .unwrap()
+                .is_none()
+        );
+        let folders: String = store
+            .connection()
+            .query_row(
+                "SELECT folders FROM messages WHERE account_id = 'a' AND message_id = 'first'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(folders, "INBOX");
+
+        message(&store, "a", "second", "t");
+        assert!(
+            store
+                .pending_triage_suggestion(&account, &thread)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .record_triage_reply(&input, reply, "fixture", 102)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
