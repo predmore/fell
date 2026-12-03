@@ -912,6 +912,7 @@ mod tests {
     #[test]
     fn keep_commits_revocation_and_reconnect_snapshot_before_unlink() {
         use crate::ai_policy::{AiFeature, AiFeatureSettings};
+        use crate::triage_suggestions::TriageBatchSettings;
 
         let root = tempfile::tempdir().unwrap();
         let db = root.path().join("mail.db");
@@ -924,15 +925,21 @@ mod tests {
         store
             .set_agent_grant(&id, "atlas", AgentGrant::enabled(true, true, true))
             .unwrap();
+        let ai_enabled = AiFeatureSettings {
+            enabled: true,
+            harness_override: None,
+        };
+        for feature in [AiFeature::Summary, AiFeature::Triage] {
+            store
+                .set_ai_feature_settings(&id, feature, &ai_enabled)
+                .unwrap();
+        }
+        let batch_enabled = TriageBatchSettings {
+            enabled: true,
+            daily_limit: 12,
+        };
         store
-            .set_ai_feature_settings(
-                &id,
-                AiFeature::Summary,
-                &AiFeatureSettings {
-                    enabled: true,
-                    harness_override: None,
-                },
-            )
+            .set_triage_batch_settings(&id, batch_enabled, 100)
             .unwrap();
 
         // A directory at the file path makes unlink fail deterministically.
@@ -947,15 +954,21 @@ mod tests {
             store.agent_grant(&id, "atlas").unwrap(),
             AgentGrant::DISABLED
         );
-        assert!(
-            !store
-                .ai_feature_settings(&id, AiFeature::Summary)
-                .unwrap()
-                .enabled
-        );
+        for feature in [AiFeature::Summary, AiFeature::Triage] {
+            assert!(!store.ai_feature_settings(&id, feature).unwrap().enabled);
+        }
+        let batch_disabled = TriageBatchSettings {
+            enabled: false,
+            ..batch_enabled
+        };
+        assert_eq!(store.triage_batch_settings(&id).unwrap(), batch_disabled);
         let reconnect = Store::kept_connection(&db, id.as_str()).unwrap();
         assert_eq!(reconnect.email, config.email);
         assert_eq!(reconnect.password, crate::PasswordSource::Keyring);
+        store
+            .set_ai_feature_settings(&id, AiFeature::Triage, &ai_enabled)
+            .unwrap();
+        assert_eq!(store.triage_batch_settings(&id).unwrap(), batch_disabled);
     }
 
     #[test]
