@@ -253,9 +253,10 @@ with its original citation targets until it is replaced, purged, or the
 conversation leaves the local mailbox.
 
 A summary reply echoes the context hash returned by the tool. Fell validates
-the text and replaces citation keys with the message IDs from that context.
-It keeps bullets whose citations were invalid and marks them uncited. The
-background is up to two sentences and needs a citation to earlier related mail.
+the hash against the captured context and uses that context to resolve citations.
+Bullets cite mail in the thread. Fell keeps bullets whose citations were invalid
+and marks them uncited. It omits background that exceeds two sentences or has no
+citation to earlier related mail. A missing or unusable owner guess stays unknown.
 
 ## Thread notes
 

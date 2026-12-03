@@ -152,6 +152,19 @@ impl AiContext {
     }
 }
 
+/// Encode a context hash for the scoped MCP launch arguments.
+pub fn format_context_hash(hash: [u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    hash.into_iter()
+        .flat_map(|byte| {
+            [
+                HEX[(byte >> 4) as usize] as char,
+                HEX[(byte & 15) as usize] as char,
+            ]
+        })
+        .collect()
+}
+
 pub struct ContextBuilder<'a> {
     store: &'a Store,
 }
