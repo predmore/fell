@@ -2,6 +2,7 @@
 
 mod acp_runner;
 mod queue;
+pub mod search;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
