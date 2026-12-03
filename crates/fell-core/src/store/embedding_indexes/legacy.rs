@@ -26,6 +26,14 @@ impl Store {
         key: &EmbeddingIndexKey,
         limit: NonZeroU32,
     ) -> Result<LegacyEmbeddingImport> {
+        Self::import_legacy_embedding_batch_on(&self.conn, key, limit)
+    }
+
+    pub(crate) fn import_legacy_embedding_batch_on(
+        conn: &rusqlite::Connection,
+        key: &EmbeddingIndexKey,
+        limit: NonZeroU32,
+    ) -> Result<LegacyEmbeddingImport> {
         let complete = LegacyEmbeddingImport {
             examined: 0,
             imported: 0,
@@ -35,7 +43,7 @@ impl Store {
             return Ok(complete);
         }
         let dims = key.dims()?;
-        let tx = immediate_transaction(&self.conn)?;
+        let tx = immediate_transaction(conn)?;
         let Some(index_id) = tx
             .query_row(
                 "SELECT k.id FROM embedding_index_selection s

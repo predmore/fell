@@ -40,6 +40,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{Error, Result};
 
+mod keyed;
 pub(crate) mod model_files;
 mod onnx;
 mod passages;
@@ -525,6 +526,7 @@ fn open_index_conn(path: &Path, stop: &Arc<AtomicBool>) -> Result<Connection> {
         !stop_busy.load(Ordering::Relaxed)
     }))?;
     ensure_embedding_schema(&conn)?;
+    conn.pragma_update(None, "foreign_keys", true)?;
     delete_orphans(&conn)?;
     Ok(conn)
 }
@@ -657,6 +659,10 @@ fn index_loop(path: &Path, stop: &Arc<AtomicBool>, pause: &AtomicBool, source: &
         if stop.load(Ordering::Relaxed) {
             return;
         }
+        if !keyed::wants_local_model(&conn).unwrap_or(false) {
+            sleep_unless_stopped(IDLE_MIN, stop);
+            continue;
+        }
         match source.load() {
             Ok(embedder) => break embedder,
             Err(_) => {
@@ -674,7 +680,12 @@ fn index_loop(path: &Path, stop: &Arc<AtomicBool>, pause: &AtomicBool, source: &
     let mut scan = Scan::default();
     let mut idle = IDLE_MIN;
     while wait_until_unpaused(stop, pause) {
-        let kind = match scan.step(&conn, INDEX_BATCH, Some(stop.as_ref()), embedder.as_ref()) {
+        let step = match keyed::step(&conn, embedder.as_ref(), stop) {
+            Ok(true) => Ok(IndexStep::Wrote(1)),
+            Ok(false) => scan.step(&conn, INDEX_BATCH, Some(stop.as_ref()), embedder.as_ref()),
+            Err(err) => Err(err),
+        };
+        let kind = match step {
             Ok(IndexStep::Wrote(_)) => AfterBatch::Progress,
             Ok(IndexStep::Idle) => AfterBatch::Idle,
             // Busy and snapshot errors are not an empty index. Retry soon.
@@ -880,6 +891,7 @@ fn select_queued(
          JOIN messages m
            ON m.account_id = q.account_id AND m.message_id = q.message_id
          WHERE NOT ({})
+           AND NOT EXISTS (SELECT 1 FROM embedding_index_managed m_idx WHERE m_idx.account_id = m.account_id)
          ORDER BY m.date_unix DESC, m.rowid DESC
          LIMIT ?1",
         gave_up("?2", "?3")
@@ -1076,6 +1088,7 @@ fn select_stale(
                 OR e.model_version != ?2
                 OR e.dims != ?3
                 OR length(e.vector) != ?4)
+         AND NOT EXISTS (SELECT 1 FROM embedding_index_managed m_idx WHERE m_idx.account_id = m.account_id)
          AND NOT EXISTS (
              SELECT 1 FROM embedding_queue q
              WHERE q.account_id = m.account_id AND q.message_id = m.message_id
@@ -1238,7 +1251,13 @@ fn write_batch(
 
 fn store_prepared(conn: &Connection, rows: &[Prepared], id: EmbedderId) -> Result<usize> {
     let mut wrote = 0;
+    let mut managed = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM embedding_index_managed WHERE account_id = ?1)",
+    )?;
     for row in rows {
+        if managed.query_row([&row.account_id], |row| row.get::<_, bool>(0))? {
+            continue;
+        }
         let Some(hashed) = row.body.as_deref() else {
             remove_message_embedding(conn, &row.account_id, &row.message_id)?;
             dequeue_message(conn, &row.account_id, &row.message_id)?;
@@ -2667,6 +2686,68 @@ mod tests {
             .prefix(&format!("fell-embed-{tag}-"))
             .tempdir()
             .unwrap()
+    }
+
+    #[test]
+    fn selected_local_index_imports_fills_and_promotes_after_reopen() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                testing_embedder(None);
+            }
+        }
+
+        let _reset = Reset;
+        testing_embedder(Some(|| {
+            Box::new(Double {
+                calls: Cell::new(0),
+            })
+        }));
+        let temp = temp_dir("keyed-rebuild");
+        let path = temp.path().join("mail.db");
+        let store = Store::open_for_part_fetch(&path).unwrap();
+        let account = account("a1");
+        store.upsert_account(&account).unwrap();
+        upsert_many(&store, 1);
+        let model = Double {
+            calls: Cell::new(0),
+        };
+        assert_eq!(index_embeddings_with(&store.conn, 10, &model).unwrap(), 1);
+        store
+            .upsert_message(&message("a1", "new@x", "an unindexed body"))
+            .unwrap();
+        let provider = crate::ProviderId {
+            kind: crate::ProviderKind::Local,
+            model: model.id().model.into(),
+            revision: model.id().version.into(),
+            dims: model.dims(),
+        };
+        let key = crate::EmbeddingIndexKey {
+            account: account.id,
+            provider,
+        };
+        store
+            .select_embedding_index(&key.account, Some(&key.provider), None)
+            .unwrap();
+        assert_eq!(store.active_embedding_index(&key.account).unwrap(), None);
+        drop(store);
+
+        let store = Store::open_existing(&path).unwrap();
+        wait_until(|| store.active_embedding_index(&key.account).unwrap().as_ref() == Some(&key));
+        let imported = store
+            .indexed_passages(&key, &MessageId::new("m0@x"))
+            .unwrap()
+            .unwrap();
+        assert!(imported.input_hash.starts_with("legacy:"));
+        let fresh = store
+            .indexed_passages(&key, &MessageId::new("new@x"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fresh.vectors,
+            vec![model.embed("an unindexed body").unwrap()]
+        );
+        assert_eq!(embedding_count(&store), 1);
     }
 
     #[test]

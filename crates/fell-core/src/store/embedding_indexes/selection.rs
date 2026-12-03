@@ -193,7 +193,14 @@ impl Store {
     /// Promote a build after it covers at least 20 percent and all of the
     /// newest 2,000 messages. Returns true if this key is now active.
     pub fn promote_embedding_index(&self, key: &EmbeddingIndexKey) -> Result<bool> {
-        let tx = immediate_transaction(&self.conn)?;
+        Self::promote_embedding_index_on(&self.conn, key)
+    }
+
+    pub(crate) fn promote_embedding_index_on(
+        conn: &Connection,
+        key: &EmbeddingIndexKey,
+    ) -> Result<bool> {
+        let tx = immediate_transaction(conn)?;
         let Some((target_id, active_id)) = selected_ids(&tx, &key.account)? else {
             return Ok(false);
         };
@@ -203,8 +210,11 @@ impl Store {
         if active_id == Some(target_id) {
             return Ok(true);
         }
+        if !newest_complete(&tx, &key.account, target_id)? {
+            return Ok(false);
+        }
         let (indexed, total) = coverage(&tx, &key.account, target_id)?;
-        if indexed < total.div_ceil(5) || !newest_complete(&tx, &key.account, target_id)? {
+        if indexed < total.div_ceil(5) {
             return Ok(false);
         }
         tx.execute(

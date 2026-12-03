@@ -135,9 +135,12 @@ build target clears the account's search selection immediately.
 The legacy import checks up to 128 recent messages per transaction. It
 copies usable vectors into the matching local provider key and saves the
 position with those writes so a restart can continue at the next message.
-Imported rows retain a `legacy:` prefix in their input hash to identify
-vectors made from the old body text. The worker can fill any messages the
-import skips.
+Imported rows retain a `legacy:` prefix in their input hash. The background
+worker imports matching legacy vectors for a selected local key, then fills
+missing messages newest first with the same single-body input. It checks the
+selection and body again before saving a result. A body with no usable
+vector is recorded with zero passages. Accounts with a recorded selection
+use the keyed worker. Accounts set to Off have no build target.
 
 ### Hybrid search
 
