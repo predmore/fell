@@ -396,6 +396,142 @@ fn shift_enter_adds_a_line_and_the_chip_rides_along() {
 }
 
 #[test]
+fn thread_ask_keeps_its_conversation_until_sent_or_removed() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    panel.attach_thread_ask("acct".into(), "original".into(), "Lunch plans".into());
+    let context = Context {
+        chip: Some(Chip::Thread {
+            id: "new".into(),
+            subject: "New conversation".into(),
+        }),
+        ..Context::default()
+    };
+    assert_eq!(panel.cursor, Some(Cursor::Prompt));
+    assert_eq!(
+        panel.chip_label(&context).as_deref(),
+        Some("About: Lunch plans")
+    );
+    type_text(&mut panel, "When are we meeting?", now);
+    let Outcome::Handled(effects) = panel.key(enter(), &context, now) else {
+        panic!("sent Ask prompt");
+    };
+    assert_eq!(
+        effects,
+        [Effect::Send {
+            text: "When are we meeting?".into(),
+            chips: vec![Chip::AskThread {
+                account: "acct".into(),
+                id: "original".into(),
+                subject: "Lunch plans".into(),
+            }],
+        }]
+    );
+    panel.attach_thread_ask("acct".into(), "original".into(), "Lunch plans".into());
+    panel.key(Key::Backspace, &context, now);
+    assert!(panel.chip_label(&context).is_none());
+}
+
+#[test]
+fn an_ask_queued_while_switching_an_idle_harness_waits_for_the_new_session() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    panel.session_mut().unwrap().waiting_for_harness = true;
+    panel.attach_thread_ask("acct".into(), "thread".into(), "Lunch plans".into());
+    type_text(&mut panel, "When are we meeting?", now);
+
+    assert_eq!(press(&mut panel, enter(), now), Outcome::Handled(vec![]));
+    assert!(panel.has_thread_ask("acct"));
+    assert!(!panel.has_thread_ask("other"));
+    assert!(panel.send_now().is_empty());
+    assert!(panel.send_queue().is_none());
+
+    panel.begin_session(
+        Session::new("acct".into(), "goose".into(), "Goose".into(), never, now),
+        now,
+    );
+    assert!(panel.send_queue().is_none());
+    panel.session_mut().unwrap().state = HostState::Ready;
+    assert_eq!(
+        panel.send_queue(),
+        Some(Effect::Send {
+            text: "When are we meeting?".into(),
+            chips: vec![Chip::AskThread {
+                account: "acct".into(),
+                id: "thread".into(),
+                subject: "Lunch plans".into(),
+            }],
+        })
+    );
+}
+
+#[test]
+fn later_prompts_wait_for_the_ask_consent_check() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    panel.session_mut().unwrap().checking_ask = true;
+    type_text(&mut panel, "And what about Wednesday?", now);
+    panel.key(enter(), &Context::default(), now);
+    assert!(panel.session().unwrap().queue.is_some());
+    assert!(panel.send_queue().is_none());
+    let session = panel.session_mut().unwrap();
+    session.checking_ask = false;
+    session.turn = Some(TurnId(1));
+    type_text(&mut panel, "What about Thursday?", now);
+    assert_eq!(press(&mut panel, enter(), now), Outcome::done());
+    assert!(panel.send_queue().is_none());
+    panel.session_mut().unwrap().apply(
+        HostEvent::TurnEnded {
+            turn: TurnId(1),
+            reason: TurnEndReason::Cancelled,
+        },
+        now,
+    );
+    type_text(&mut panel, "And Friday?", now);
+    assert_eq!(
+        press(&mut panel, enter(), now),
+        Outcome::one(Effect::Send {
+            text: "And what about Wednesday?\n\nWhat about Thursday?\n\nAnd Friday?".into(),
+            chips: Vec::new(),
+        })
+    );
+}
+
+#[test]
+fn stopping_a_turn_leaves_a_deferred_ask_for_an_explicit_send() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    start_turn(&mut panel, now);
+    let session = panel.session_mut().unwrap();
+    session.waiting_for_harness = true;
+    session.deferred_ask_switch = true;
+    session.queue(
+        "What about Thursday?",
+        vec![Chip::AskThread {
+            account: "acct".into(),
+            id: "thread".into(),
+            subject: "Lunch plans".into(),
+        }],
+    );
+    assert_eq!(panel.send_now(), [Effect::Cancel]);
+    assert!(panel.session().unwrap().steering);
+    assert_eq!(panel.stop(), [Effect::Cancel]);
+    let follow = panel.session_mut().unwrap().apply(
+        HostEvent::TurnEnded {
+            turn: TurnId(1),
+            reason: TurnEndReason::Cancelled,
+        },
+        now,
+    );
+    assert!(follow.is_empty());
+    assert_eq!(panel.send_now(), [Effect::ResumeAskSwitch]);
+    assert_eq!(
+        panel.session().unwrap().queue.as_ref().unwrap().text,
+        "What about Thursday?"
+    );
+}
+
+#[test]
 fn backspace_on_an_empty_prompt_drops_the_chip_for_one_message() {
     let now = Instant::now();
     let mut panel = ready_panel(now);

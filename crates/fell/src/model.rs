@@ -4040,6 +4040,12 @@ impl Session {
                 self.count.clear();
                 self.toggle_agent_panel();
             }
+            Action::AskThread => {
+                self.count.clear();
+                if self.pane == Pane::Conversation && !self.all_inboxes {
+                    step.agent.push(crate::agent_panel::Effect::AskThread);
+                }
+            }
             Action::StopAgent => {
                 self.count.clear();
                 step.agent.extend(self.agent_panel.stop());
@@ -4705,6 +4711,20 @@ mod tests {
         assert_eq!(session.previous_focus, Focus::Agent);
         assert!(!session.agent_full);
         assert!(session.agent_panel.open);
+    }
+
+    #[test]
+    fn the_reader_can_focus_an_open_agent_panel() {
+        let mut session = session();
+        session.toggle_agent_panel();
+        assert!(session.open_thread_from_agent("b").is_some());
+        assert!(session.agent_panel.open);
+        assert!(!session.agent_focused);
+
+        session.toggle_agent_panel();
+
+        assert!(session.agent_panel.open);
+        assert!(session.agent_focused);
     }
 
     #[test]

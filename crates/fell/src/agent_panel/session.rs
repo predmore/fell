@@ -57,6 +57,11 @@ impl HostState {
 /// Which context a message carried, as the chip showed it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Chip {
+    AskThread {
+        account: String,
+        id: String,
+        subject: String,
+    },
     Draft {
         id: String,
         subject: String,
@@ -74,6 +79,10 @@ pub enum Chip {
 impl Chip {
     pub fn label(&self) -> String {
         match self {
+            Self::AskThread { subject, .. } if subject.trim().is_empty() => {
+                "About this conversation".into()
+            }
+            Self::AskThread { subject, .. } => format!("About: {subject}"),
             Self::Draft { subject, .. } if subject.trim().is_empty() => "Draft".into(),
             Self::Draft { subject, .. } => format!("Draft · {subject}"),
             Self::Thread { subject, .. } => subject.clone(),
@@ -324,6 +333,8 @@ pub enum Follow {
     CancelPermission(PermissionId),
     /// A queued message can go now.
     SendQueue,
+    /// The turn ended, so Ask can check consent and switch harnesses.
+    ResumeAskSwitch,
     /// A card is waiting while the window isn't focused.
     Notify,
 }
@@ -355,6 +366,12 @@ pub struct Session {
     pub generation: u64,
     /// The running turn is being stopped to send the queue (a steer).
     pub steering: bool,
+    /// An Ask prompt is waiting for its account and harness consent check.
+    pub checking_ask: bool,
+    /// Prompts queue while Fell resolves or replaces the harness.
+    pub waiting_for_harness: bool,
+    /// The current turn must finish before Ask can switch harnesses.
+    pub deferred_ask_switch: bool,
     /// Permission cards still waiting.
     pending: usize,
     /// The lowest item changed since the view last drew, so it re-measures
@@ -421,6 +438,9 @@ impl Session {
             ever_ready: false,
             generation: 0,
             steering: false,
+            checking_ask: false,
+            waiting_for_harness: false,
+            deferred_ask_switch: false,
             pending: 0,
             changed_from: None,
             revision: 0,
@@ -666,8 +686,12 @@ impl Session {
                     )),
                     TurnEndReason::Error(error) => self.push_notice(Notice::TurnFailed(error)),
                 }
-                if send_queue && self.state.live() && self.queue.is_some() {
-                    follow.push(Follow::SendQueue);
+                if send_queue && self.state.live() {
+                    if active && self.deferred_ask_switch {
+                        follow.push(Follow::ResumeAskSwitch);
+                    } else if self.queue.is_some() {
+                        follow.push(Follow::SendQueue);
+                    }
                 }
             }
             HostEvent::Exited {

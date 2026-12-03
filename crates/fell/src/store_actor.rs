@@ -36,6 +36,37 @@ use crate::worker::{Restart, Worker, WorkerEvent};
 
 type Job = Box<dyn FnOnce(&Store) + Send>;
 
+#[derive(Debug)]
+pub(crate) enum AskHarnessError {
+    Storage,
+    Configuration(crate::agent_config::Problem),
+}
+
+impl std::fmt::Display for AskHarnessError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Storage => out.write_str("Could not check Ask consent"),
+            Self::Configuration(problem) => std::fmt::Display::fmt(problem, out),
+        }
+    }
+}
+
+fn ask_harness_for(
+    settings: &AiFeatureSettings,
+    config: impl FnOnce() -> Result<crate::agent_config::Config, crate::agent_config::Problem>,
+) -> Result<Option<String>, AskHarnessError> {
+    if !settings.enabled {
+        return Ok(None);
+    }
+    let config = config().map_err(AskHarnessError::Configuration)?;
+    Ok(
+        match settings.policy(config.selected(), |id| config.locality(id)) {
+            AiPolicy::Allowed { harness_id, .. } => Some(harness_id),
+            AiPolicy::Denied(_) => None,
+        },
+    )
+}
+
 #[derive(Default)]
 struct BackgroundState {
     ready: AtomicBool,
@@ -207,6 +238,23 @@ impl StoreClient {
         } else {
             &self.interactive
         }
+    }
+
+    pub(crate) fn ask_harness(
+        &self,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Option<String>, AskHarnessError>> + use<> {
+        let reply = send(
+            self.background_lane(),
+            move |store| {
+                let settings = store
+                    .ai_feature_settings(&account, AiFeature::Ask)
+                    .map_err(|_| AskHarnessError::Storage)?;
+                ask_harness_for(&settings, crate::agent_config::current)
+            },
+            None,
+        );
+        async move { reply.await.unwrap_or(Err(AskHarnessError::Storage)) }
     }
 
     pub(crate) fn summaries(&self) -> SummaryStore {
@@ -826,6 +874,26 @@ pub(crate) mod tests {
         open: impl Fn() -> (Store, T) + Send + 'static,
     ) -> (StoreClient, oneshot::Receiver<T>) {
         StoreClient::spawn(open, futures::channel::mpsc::unbounded().0)
+    }
+
+    #[test]
+    fn enabled_ask_reports_an_invalid_harness_config() {
+        let settings = AiFeatureSettings {
+            enabled: true,
+            harness_override: None,
+        };
+        let invalid_config = || crate::agent_config::parse("[unfinished");
+        assert!(matches!(
+            ask_harness_for(&settings, invalid_config),
+            Err(AskHarnessError::Configuration(
+                crate::agent_config::Problem::Invalid(_)
+            ))
+        ));
+        assert!(
+            ask_harness_for(&AiFeatureSettings::default(), invalid_config)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

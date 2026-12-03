@@ -74,6 +74,8 @@ pub enum Cursor {
 pub enum Effect {
     /// Launch the account's harness.
     Start,
+    AskThread,
+    ResumeAskSwitch,
     Send {
         text: String,
         chips: Vec<Chip>,
@@ -181,6 +183,17 @@ impl Panel {
             .iter_mut()
             .rev()
             .find(|session| session.account == account)
+    }
+
+    pub fn session_at_generation_mut(
+        &mut self,
+        account: &str,
+        generation: u64,
+    ) -> Option<&mut Session> {
+        self.sessions
+            .iter_mut()
+            .rev()
+            .find(|session| session.account == account && session.generation == generation)
     }
 
     pub fn mode_session(&self) -> Option<&Session> {
@@ -425,7 +438,7 @@ impl Panel {
         let mut labels = Vec::new();
         for chip in chips {
             match chip {
-                Chip::Thread { .. } => threads += 1,
+                Chip::Thread { .. } | Chip::AskThread { .. } => threads += 1,
                 Chip::Threads { ids, .. } => threads += ids.len(),
                 Chip::Draft { .. } => labels.push(chip.label()),
             }
@@ -440,6 +453,45 @@ impl Panel {
     pub fn drop_chip(&mut self) {
         self.chip_dropped = true;
         self.held_chips = None;
+    }
+
+    pub fn attach_thread_ask(&mut self, account: String, id: String, subject: String) {
+        self.held_chips = Some(vec![Chip::AskThread {
+            account,
+            id,
+            subject,
+        }]);
+        self.chip_dropped = false;
+        if self.waiting_card().is_none() {
+            self.focus_prompt_insert();
+        }
+    }
+
+    pub fn discard_thread_ask(&mut self, account: &str) {
+        let Some(chips) = &mut self.held_chips else {
+            return;
+        };
+        let before = chips.len();
+        chips.retain(|chip| {
+            !matches!(chip, Chip::AskThread { account: attached, .. } if attached == account)
+        });
+        if chips.is_empty() && before > 0 {
+            self.drop_chip();
+        }
+    }
+
+    pub fn has_thread_ask(&self, account: &str) -> bool {
+        let queued = self
+            .session()
+            .filter(|session| session.account == account)
+            .and_then(|session| session.queue.as_ref())
+            .map_or(&[][..], |queue| queue.chips.as_slice());
+        self.held_chips
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .chain(queued)
+            .any(|chip| matches!(chip, Chip::AskThread { account: attached, .. } if attached == account))
     }
 
     /// Send what the prompt holds: now, or queued behind a running turn or
@@ -463,8 +515,18 @@ impl Panel {
         let Some(session) = self.session_mut() else {
             return Vec::new();
         };
-        let busy = session.running() || !matches!(session.state, HostState::Ready);
-        if steer && session.running() {
+        if session.deferred_ask_switch && !session.running() && has_text {
+            session.queue(&text, chips);
+            return vec![Effect::ResumeAskSwitch];
+        }
+        let busy = session.running()
+            || session.checking_ask
+            || session.waiting_for_harness
+            || !matches!(session.state, HostState::Ready);
+        if steer
+            && session.running()
+            && (!session.waiting_for_harness || session.deferred_ask_switch)
+        {
             // Stop the turn; whatever is typed or queued goes as a steer.
             if has_text {
                 session.queue(&text, chips);
@@ -481,6 +543,10 @@ impl Panel {
         if !has_text {
             return Vec::new();
         }
+        if session.queue.is_some() {
+            session.queue(&text, chips);
+            return self.send_queue().into_iter().collect();
+        }
         session.push_user(text.clone(), chips.clone());
         vec![Effect::Send { text, chips }]
     }
@@ -491,12 +557,16 @@ impl Panel {
         let Some(session) = self.session_mut() else {
             return Vec::new();
         };
-        if session.queue.is_none() {
+        if session.queue.is_none() || (session.waiting_for_harness && !session.deferred_ask_switch)
+        {
             return Vec::new();
         }
         if session.running() {
             session.steering = true;
             return vec![Effect::Cancel];
+        }
+        if session.deferred_ask_switch {
+            return vec![Effect::ResumeAskSwitch];
         }
         self.send_queue().into_iter().collect()
     }
@@ -508,6 +578,24 @@ impl Panel {
             session.queue = None;
             session.steering = false;
         }
+    }
+
+    pub fn recall_queued_prompt(&mut self) -> bool {
+        let Some(mut queued) = self.session_mut().and_then(|session| {
+            let queued = session.queue.take()?;
+            session.steering = false;
+            Some(queued)
+        }) else {
+            return false;
+        };
+        self.prompt.cancel_composition();
+        if !self.prompt.is_empty() {
+            let draft = self.prompt.take();
+            queued.join(&draft, self.held_chips.take().unwrap_or_default());
+        }
+        self.prompt.restore(&queued.text);
+        self.held_chips = Some(queued.chips);
+        true
     }
 
     /// A plain stop (`Ctrl-c`, `Space a c`, the stop button): never sends,
@@ -526,7 +614,11 @@ impl Panel {
     /// harness starts).
     pub fn send_queue(&mut self) -> Option<Effect> {
         let session = self.session_mut()?;
-        if session.running() || !matches!(session.state, HostState::Ready) {
+        if session.running()
+            || session.checking_ask
+            || session.waiting_for_harness
+            || !matches!(session.state, HostState::Ready)
+        {
             return None;
         }
         let queued = session.queue.take()?;
@@ -640,18 +732,9 @@ impl Panel {
             Key::Left => self.prompt.left(),
             Key::Right => self.prompt.right(),
             Key::Up => {
-                if self.prompt.is_empty()
-                    && let Some(queued) =
-                        self.session_mut().and_then(|session| session.queue.take())
+                if !(self.prompt.is_empty() && self.recall_queued_prompt())
+                    && !self.prompt.vertical(false)
                 {
-                    self.prompt.restore(&queued.text);
-                    self.held_chips = Some(queued.chips);
-                    // Taken back to edit: an earlier Send now no longer
-                    // applies to it.
-                    if let Some(session) = self.session_mut() {
-                        session.steering = false;
-                    }
-                } else if !self.prompt.vertical(false) {
                     return self.up_from_prompt(now);
                 }
             }
