@@ -36,7 +36,8 @@ pub(super) fn step(
     if identity.model == EMBEDDING_MODEL {
         return Ok(false);
     }
-    let dims = embedder.dims();
+    let dims = i64::try_from(embedder.dims())
+        .map_err(|_| crate::Error::Invalid("invalid local embedding dimensions".into()))?;
     let mut select = conn.prepare_cached(
         "SELECT k.id, k.account_id, s.active_id IS NOT k.id,
                 i.index_id IS NULL OR i.before_date IS NOT NULL
@@ -68,7 +69,7 @@ pub(super) fn step(
             let import = Store::import_legacy_embedding_batch_on(conn, &key, IMPORT_PAGE)?;
             import.examined > 0 || import.finished
         } else {
-            index_missing(conn, index_id, &account, embedder, stop)?
+            index_missing(conn, index_id, &account, embedder, dims, stop)?
         };
         if needs_promotion {
             Store::promote_embedding_index_on(conn, &local_key(&account, embedder))?;
@@ -98,6 +99,7 @@ fn index_missing(
     index_id: i64,
     account: &AccountId,
     embedder: &dyn BodyEmbedder,
+    dims: i64,
     stop: &AtomicBool,
 ) -> Result<bool> {
     // Fetch just one body. Inference runs after the statement closes and
@@ -121,9 +123,8 @@ fn index_missing(
     let Ok(values) = embedder.embed(&body) else {
         return Ok(false);
     };
-    let dims = embedder.dims();
     if stop.load(Ordering::Relaxed)
-        || values.len() != dims
+        || values.len() != embedder.dims()
         || values.iter().any(|value| !value.is_finite())
     {
         return Ok(false);
