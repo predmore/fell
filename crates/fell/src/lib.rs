@@ -40,6 +40,7 @@ mod text_cut;
 mod text_field;
 mod text_render;
 mod theme;
+mod thread_summary;
 mod ui_trace;
 mod view;
 mod worker;

@@ -45,6 +45,30 @@ impl std::fmt::Debug for ThreadSummary {
     }
 }
 
+/// A validated, locally saved summary and the context it was generated from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedThreadSummary {
+    pub context_hash: [u8; 32],
+    pub harness_id: String,
+    pub generated_unix: i64,
+    pub summary: ThreadSummary,
+}
+
+impl CachedThreadSummary {
+    /// Compare with a fresh context. The saved text and citation targets stay
+    /// available even when the context has changed.
+    pub fn is_stale(&self, current_context_hash: [u8; 32]) -> bool {
+        self.context_hash != current_context_hash
+    }
+}
+
+/// A local summary compared to the mailbox context available now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadSummaryStatus {
+    pub cached: CachedThreadSummary,
+    pub stale: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "serde",

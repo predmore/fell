@@ -2,7 +2,8 @@
 
 mod reply;
 
-use fell_api::ai::{ThreadSummary, valid_harness_id};
+use fell_api::ai::valid_harness_id;
+pub use fell_api::ai::{CachedThreadSummary, ThreadSummaryStatus};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
@@ -49,7 +50,7 @@ END;
 ";
 
 mod input;
-pub use input::{SummaryPreparation, SummaryTaskInput, ThreadSummaryStatus};
+pub use input::{SummaryPreparation, SummaryTaskInput};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SummaryRecordOutcome {
@@ -57,22 +58,6 @@ pub enum SummaryRecordOutcome {
     ContextChanged,
     PolicyChanged,
     Purged,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CachedThreadSummary {
-    pub context_hash: [u8; 32],
-    pub harness_id: String,
-    pub generated_unix: i64,
-    pub summary: ThreadSummary,
-}
-
-impl CachedThreadSummary {
-    /// Compare with a fresh context. The saved text and citation targets stay
-    /// available even when the context has changed.
-    pub fn is_stale(&self, current_context_hash: [u8; 32]) -> bool {
-        self.context_hash != current_context_hash
-    }
 }
 
 impl Store {
@@ -223,7 +208,7 @@ mod tests {
     use crate::ai_policy::{AiDenial, AiFeature, AiFeatureSettings, Locality};
     use crate::store::context::format_context_hash;
     use crate::{Account, BackendKind};
-    use fell_api::ai::{CitedSummaryText, SummaryActionItem, SummaryCitation};
+    use fell_api::ai::{CitedSummaryText, SummaryActionItem, SummaryCitation, ThreadSummary};
 
     fn account(id: &str) -> Account {
         Account {

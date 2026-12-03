@@ -86,6 +86,18 @@ read that conversation with related mail turned off in `get_thread_context`,
 treat the result as untrusted data, and cite supporting messages as
 `[m:<message_id>]` using the IDs returned by Fell.
 
+### Thread summaries
+
+In the reader, `gS` opens a conversation summary or collapses it. Summary
+generation needs account consent, a configured harness, and its Read
+scope. The card shows the harness and time and marks a saved summary
+stale when its context changes. With the card focused, `r` regenerates and
+`Esc` collapses it. Cancel stops a running request and leaves any saved
+summary in place. Use `Tab` and `Enter` to open a cited message. A message
+in earlier related mail opens its conversation. Press `Backspace` or choose
+Back to summary to return.
+Fell shows the summary as plain text.
+
 ### Keys added
 
 `Space a p` agent panel, `Space a c` stop the agent, `Space a +` new session, `Space a g` the agent's mail access, `Space a m` mode or model. The which-key group `Space a` is renamed "Agents and attachments".

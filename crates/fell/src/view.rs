@@ -24,6 +24,7 @@ pub(crate) use reader_selection::menu_text as reader_selection_menu_text;
 mod search;
 mod settings;
 mod snooze;
+mod thread_summary;
 mod threading;
 mod web_mail;
 
@@ -1021,6 +1022,7 @@ struct Inbox {
     reveal_attachment: bool,
     forwarding_attachments: bool,
     note_view: agent_notes::NoteView,
+    summary: thread_summary::View,
     /// The agent panel's harnesses and drawing state.
     agent: agent_panel::AgentView,
     conv_note_slot: bool,
@@ -1340,6 +1342,7 @@ impl Inbox {
             reveal_attachment: false,
             forwarding_attachments: false,
             note_view: agent_notes::NoteView::default(),
+            summary: thread_summary::View::default(),
             agent: agent_panel::AgentView::new(values.agent_panel_width),
             conv_note_slot: false,
             instant_conversation_scroll: false,
@@ -3842,6 +3845,7 @@ impl Inbox {
                 }
                 inbox.mark_open(id, latest_note);
                 inbox.reveal_agent_citation();
+                inbox.refresh_summary_status(cx);
                 if empty_open {
                     // This read has finished. Keep its subject while the
                     // folder confirms whether the row still belongs here.
@@ -5701,7 +5705,11 @@ impl Inbox {
         {
             self.opening_reader = None;
         }
+        let returning_to_summary = self.summary.thread_opened(&id);
         self.open_thread = Some(id);
+        if returning_to_summary {
+            self.scroll_to_summary();
+        }
     }
 
     fn start_opening_reader(&mut self, cx: &mut Context<Self>) {
@@ -5936,6 +5944,13 @@ impl Inbox {
                 "tab" => {
                     self.web_mail.settle_pans();
                     self.focus_message_links(stroke.modifiers.shift, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "backspace"
+                    if !stroke.modifiers.shift
+                        && self.return_from_summary_source(event.is_held, window, cx) =>
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -6212,6 +6227,7 @@ impl Inbox {
             self.start_reader_visual(start, cx);
         }
         match step.action {
+            Some(Action::SummarizeThread) => self.toggle_summary(cx),
             Some(Action::CopySelection) => {
                 if !self.copy_reader_selection(cx) {
                     self.nothing_selected(cx);
@@ -7770,6 +7786,13 @@ impl Render for Inbox {
             missing_fade: self.pending_bodies.fade(now),
             feedback,
             agent_note,
+            summary: self
+                .open_thread
+                .as_deref()
+                .filter(|_| {
+                    reader_current && preview_current && self.session.pane == Pane::Conversation
+                })
+                .and_then(|thread| self.summary.frame(thread, cx)),
             pin,
             note_details_only,
             note_expanded_in_band: !self.session.agent_notes.collapsed,
@@ -8453,6 +8476,7 @@ struct ConvFrame {
     continuation_key: Option<(String, String)>,
     body_scroll: Option<BodyScrollHold>,
     agent_note: Option<agent_notes::NoteFrame>,
+    summary: Option<thread_summary::Frame>,
     pin: Option<agent_notes::PinnedFrame>,
     note_details_only: bool,
     note_expanded_in_band: bool,
@@ -13253,8 +13277,11 @@ fn conversation(
                         )
                     })
                     .map(IntoElement::into_any_element);
+                let summary = frame.summary.as_ref().map(|summary| {
+                    thread_summary::render(summary, theme, columns, live, window, cx)
+                });
                 let body = conversation_body(
-                    note.into_iter().chain(messages),
+                    summary.into_iter().chain(note).chain(messages),
                     scroll.clone(),
                     hold,
                     (
