@@ -7325,7 +7325,10 @@ impl Render for Inbox {
             0.0
         };
         let scale = window.scale_factor();
-        self.motion.reading_slide_limit = ReaderColumns::reading_slide_limit(split_width, scale);
+        (
+            self.motion.reading_entry_limit,
+            self.motion.reading_fit_limit,
+        ) = ReaderColumns::reading_slide_limits(width, split_width, scale, self.theme.ui_px);
         self.motion.observe_layout(&self.session, panes, now);
         let reflow = self.motion.reading_reflow(now);
         let reading = self.motion.reading_progress(now);
@@ -12352,14 +12355,22 @@ impl ReaderColumns {
         motion::snap(split * (1.0 - progress), scale)
     }
 
-    fn reading_slide_limit(split_left: f32, scale: f32) -> f32 {
+    fn reading_slide_limits(window: f32, split_left: f32, scale: f32, ui_px: f32) -> (f32, f32) {
         if split_left == 0.0 {
-            return 0.0;
+            return (0.0, 0.0);
         }
-        // The frame reaches the window inset once the snapped pane edge is
-        // inside the splitter's grab area.
-        let grab = (SPLITTER_GRAB_PX * scale).floor() / scale;
-        (1.0 - grab / split_left).max(0.0)
+        let progress = |left: f32| {
+            let snapped = (left * scale).floor() / scale;
+            (1.0 - snapped / split_left).max(0.0)
+        };
+        let full = message_content_width(window, reader_inset(window));
+        let spare = (full - STRUCTURAL_MEASURE_EM * ui_px).max(0.0);
+        // Entry aligns the frame at the window inset. During exit the wide
+        // layer can travel into the spare space while its full width fits.
+        (
+            progress(SPLITTER_GRAB_PX),
+            progress(SPLITTER_GRAB_PX + spare),
+        )
     }
 
     fn new(
@@ -25646,7 +25657,10 @@ mod tests {
         for (width, scale) in [(1440., 1.), (1920., 1.), (1920., 1.25)] {
             let split = super::list_width(width, None) + super::SPLITTER_PX;
             let mut inbox_motion = super::InboxMotion::new(motion::Motion::new(true));
-            inbox_motion.reading_slide_limit = ReaderColumns::reading_slide_limit(split, scale);
+            (
+                inbox_motion.reading_entry_limit,
+                inbox_motion.reading_fit_limit,
+            ) = ReaderColumns::reading_slide_limits(width, split, scale, ui_px);
             session.full_width = false;
             inbox_motion.observe_layout(&session, (true, true), now);
             session.full_width = true;
@@ -25689,6 +25703,47 @@ mod tests {
     }
 
     #[test]
+    fn leaving_reading_mode_reveals_the_list_on_the_first_frame() {
+        let mut session = crate::model::Session::new(
+            "Demo",
+            "demo@example.test",
+            SyncKind::FixtureOffline,
+            Default::default(),
+        );
+        session.pane = Pane::Conversation;
+        let now = Instant::now();
+        for width in [1440., 1920.] {
+            let split = super::list_width(width, None) + super::SPLITTER_PX;
+            let mut inbox_motion = super::InboxMotion::new(motion::Motion::new(true));
+            (
+                inbox_motion.reading_entry_limit,
+                inbox_motion.reading_fit_limit,
+            ) = ReaderColumns::reading_slide_limits(width, split, 1., 15.);
+            session.full_width = true;
+            inbox_motion.observe_layout(&session, (false, true), now);
+
+            let exit = now + motion::READING_REFLOW;
+            session.full_width = false;
+            inbox_motion.observe_layout(&session, (true, true), exit);
+            assert_eq!(inbox_motion.reading_progress(exit), 1.);
+
+            let first_frame = exit + Duration::from_millis(16);
+            let progress = inbox_motion.reading_progress(first_frame);
+            assert!(progress < 1., "{width}px: the pane has not started moving");
+            assert!(
+                ReaderColumns::pane_left(split, progress, 1.) > super::SPLITTER_PX,
+                "{width}px: the list is still hidden at progress {progress}",
+            );
+            assert!(inbox_motion.reading_list_opacity(first_frame) > 0.);
+            assert!(inbox_motion.reading_reflow(first_frame).unwrap().alpha[1] < 1.);
+            assert_eq!(
+                inbox_motion.reading_progress(exit + motion::READING_REFLOW),
+                0.
+            );
+        }
+    }
+
+    #[test]
     fn visible_reading_measures_fit_the_card_and_pane_through_toggles_and_reversals() {
         let now = Instant::now();
         let duration = motion::READING_REFLOW;
@@ -25712,7 +25767,8 @@ mod tests {
                 } else {
                     super::list_width(width, Some(ratio)) + super::SPLITTER_PX
                 };
-                let limit = ReaderColumns::reading_slide_limit(split, scale);
+                let (entry_limit, fit_limit) =
+                    ReaderColumns::reading_slide_limits(width, split, scale, ui_px);
                 let card_edges = [false, true].map(|reading| {
                     let progress = f32::from(reading);
                     let columns =
@@ -25725,6 +25781,7 @@ mod tests {
                     let start = usize::from(!reading) as f32;
                     let frames = |from: motion::ReadingReflow, start, reading, now| {
                         let slide = from.slide(start, reading, split > 0.0, now);
+                        let limit = if reading { entry_limit } else { fit_limit };
                         let fade = motion::Transition::new(now, duration);
                         (0..=duration.as_millis() as u64).map(move |ms| {
                             let at = now + Duration::from_millis(ms);
@@ -25737,7 +25794,7 @@ mod tests {
                     };
                     let check = |reading, frame: motion::ReadingReflow, progress: f32| {
                         if frame.alpha[1] > 0.0 {
-                            assert!(progress >= limit - 0.000_001);
+                            assert!(progress >= fit_limit - 0.000_001);
                         }
                         let columns = ReaderColumns::new(
                             width,

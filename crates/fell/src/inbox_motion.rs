@@ -296,7 +296,8 @@ pub struct InboxMotion {
     sync_in: Option<Transition>,
     /// Sync and notices share a cell in a narrow status bar.
     pub narrow_status: bool,
-    pub reading_slide_limit: f32,
+    pub reading_entry_limit: f32,
+    pub reading_fit_limit: f32,
     toast_in: Option<Transition>,
     /// The notice that is leaving and its fade.
     toast_out: Option<((Toast, f32), Transition)>,
@@ -463,7 +464,8 @@ impl InboxMotion {
             last_worker_outage: None,
             sync_in: None,
             narrow_status: false,
-            reading_slide_limit: 0.0,
+            reading_entry_limit: 0.0,
+            reading_fit_limit: 0.0,
             toast_in: None,
             toast_out: None,
             last_toast: None,
@@ -777,18 +779,24 @@ impl InboxMotion {
     }
 
     pub fn reading_progress(&self, now: Instant) -> f32 {
-        let target = if self.reading_target() { 1.0 } else { 0.0 };
-        let progress = self.reading_slide.as_ref().map_or(target, |slide| {
-            slide.progress(now, self.reading_slide_limit)
-        });
+        let reading = self.reading_target();
+        let limit = if reading {
+            self.reading_entry_limit
+        } else {
+            self.reading_fit_limit
+        };
+        let progress = self
+            .reading_slide
+            .as_ref()
+            .map_or(f32::from(reading), |slide| slide.progress(now, limit));
         // A resize can narrow the pane while a reversed slide is still
         // showing its wide layer. Fit that layer against the new edge.
-        if progress < self.reading_slide_limit
+        if progress < self.reading_fit_limit
             && self
                 .reading_reflow(now)
                 .is_some_and(|frame| frame.alpha[1] > 0.0)
         {
-            self.reading_slide_limit
+            self.reading_fit_limit
         } else {
             progress
         }
@@ -3109,7 +3117,7 @@ mod tests {
         session.full_width = true;
         let now = Instant::now();
         let mut motion = InboxMotion::new(Motion::new(true));
-        motion.reading_slide_limit = 0.42;
+        motion.reading_fit_limit = 0.42;
         motion.observe(&session, (false, true), now);
 
         let closing = now + motion::READING_REFLOW;
@@ -3121,15 +3129,15 @@ mod tests {
         assert!(motion.reading_reflow(reversal).unwrap().alpha[1] > 0.0);
         assert!(motion.reading_progress(reversal) < 0.92);
 
-        motion.reading_slide_limit = 0.92;
+        motion.reading_fit_limit = 0.92;
         assert_eq!(motion.reading_progress(reversal), 0.92);
         assert_eq!(motion.reading_progress(later(reversal, 96)), 1.0);
 
-        motion.reading_slide_limit = 0.42;
+        motion.reading_fit_limit = 0.42;
         let closing = later(reversal, 10);
         session.full_width = false;
         motion.observe(&session, (true, true), closing);
-        motion.reading_slide_limit = 0.92;
+        motion.reading_fit_limit = 0.92;
         assert_eq!(motion.reading_progress(later(closing, 59)), 0.92);
         assert_eq!(motion.reading_progress(later(closing, 60)), 0.92);
     }
