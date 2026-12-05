@@ -84,6 +84,7 @@ pub(crate) fn compose_response(body: Value) -> Value {
                     | "transmitted"
                     | "opened"
                     | "focused"
+                    | "review_status"
                     | "draft_id"
                     | "cwd"
                     | "revision"

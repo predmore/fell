@@ -1687,7 +1687,7 @@ fn all_tools() -> Vec<Tool> {
         },
         Tool {
             name: "request_send",
-            description: "Open this draft in Fell's compose editor, focused, with To, Cc, Bcc, subject, body, attachments, and the reply target visible. Never transmits. No flag, scope, or setting skips the person's send key. Does not send mail.",
+            description: "Open this draft in Fell's compose editor, focused, with To, Cc, Bcc, subject, body, attachments, and the reply target visible. A review_status of requested means Fell accepted the request and the window can still open. Never transmits. No flag, scope, or setting skips the person's send key. Does not send mail.",
             scope: ToolScope::Draft,
             schema: object_schema(
                 Map::from_iter([(

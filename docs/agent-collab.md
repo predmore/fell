@@ -11,11 +11,11 @@ Fell owns the live draft. The running app holds the only editable copy, and ever
 - `get_draft` and `get_compose_context` (thread context).
 - `edit_draft` takes a base revision plus find-and-replace edits, in the same style as harness edit tools.
 - `replace_draft_body` is for a full rewrite.
-- `request_send` only opens the editor. It never transmits.
+- `request_send` requests the editor for review. The `review_status` is `opened` once the draft is visible, `requested` while the window can still open, or `unavailable` when Fell cannot reach the editor. Mail leaves only when the user sends from the editor.
 
 ### Merging
 
-Read the live draft with `get_draft` before editing. Fell merges each targeted edit against the current text. If the user has changed the text it targets, the edit is rejected with the current text. A full replacement is also rejected with the current draft and diff when the user has typed since the last read.
+Read the live draft with `get_draft` before editing. Fell merges each targeted edit against the current text. A stale edit that overlaps the user’s changes is rejected with the current text. Read the latest revision before retrying. A full replacement is also rejected with the current draft and diff when the user has typed since the last read.
 
 ### The user's edits are pulled, not pushed
 
