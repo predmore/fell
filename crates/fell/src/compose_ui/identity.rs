@@ -594,7 +594,7 @@ impl ComposeView {
         family: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
+    ) -> Option<(gpui::Div, f32)> {
         let picker = self.from_picker.as_ref()?;
         let now = Instant::now();
         let transition = picker.transition.filter(|_| self.motion.enabled());
@@ -628,8 +628,7 @@ impl ComposeView {
                 .bg(rgb(theme.surface))
                 .border(px(PICKER_BORDER))
                 .border_color(rgb(theme.border))
-                .rounded_md()
-                .shadow_lg()
+                .map(|card| crate::elevation::panel(card, theme))
                 .overflow_hidden()
                 .when(picker.active(), |card| {
                     card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -738,7 +737,7 @@ impl ComposeView {
                                 })
                         })),
                 );
-        Some(
+        Some((
             div()
                 .absolute()
                 .inset_0()
@@ -756,7 +755,8 @@ impl ComposeView {
                         .max_h(px(348.))
                         .child(card),
                 ),
-        )
+            progress,
+        ))
     }
 }
 

@@ -14,6 +14,7 @@ mod compose_ui;
 mod credential_recovery;
 mod density;
 pub mod draft_host;
+mod elevation;
 mod embeddings;
 mod fixtures;
 mod frame_log;

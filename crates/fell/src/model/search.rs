@@ -734,13 +734,7 @@ impl Session {
             self.deferred_read = None;
             search.pending = false;
             search.quiet_refresh = false;
-            search.error = Some(Toast {
-                text: one_line(&error),
-                alert: true,
-                hint: None,
-                details: false,
-                label: None,
-            });
+            search.error = Some(Toast::plain(one_line(&error), true));
             return true;
         }
         if self.visual {
