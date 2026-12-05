@@ -94,7 +94,7 @@ pub use store::{
     EmbeddingIndexState, EmbeddingIndexStatus, EmbeddingInput, FolderPage, FolderSpan,
     FolderThread, IndexedPassages, LegacyEmbeddingImport, ListFilter, ListKey, ListSource,
     PartKinds, PartStamp, Participant, ReaderParts, SearchPage, Store, SyncedDraftPreview,
-    ThreadList, ThreadSummary, folder_aliases,
+    ThreadList, ThreadPreview, ThreadSummary, folder_aliases,
 };
 pub use sync::{
     InboxArrival, ReaderBodyFetcher, ReplyToBackfill, ReplyToProgress, SyncReport,
