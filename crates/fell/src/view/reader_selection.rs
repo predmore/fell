@@ -424,11 +424,10 @@ impl Inbox {
             .mt(px(MENU_RISE_PX * (1. - alpha)))
             .p(px(4.))
             .min_w(px(140.))
-            .rounded_md()
             .border_1()
             .border_color(rgb(crate::theme::strong_border(theme)))
             .bg(rgb(surface))
-            .shadow_lg()
+            .map(|card| crate::elevation::panel(card, theme))
             .text_size(px(theme.ui_px - 1.))
             .opacity(alpha)
             .when(live, |menu| {

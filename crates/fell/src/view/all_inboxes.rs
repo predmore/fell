@@ -743,13 +743,7 @@ impl Edit {
                 }
             }
             Self::Triage(TriageKind::Unsnooze) if count == 0 => {
-                return Some(Toast {
-                    text: "No snoozes to clear".into(),
-                    alert: false,
-                    hint: None,
-                    details: false,
-                    label: None,
-                });
+                return Some(Toast::plain("No snoozes to clear", false));
             }
             Self::Triage(TriageKind::Unsnooze) => "Unsnoozed".into(),
             Self::Triage(TriageKind::Mute) if count == 1 => "Muted".into(),

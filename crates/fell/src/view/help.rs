@@ -418,8 +418,7 @@ fn card(
         .bg(rgb(theme.surface))
         .border_1()
         .border_color(rgb(theme.border))
-        .rounded_md()
-        .shadow_lg()
+        .map(|card| crate::elevation::panel(card, theme))
         .overflow_hidden()
         .when(live, |card| {
             let row = layout.row;

@@ -16,7 +16,7 @@ use gpui::{Pixels, Size};
 use crate::agent_layout::Focus;
 use crate::keymap::KeyId;
 use crate::model::{Banner, FolderIntent, Overlay, PickerChoice, Session, Toast};
-use crate::motion::{self, Ghost, Glide, ListShift, Motion, Transition};
+use crate::motion::{self, Ghost, Glide, ListShift, Motion, OpacityFade, Transition};
 use crate::present::{ConvMessage, Pane, ThreadRow};
 use crate::text_render::RenderedBody;
 use crate::worker::Worker;
@@ -111,6 +111,7 @@ pub struct StatusMotion {
 pub struct OverlayFade {
     pub surface: f32,
     pub content: f32,
+    backdrop: f32,
 }
 
 struct BodyArrival {
@@ -127,6 +128,8 @@ struct BodyArrival {
 #[derive(Clone, Debug)]
 pub struct Layer {
     overlay: Overlay,
+    opacity: f32,
+    backdrop: f32,
     chord: Vec<KeyId>,
     palette_query: String,
     palette_index: usize,
@@ -154,23 +157,27 @@ impl Layer {
     }
 
     pub fn exit_opacity(&self, fade: &Transition, now: Instant) -> OverlayFade {
+        let surface = OpacityFade::new(self.opacity, *fade);
+        let backdrop = OpacityFade::new(self.backdrop, *fade);
         if self.is_move_picker() {
             // Keep the reader and list behind a solid surface until the
             // picker text has gone. Both phases share the same exit clock.
             let progress = fade.linear(now);
             OverlayFade {
-                surface: motion::fade_out(2.0 * progress - 1.0),
+                surface: surface.leaving_at(2.0 * progress - 1.0),
                 content: motion::fade_out(2.0 * progress),
+                backdrop: backdrop.leaving_at(2.0 * progress - 1.0),
             }
         } else {
             OverlayFade {
-                surface: fade.remaining(now),
+                surface: surface.leaving(now),
                 content: 1.0,
+                backdrop: backdrop.leaving(now),
             }
         }
     }
 
-    fn of(session: &Session, overlay: Overlay, label_marks: f32) -> Self {
+    fn of(session: &Session, overlay: Overlay, label_marks: f32, opacity: f32) -> Self {
         let picker_choices = if overlay == Overlay::Folders {
             session.picker_choices()
         } else {
@@ -178,6 +185,8 @@ impl Layer {
         };
         Self {
             overlay,
+            opacity,
+            backdrop: opacity,
             chord: session.chord.clone(),
             palette_query: session.palette_query.clone(),
             palette_index: session.palette_index,
@@ -290,8 +299,11 @@ pub struct InboxMotion {
     which: Option<Transition>,
     which_out: Option<(Layer, Transition)>,
     last_which: bool,
-    overlay: Option<Transition>,
+    overlay: Option<OpacityFade>,
     overlay_out: Option<(Layer, Transition)>,
+    /// A different card can fade in while the window is already dimmed.
+    overlay_backdrop_from: f32,
+    overlay_backdrop: f32,
     accepted_move_exit: bool,
     last_overlay: Overlay,
     /// The overlay or which-key as last drawn, for its fade-out.
@@ -446,6 +458,8 @@ impl InboxMotion {
             last_which: false,
             overlay: None,
             overlay_out: None,
+            overlay_backdrop_from: 0.,
+            overlay_backdrop: 0.,
             accepted_move_exit: false,
             last_overlay: Overlay::None,
             last_layer: None,
@@ -547,6 +561,7 @@ impl InboxMotion {
 
         let overlay = session.visible_overlay();
         if overlay != self.last_overlay {
+            self.overlay_backdrop_from = 0.;
             let replacing_agent_card = matches!(
                 (&self.last_overlay, &overlay),
                 (Overlay::Agents, Overlay::AgentActivity)
@@ -554,14 +569,25 @@ impl InboxMotion {
             );
             if overlay == Overlay::None || replacing_agent_card {
                 // Gone for input at once; only its pixels fade.
-                self.fade_overlay_out(now, motion::FADE);
+                self.fade_overlay_out(now, motion::FADE, !replacing_agent_card);
                 if replacing_agent_card {
-                    self.overlay = start(motion::FADE);
+                    let leaving = self
+                        .overlay_out
+                        .as_ref()
+                        .map_or(0., |(layer, _)| layer.opacity);
+                    let from = (self.overlay_backdrop - leaving).max(0.);
+                    self.overlay = OpacityFade::start(motion, from, motion::FADE, now);
                 } else {
                     self.finish_overlay_close(now);
                 }
             } else {
-                self.overlay = start(motion::FADE);
+                let from = if self.last_overlay == Overlay::None {
+                    self.overlay_backdrop
+                } else {
+                    self.overlay_backdrop_from = self.overlay_backdrop;
+                    0.
+                };
+                self.overlay = OpacityFade::start(motion, from, motion::FADE, now);
                 self.overlay_out = None;
                 // A card that opens is as tall as its items at once.
                 self.card_to = None;
@@ -569,8 +595,19 @@ impl InboxMotion {
             }
             self.last_overlay = overlay.clone();
         }
+        let opacity = if overlay == Overlay::None {
+            0.
+        } else {
+            self.overlay(now).0
+        };
+        let leaving = self
+            .overlay_out
+            .as_ref()
+            .map_or(0., |(layer, fade)| layer.exit_opacity(fade, now).backdrop);
+        let backdrop = motion::lerp(self.overlay_backdrop_from, 1., opacity);
+        self.overlay_backdrop = (backdrop + leaving).min(1.);
         self.last_layer = (which || overlay != Overlay::None)
-            .then(|| Layer::of(session, overlay, self.label_marks(now)));
+            .then(|| Layer::of(session, overlay, self.label_marks(now), opacity));
 
         // Only a key moves the panes; a window resized across the narrow
         // threshold shows its panes at once.
@@ -629,17 +666,23 @@ impl InboxMotion {
         }
     }
 
-    fn fade_overlay_out(&mut self, now: Instant, duration: Duration) {
+    fn fade_overlay_out(&mut self, now: Instant, duration: Duration, closing: bool) {
         self.accepted_move_exit = false;
         self.overlay_out = self
             .last_layer
             .take()
             .filter(|layer| layer.overlay != Overlay::None)
-            .and_then(|layer| self.motion.start(duration, now).map(|fade| (layer, fade)));
+            .and_then(|mut layer| {
+                if closing {
+                    layer.backdrop = self.overlay_backdrop;
+                }
+                self.motion.start(duration, now).map(|fade| (layer, fade))
+            });
     }
 
     fn finish_overlay_close(&mut self, now: Instant) {
         self.overlay = None;
+        self.overlay_backdrop_from = 0.;
         self.card_to = self.card_height(now);
         self.card_glide = None;
     }
@@ -648,7 +691,7 @@ impl InboxMotion {
     /// for the outgoing picker.
     pub fn accept_move_picker(&mut self, now: Instant) {
         if self.last_layer.as_ref().is_some_and(Layer::is_move_picker) {
-            self.fade_overlay_out(now, motion::QUICK);
+            self.fade_overlay_out(now, motion::QUICK, true);
             self.accepted_move_exit = self.overlay_out.is_some();
             self.finish_overlay_close(now);
             self.last_overlay = Overlay::None;
@@ -678,7 +721,12 @@ impl InboxMotion {
         let card = self.card_height(now);
         let closing = self.overlay_out.take();
         let layer = if session.overlay == Overlay::Settings {
-            Some(Layer::of(session, Overlay::Settings, 1.0))
+            let opacity = self
+                .last_layer
+                .as_ref()
+                .filter(|layer| layer.is_settings())
+                .map_or(1., |layer| layer.opacity);
+            Some(Layer::of(session, Overlay::Settings, 1.0, opacity))
         } else {
             closing
                 .map(|(layer, _)| layer)
@@ -696,6 +744,8 @@ impl InboxMotion {
         self.last_which = false;
         self.last_chord = false;
         self.overlay = None;
+        self.overlay_backdrop_from = 0.;
+        self.overlay_backdrop = 0.;
         self.which = None;
         self.which_out = None;
         self.card_to = None;
@@ -910,7 +960,8 @@ impl InboxMotion {
         running |= keep(&mut self.hints_out, now);
         running |= keep(&mut self.which, now);
         running |= keep_with(&mut self.which_out, now);
-        running |= keep(&mut self.overlay, now);
+        self.overlay = self.overlay.filter(|fade| fade.running(now));
+        running |= self.overlay.is_some();
         running |= keep_with(&mut self.overlay_out, now);
         running |= keep_with(&mut self.focus, now);
         running |= keep(&mut self.arrival, now);
@@ -1343,13 +1394,17 @@ impl InboxMotion {
 
     /// Opacity and drop (pixels still to travel down) of an overlay.
     pub fn overlay(&self, now: Instant) -> (f32, f32) {
-        let p = motion::progress(self.overlay.as_ref(), now);
+        let p = self.overlay.map_or(1., |fade| fade.arriving(now));
         let drop = if self.overlay_out.is_some() {
             0.0
         } else {
             motion::RISE_PX * (1.0 - p)
         };
         (p, drop)
+    }
+
+    pub fn overlay_backdrop(&self) -> f32 {
+        self.overlay_backdrop
     }
 
     /// An overlay that just closed, as it was, and its fade.
@@ -2407,6 +2462,8 @@ mod tests {
             session.overlay = Overlay::Folders;
             session.folder_intent = FolderIntent::Move;
             motion.observe(&session, (true, false), now);
+            let now = now + motion::FADE;
+            motion.observe(&session, (true, false), now);
             session.overlay = Overlay::None;
             motion.accept_move_picker(now);
             let exit = motion.move_picker_exit_end().unwrap();
@@ -2488,6 +2545,8 @@ mod tests {
         session.palette_query = "arch".into();
         motion.observe(&session, (true, true), now);
         // Enter runs the item and closes the palette in one key.
+        let now = now + motion::FADE;
+        motion.observe(&session, (true, true), now);
         motion.settle(now);
         session.overlay = Overlay::None;
         session.palette_query.clear();
@@ -2516,6 +2575,56 @@ mod tests {
     }
 
     #[test]
+    fn closing_and_reopening_an_inbox_overlay_keeps_its_drawn_opacity() {
+        let mut motion = InboxMotion::new(Motion::new(true));
+        let mut session = session();
+        let now = Instant::now();
+        session.overlay = Overlay::Palette;
+        motion.observe(&session, (true, true), now);
+
+        let drawn = later(now, 24);
+        motion.observe(&session, (true, true), drawn);
+        let shown = motion.overlay(drawn).0;
+        assert!((0. ..1.).contains(&shown));
+
+        let close = later(now, 30);
+        motion.settle(close);
+        session.overlay = Overlay::None;
+        motion.observe(&session, (true, true), close);
+        assert_eq!(motion.closing_overlay(close).unwrap().1.surface, shown);
+        assert_eq!(motion.overlay_backdrop(), shown);
+
+        let drawn = later(close, 30);
+        motion.observe(&session, (true, true), drawn);
+        let shown_on_exit = motion.overlay_backdrop();
+        assert!((0. ..shown).contains(&shown_on_exit));
+        let reopen = later(drawn, 10);
+        session.overlay = Overlay::Palette;
+        motion.observe(&session, (true, true), reopen);
+        assert_eq!(motion.overlay(reopen).0, shown_on_exit);
+        assert_eq!(motion.overlay_backdrop(), shown_on_exit);
+        assert!(motion.closing_overlay(reopen).is_none());
+    }
+
+    #[test]
+    fn a_different_inbox_overlay_fades_in_over_the_existing_backdrop() {
+        let mut motion = InboxMotion::new(Motion::new(true));
+        let mut session = session();
+        let now = Instant::now();
+        session.overlay = Overlay::Palette;
+        motion.observe(&session, (true, true), now);
+        let change = now + motion::FADE;
+        motion.observe(&session, (true, true), change);
+        assert_eq!(motion.overlay_backdrop(), 1.);
+
+        session.overlay = Overlay::Settings;
+        motion.observe(&session, (true, true), change);
+        assert_eq!(motion.overlay(change), (0., motion::RISE_PX));
+        assert_eq!(motion.overlay_backdrop(), 1.);
+        assert!(motion.closing_overlay(change).is_none());
+    }
+
+    #[test]
     fn a_new_overlay_replaces_one_still_fading_out() {
         let mut motion = InboxMotion::new(Motion::new(true));
         let mut session = session();
@@ -2538,6 +2647,7 @@ mod tests {
         session.overlay = Overlay::Agents;
         motion.observe(&session, (true, true), now);
         motion.fit_card(Some(300.), now);
+        motion.observe(&session, (true, true), later(now, 200));
         motion.settle(later(now, 200));
 
         let switched = later(now, 220);

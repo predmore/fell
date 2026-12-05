@@ -8757,6 +8757,13 @@ fn shell(
         account_header,
         departing_reader,
     } = shown;
+    let modal_opacity = motion.overlay_backdrop();
+    let confirmation_opacity = status
+        .leaving
+        .iter()
+        .chain(&status.notice)
+        .find(|(notice, opacity)| notice.destructive_confirmation && *opacity > 0.)
+        .map_or(0., |(_, opacity)| *opacity);
     let frames = conv.frames.clone();
     let same_scope = session.search.is_none()
         && session.folder == folder
@@ -9151,6 +9158,11 @@ fn shell(
                     )
                 })
         })
+        // Permanent-delete prompts live in the status bar. Keep that text
+        // above its backdrop, while a modal card also dims the bar itself.
+        .when(confirmation_opacity > 0., |root| {
+            root.child(crate::elevation::backdrop(&theme, confirmation_opacity))
+        })
         .child(
             status_bar(
                 &theme,
@@ -9175,6 +9187,9 @@ fn shell(
                 }),
             ),
         )
+        .when(modal_opacity > 0., |root| {
+            root.child(crate::elevation::backdrop(&theme, modal_opacity))
+        })
         .children(leaving)
         .when(
             session.which_visible && session.overlay == Overlay::None && !session.chord.is_empty(),
@@ -16786,6 +16801,9 @@ fn status_bar(
         .border_t(px(1.))
         .border_color(rgb(theme.border))
         .bg(rgb(theme.surface))
+        .when_some(text.as_ref(), |bar, (_, opacity, _, _)| {
+            bar.shadow(vec![crate::elevation::shadow(theme, *opacity)])
+        })
         .text_size(px(size))
         .child(
             div()
@@ -16965,11 +16983,8 @@ fn draft_notice(keymap: &keymap::Keymap, text: String, alert: bool) -> Toast {
             )
         });
     Toast {
-        text,
-        alert,
         hint,
-        details: false,
-        label: None,
+        ..Toast::plain(text, alert)
     }
 }
 
@@ -17049,8 +17064,7 @@ fn which_key_popup(
         .bg(rgb(theme.surface))
         .border_1()
         .border_color(rgb(theme.border))
-        .rounded_md()
-        .shadow_lg()
+        .map(|card| crate::elevation::panel(card, theme))
         .px(px(12.))
         .py(px(10.))
         .flex()
@@ -17345,8 +17359,7 @@ fn palette(
         .bg(rgb(theme.surface))
         .border_1()
         .border_color(rgb(theme.border))
-        .rounded_md()
-        .shadow_lg()
+        .map(|card| crate::elevation::panel(card, theme))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -17468,8 +17481,7 @@ fn about(theme: &Theme, cx: &mut Context<Inbox>) -> gpui::Div {
         .bg(rgb(theme.surface))
         .border_1()
         .border_color(rgb(theme.border))
-        .rounded_md()
-        .shadow_lg()
+        .map(|card| crate::elevation::panel(card, theme))
         .flex()
         .flex_col()
         .gap(px(8.))
@@ -17588,8 +17600,7 @@ fn folder_picker(
         .bg(rgb(theme.surface))
         .border_1()
         .border_color(rgb(theme.border))
-        .rounded_md()
-        .shadow_lg()
+        .map(|card| crate::elevation::panel(card, theme))
         .flex()
         .flex_col()
         .overflow_hidden()

@@ -211,6 +211,7 @@ pub struct Toast {
     pub alert: bool,
     pub hint: Option<(String, &'static str)>,
     pub details: bool,
+    pub destructive_confirmation: bool,
     pub label: Option<present::LabelNotice>,
 }
 
@@ -221,6 +222,7 @@ impl Toast {
             alert,
             hint: None,
             details: false,
+            destructive_confirmation: false,
             label: None,
         }
     }
@@ -231,6 +233,7 @@ impl Toast {
             alert: false,
             hint: Some((key, suffix)),
             details: false,
+            destructive_confirmation: false,
             label: None,
         }
     }
@@ -778,6 +781,7 @@ impl Session {
             alert: false,
             hint: None,
             details: false,
+            destructive_confirmation: false,
             label: Some(notice),
         });
     }
@@ -3875,10 +3879,13 @@ impl Session {
                 } else {
                     "Server copy stays. Remove here?"
                 };
-                self.show_toast(
-                    format!("{question}{NOTICE_DOT}{target}{NOTICE_DOT}No undo{NOTICE_DOT}y"),
-                    true,
-                );
+                self.set_toast(Toast {
+                    destructive_confirmation: true,
+                    ..Toast::plain(
+                        format!("{question}{NOTICE_DOT}{target}{NOTICE_DOT}No undo{NOTICE_DOT}y"),
+                        true,
+                    )
+                });
                 self.confirm_purge = Some(PurgePrompt {
                     ids: targets,
                     folder: self.folder.clone(),
