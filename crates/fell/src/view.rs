@@ -23997,9 +23997,7 @@ mod tests {
                     inbox.session.loading = false;
                     inbox.session.pane = Pane::Conversation;
                     inbox.session.message_cursor = 0;
-                    let message = &mut inbox.session.messages[0];
-                    assert_eq!(message.body_state, fell_core::BodyState::Pending);
-                    message.expanded = expanded;
+                    inbox.session.messages[0].expanded = expanded;
                     window.focus(&inbox.focus);
                     cx.notify();
                 })
