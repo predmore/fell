@@ -1,6 +1,11 @@
 //! Fixture mailbox used until read-only IMAP is on main.
 //!
 //! Messages are written through the store. The window only reads them back.
+//!
+//! Reader walkthroughs in Inbox: “Q1 offsite: venue, budget and agenda”,
+//! “Signal Shed project update”, “A letter from Alder Reach”, “The Silt &
+//! Spindle bulletin: rooms for making”, “Fwd: Lease renewal terms”, and
+//! “Pickup at the east gate”.
 
 use fell_core::message::{Address, Message, MessageHeaders, MessageId, MessageParts, RemoteId};
 use fell_core::{Account, AccountId, BackendKind, FixtureBackend, Store, ThreadId};
@@ -115,12 +120,12 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
-struct DraftMail {
+struct DraftMail<'a> {
     id: &'static str,
     name: &'static str,
     email: &'static str,
-    subject: &'static str,
-    body: &'static str,
+    subject: &'a str,
+    body: &'a str,
     ago: i64,
     unread: bool,
     folders: &'static [&'static str],
@@ -828,17 +833,552 @@ fn fixture_messages(account: &Account) -> Vec<Message> {
             attachment: false,
         },
     ];
-    rows.into_iter()
+    let mut messages: Vec<_> = rows
+        .into_iter()
         .map(|row| message(account, stamp, row))
-        .collect()
+        .collect();
+    messages.extend(realistic_messages(account, stamp));
+    messages
 }
+
+// The round-one replay opens its existing first eleven Inbox rows by position.
+// These six conversations start immediately below them, within the last day.
+fn realistic_messages(account: &Account, stamp: i64) -> Vec<Message> {
+    let mut messages = reply_chain(account, stamp, OFFSITE_SUBJECT, OFFSITE);
+    messages.extend(reply_chain(
+        account,
+        stamp,
+        "Pickup at the east gate",
+        PICKUP,
+    ));
+    let standalone = [
+        DraftMail {
+            id: "signal-shed-update@fell.test",
+            name: "Liora Wren",
+            email: "liora@harbor.test",
+            subject: "Signal Shed project update",
+            body: SIGNAL_SHED_UPDATE,
+            ago: 130 * 60,
+            unread: true,
+            folders: &["INBOX"],
+            labels: &[],
+            reply_to: None,
+            proton: None,
+            starred: false,
+            attachment: false,
+        },
+        DraftMail {
+            id: "alder-reach-letter@fell.test",
+            name: "Ivo Alder",
+            email: "ivo@alder-reach.example",
+            subject: "A letter from Alder Reach",
+            body: ALDER_REACH_LETTER,
+            ago: 135 * 60,
+            unread: true,
+            folders: &["INBOX"],
+            labels: &[],
+            reply_to: None,
+            proton: None,
+            starred: false,
+            attachment: false,
+        },
+        DraftMail {
+            id: "silt-and-spindle@fell.test",
+            name: "The Silt & Spindle Bulletin",
+            email: "bulletin@silt-spindle.example",
+            subject: "The Silt & Spindle bulletin: rooms for making",
+            body: "The cold-month issue: three places to make things together.",
+            ago: 140 * 60,
+            unread: true,
+            folders: &["INBOX"],
+            labels: &[],
+            reply_to: None,
+            proton: None,
+            starred: false,
+            attachment: false,
+        },
+        DraftMail {
+            id: "lease-renewal-forward@fell.test",
+            name: "Pella Venn",
+            email: "pella@harbor.test",
+            subject: "Fwd: Lease renewal terms",
+            body: LEASE_FORWARD,
+            ago: 145 * 60,
+            unread: true,
+            folders: &["INBOX"],
+            labels: &[],
+            reply_to: None,
+            proton: None,
+            starred: false,
+            attachment: false,
+        },
+    ];
+    messages.extend(
+        standalone
+            .into_iter()
+            .map(|row| message(account, stamp, row)),
+    );
+    messages
+}
+
+type Person = (&'static str, &'static str);
+
+struct ThreadMail {
+    id: &'static str,
+    from: Person,
+    minutes_ago: i64,
+    body: &'static str,
+    signature: Option<&'static str>,
+    quote: Option<QuoteStyle>,
+    unread: bool,
+    attachment: bool,
+}
+
+enum QuoteStyle {
+    Gmail,
+    Outlook,
+}
+
+/// A linear reply-all exchange. Each recipient list excludes its sender, and
+/// References lists every ancestor in order. Quote the preceding message's
+/// entire body so its headers, footers and older quotes carry forward.
+fn reply_chain(account: &Account, stamp: i64, subject: &str, rows: &[ThreadMail]) -> Vec<Message> {
+    let reply_subject = format!("Re: {subject}");
+    let mut participants = Vec::new();
+    for row in rows {
+        if !participants.contains(&row.from) {
+            participants.push(row.from);
+        }
+    }
+    let mut messages: Vec<Message> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let prior = messages.last();
+        let mut body = row.body.to_string();
+        if let Some(signature) = row.signature {
+            body.push_str("\n\n");
+            body.push_str(signature);
+        }
+        if let (Some(style), Some(parent)) = (&row.quote, prior) {
+            quote_parent(&mut body, style, parent);
+        }
+        let mut mail = message(
+            account,
+            stamp,
+            DraftMail {
+                id: row.id,
+                name: row.from.0,
+                email: row.from.1,
+                subject: if prior.is_some() {
+                    &reply_subject
+                } else {
+                    subject
+                },
+                body: &body,
+                ago: row.minutes_ago * 60,
+                unread: row.unread,
+                folders: if row.from.1 == account.email {
+                    &["Sent"]
+                } else {
+                    &["INBOX"]
+                },
+                labels: &[],
+                reply_to: None,
+                proton: None,
+                starred: false,
+                attachment: row.attachment,
+            },
+        );
+        mail.headers.in_reply_to = prior.map(|m| m.headers.message_id.clone());
+        mail.headers.references = messages
+            .iter()
+            .map(|m| m.headers.message_id.clone())
+            .collect();
+        mail.to = participants
+            .iter()
+            .filter(|person| **person != row.from)
+            .map(|(name, email)| Address {
+                name: Some((*name).into()),
+                email: (*email).into(),
+            })
+            .collect();
+        messages.push(mail);
+    }
+    messages
+}
+
+fn quote_parent(body: &mut String, style: &QuoteStyle, parent: &Message) {
+    use std::fmt::Write as _;
+    let headers = &parent.headers;
+    let from = headers.from.name.as_deref().unwrap_or(&headers.from.email);
+    let email = &headers.from.email;
+    let minutes = headers.date_unix.div_euclid(60).rem_euclid(24 * 60);
+    let time = format!("{:02}:{:02} UTC", minutes / 60, minutes % 60);
+    let previous = parent.body_text.as_deref().unwrap_or_default();
+    match style {
+        QuoteStyle::Gmail => {
+            write!(body, "\n\nOn {time}, {from} <{email}> wrote:").unwrap();
+            for line in previous.lines() {
+                body.push_str("\n>");
+                if !line.is_empty() {
+                    body.push(' ');
+                    body.push_str(line);
+                }
+            }
+        }
+        QuoteStyle::Outlook => {
+            let to = parent
+                .to
+                .iter()
+                .map(|a| a.email.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            write!(
+                body,
+                "\n\nFrom: {from} <{email}>\nSent: {time}\nTo: {to}\nSubject: {}\n\n{previous}",
+                headers.subject,
+            )
+            .unwrap();
+        }
+    }
+}
+
+const TESSA: Person = ("Tessa", "tessa@harbor.test");
+const RUBEN: Person = ("Ruben", "ruben@harbor.test");
+const PRIYA: Person = ("Priya Natarajan", "priya@harbor.test");
+const ADA: Person = ("Ada", "ada@harbor.test");
+const NOOR: Person = ("Noor Achebe", "noor@harbor.test");
+const NERIN: Person = ("Nerin Pell", "nerin@bracken-quay.example");
+
+const OFFSITE_SUBJECT: &str = "Q1 offsite: venue, budget and agenda";
+
+const PRIYA_SIGNATURE: &str = "-- \nPriya Natarajan\nOperations Lead, Harbor Field Office\n+1 (202) 555-0138\n41 Example Way, Suite 3, Lowmere\nhttps://harbor.test/operations";
+const NERIN_SIGNATURE: &str = "-- \nNerin Pell\nBookings Coordinator, Bracken Quay Workshop\n+1 (202) 555-0146\n18 Example Quay, Workshop 2, Bracken Reach\nhttps://bracken-quay.example/visits\n\nThis email and any attachments are confidential.\nThey are intended solely for the named recipients.\nIf you received this message in error, please notify the sender.\nDo not copy, distribute or rely on the contents.\nPlease delete the message and any copies from your system.";
+
+const OFFSITE: &[ThreadMail] = &[
+    ThreadMail {
+        id: "offsite-q1-01@fell.test",
+        from: TESSA,
+        minutes_ago: 22 * 60,
+        body: "Hi everyone,\n\nCan we settle the March offsite today? Bracken Quay Workshop and the Lowmere Reading Room both have an opening on March 18. I'd like a room where we can leave work up on the walls through lunch, with a quiet corner for calls.\n\nRuben, could you check the full cost with lunch and a contingency? Ada and Noor, please sketch a morning that gives each group time to leave with a decision. Nerin, can you tell us what the workshop hire includes?\n\nI'm aiming for 28 people. A proposed start time would help me write the calendar hold.\n\nThanks,\nTessa",
+        signature: None,
+        quote: None,
+        unread: false,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "offsite-q1-02@fell.test",
+        from: RUBEN,
+        minutes_ago: 21 * 60,
+        body: "I'd hold $5,200 until we know whether the room rates include tables and setup. Lowmere looks cheaper on paper, but its rate sheet charges for every extra hour.\n\nCan we keep at least $350 unassigned for travel and dietary changes?",
+        signature: None,
+        quote: Some(QuoteStyle::Gmail),
+        unread: false,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "offsite-q1-03@fell.test",
+        from: PRIYA,
+        minutes_ago: 20 * 60,
+        body: "A ceiling of $4,800 is workable if we use the room's own tables and order lunch directly. I'd rather keep the travel reserve in that number than ask for a second approval.",
+        signature: Some(PRIYA_SIGNATURE),
+        quote: Some(QuoteStyle::Outlook),
+        unread: false,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "offsite-q1-04@fell.test",
+        from: ADA,
+        minutes_ago: 19 * 60,
+        body: "Could we start at 9:30? The first train from Alder Reach gets to the quay at 9:02. I'd use the first half hour to read the proposals quietly, then give the two groups separate walls to work on.\n\nPlease keep the first half hour free of presentations. Anyone on that train needs time to get a coat off and find a seat.",
+        signature: None,
+        quote: Some(QuoteStyle::Gmail),
+        unread: false,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "offsite-q1-05@fell.test",
+        from: NOOR,
+        minutes_ago: 18 * 60,
+        body: "9:30 works. I'll lead the second group if someone can put two pads and a roll of tape by the west wall.\n\nSent from my iPhone",
+        signature: None,
+        quote: Some(QuoteStyle::Gmail),
+        unread: false,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "offsite-q1-06@fell.test",
+        from: NERIN,
+        minutes_ago: 16 * 60,
+        body: "I've put a courtesy hold on the workshop for March 18. The $2,250 hire includes six tables, chairs, the projector, and a steward from 8:30 to 5. You can use the west wall and the pinboards. The side room has a door and enough space for two people on calls.\n\nOutside catering is fine. If the total exceeds 30, please let me know before we set the room.",
+        signature: Some(NERIN_SIGNATURE),
+        quote: Some(QuoteStyle::Outlook),
+        unread: false,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "offsite-q1-07@fell.test",
+        from: TESSA,
+        minutes_ago: 10 * 60,
+        body: r#"Forwarding the lunch quote below. At $840 delivered we can keep the reserve. Their runner can meet us at the courtyard door instead of blocking the accessible entrance.
+
+---------- Forwarded message ---------
+From: Vela Tarn <orders@juniper-ladle.example>
+Date: Nov 24, 2026, 2:40 PM
+Subject: Lunch for March 18
+To: Tessa <tessa@harbor.test>
+
+Hi Tessa,
+
+Lunch for 28 is $840 including delivery. We'll label the vegetarian and dairy-free trays individually and can take headcount changes until two working days before. The driver can arrive at 11:50 if someone is there to receive the order.
+
+Vela
+Juniper Ladle Kitchen
+https://juniper-ladle.example/orders"#,
+        signature: None,
+        quote: Some(QuoteStyle::Gmail),
+        unread: false,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "offsite-q1-08@fell.test",
+        from: RUBEN,
+        minutes_ago: 8 * 60,
+        body: "The venue, lunch and travel all fit under $4,800. Please use that as the cap. I moved the spare room line back into contingency.\n\nGet Outlook for Android",
+        signature: None,
+        quote: Some(QuoteStyle::Outlook),
+        unread: false,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "offsite-q1-09@fell.test",
+        from: NERIN,
+        minutes_ago: 6 * 60,
+        body: "I've changed the courtesy hold to a confirmed booking for Bracken Quay Workshop on March 18. The courtyard door is the right one for deliveries. Guests should use the ramp on Example Quay; the yard gate has a raised threshold.",
+        signature: Some(NERIN_SIGNATURE),
+        quote: Some(QuoteStyle::Outlook),
+        unread: false,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "offsite-q1-10@fell.test",
+        from: TESSA,
+        minutes_ago: 4 * 60,
+        body: "Thanks. I'll send one calendar hold and link Priya's agenda once it's ready. Two things to settle first:\n\nCan we leave both group boards up during lunch?\n\nWho will meet the lunch delivery at the courtyard door?\n\nIf we have both answers I'll put them in the notes so nobody has to dig through this thread.",
+        signature: None,
+        quote: Some(QuoteStyle::Gmail),
+        unread: false,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "offsite-q1-11@fell.test",
+        from: ADA,
+        minutes_ago: 3 * 60,
+        body: "Two answers below.\n\n> Can we leave both group boards up during lunch?\n\nYes. Nerin confirmed we can keep the west wall and the pinboards all day. I'll mark the two spaces before people arrive.\n\n> Who will meet the lunch delivery at the courtyard door?\n\nI'll meet the driver at 11:50. Noor can take the group outside while I set out the trays.\n\nThanks,\nAda",
+        signature: None,
+        quote: Some(QuoteStyle::Gmail),
+        unread: true,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "offsite-q1-12@fell.test",
+        from: PRIYA,
+        minutes_ago: 125,
+        body: "Confirmed: Bracken Quay Workshop on March 18, a $4,800 budget cap, and a 9:30 start. The agenda and budget are attached.\n\nThe first half hour is quiet reading. Ada will meet lunch at the courtyard door at 11:50, and we can leave both group boards up over lunch.\n\nTessa, please send the calendar hold with the ramp entrance and the 9:30 start time. I'll send the headcount to Nerin two working days before.",
+        signature: Some(PRIYA_SIGNATURE),
+        quote: Some(QuoteStyle::Gmail),
+        unread: true,
+        attachment: true,
+    },
+];
+
+const PICKUP: &[ThreadMail] = &[
+    ThreadMail {
+        id: "east-gate-01@fell.test",
+        from: ADA,
+        minutes_ago: 175,
+        body: "The west gate's locked. Should I swing round to the east gate with the folding tables?\n\nSent from my iPhone",
+        signature: None,
+        quote: None,
+        unread: false,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "east-gate-02@fell.test",
+        from: TESSA,
+        minutes_ago: 167,
+        body: "Yes, east gate. Pull up by the green shed and I'll walk over.\n\nGet Outlook for Android",
+        signature: None,
+        quote: Some(QuoteStyle::Gmail),
+        unread: false,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "east-gate-03@fell.test",
+        from: ADA,
+        minutes_ago: 161,
+        body: "The shed with the rain barrel? I'm by that one now.\n\nSent from my iPhone",
+        signature: None,
+        quote: Some(QuoteStyle::Gmail),
+        unread: false,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "east-gate-04@fell.test",
+        from: TESSA,
+        minutes_ago: 156,
+        body: "That's it. I'll bring the short trolley.\n\nGet Outlook for Android",
+        signature: None,
+        quote: Some(QuoteStyle::Gmail),
+        unread: false,
+        attachment: false,
+    },
+    ThreadMail {
+        id: "east-gate-05@fell.test",
+        from: ADA,
+        minutes_ago: 150,
+        body: "I see you. I'll open the boot.\n\nSent from my iPhone",
+        signature: None,
+        quote: Some(QuoteStyle::Gmail),
+        unread: true,
+        attachment: false,
+    },
+];
+
+const SIGNAL_SHED_UPDATE: &str = r#"Hi Tessa,
+
+We finished the first public trial at the Signal Shed on Friday. Forty-six people came through in three hours, which was more than we expected on a wet afternoon. The room stayed quiet enough for the repair table to work while the induction was running. We got a useful list of small things to fix before we commit to a regular opening: where people leave wet coats, how we hand out tools, and what to say when the room is at capacity. I’ve written down what happened and what I need from you this week.
+
+What worked
+
+The biggest improvement was moving the welcome desk away from the door. Our first layout left visitors standing in the rain while someone found their name. This time people could come in, put down a bag, and look at the workbench before deciding what they wanted to do. The desk volunteer still had a clear view of the entrance. Bren thought we might miss someone asking for help, so we tried putting a little notice at the workbench. Three people pointed to it while asking who could check their lamp, which seemed like the right sort of use.
+
+The parts trays also saved a surprising amount of time. Before we opened, Sal sorted the fasteners by size and taped a sample to the front of each drawer. Nobody had to explain the sizing chart. The box of odd fittings was still useful, especially for the old sewing case that came in after lunch, but having it off to the side stopped it becoming the first place everyone looked.
+
+What to change before the next opening
+
+1. Put a shallow drip tray under the coat rail and move the spare stools to the east wall. At the busiest point two volunteers were drying the floor instead of helping at the tables.
+2. Put the four most borrowed tools on the pegboard by the desk. Keep the stock cupboard closed during a session and ask one person to track the rest on the paper checkout sheet.
+3. Try a numbered waiting list at the door. People can take a walk without losing their turn. Write the approximate wait beside the number and update it when a table clears.
+4. Do a short walk-through with both new volunteers before the room opens. Last week the demonstration ran long and they had to work out the closing routine while people were still bringing tools back.
+
+Budget and timing
+
+We have $860 left in the setup budget. The drip tray and a second task light should come to about $110. I’d like to spend another $90 on the pegboard and hooks, leaving the rest for replacement parts and the electrician’s follow-up. The task light on the far table flickered twice when we used the left outlet. Bren put a label over that socket, and the electrician can look at it next Thursday morning. We can run the next session on the right side of that table in the meantime.
+
+I’m proposing another trial on the second Saturday of the month, with bookings for the first hour only. We can take walk-ins after that and judge whether a booking system is helping. If the opening is as busy as Friday, a second person at the front desk would help more than a third person at the repair tables. Sal has offered to swap places with Bren after lunch so they both get experience in that role.
+
+Decisions for Tuesday
+
+Please confirm whether I can order the tray, light and pegboard this week. I also need your call on the Saturday date before I ask the volunteers to hold it. If you’d rather wait for the electrician, I can pencil in the following weekend and leave bookings closed. I’ll bring a revised floor plan and the notes from the visitor cards to our check-in. I’m still waiting on two of the volunteers to send their handover notes, but there’s enough here to price the changes and pick a date.
+
+Thanks for giving us the full afternoon to try it. It felt like the first time we could hear how people actually used the room.
+
+Liora"#;
+
+const ALDER_REACH_LETTER: &str = r#"Dear Tessa,
+
+The kitchen window finally shuts all the way. I found a sliver of paint wedged behind the catch, which means I spent most of November putting a folded dish towel in the gap for no reason. The house is so quiet without the little whistle that I turned the radio on while I made breakfast. By Thursday, of course, I had got used to the quiet and switched it off again.
+
+I walked down to the old landing yesterday, the long way round by the allotments. Someone has mended the fence with a length of blue rope and planted bulbs under the bench. I couldn’t tell what sort they were. There was a note asking people to leave the patch alone until spring, written on the back of a lid, with a little drawing of the bench so no one would mistake which patch it meant.
+
+Marn came by with a celeriac and stayed to help move the armchair away from the radiator. It took us longer than either of us wants to admit. We kept getting its back leg caught on the edge of the rug, and when we finally got it into the corner we found that the reading lamp cord wouldn’t reach. It’s still there. I read by the window in the afternoon and tell myself I meant to do it that way.
+
+Do you remember the green bowl with the little chip where you could put your thumb? I thought I’d left it at the old house. It turned up inside a hatbox under a pile of paper sewing patterns. There were also two of the paper boats you folded on the ferry, crushed nearly flat. I put those in the bowl and left it on the shelf. It looks as though they’re waiting for water.
+
+On Saturday the baker let me help fold the last of the breakfast buns. His daughter has worked out how to tuck the ends under with one hand. I couldn’t do it even with two, and my tray came out with every bun leaning the same way. She put one aside for me with a scrap of paper that said ‘slight slope.’ It tasted the same as the others. I’m trying to take the hint.
+
+There’s no rush to pick a weekend to visit. The little bedroom is painted now, and there’s a new hook behind the door at a height where a normal person can reach it. I still need to take the spare mattress upstairs. If you want to come on the evening train, tell me which carriage you’re in and I’ll wait by the ramp with a flask. Last time I stood at the wrong end and watched you get off in the rain.
+
+I started your book in the middle because a bus ticket was tucked into page ninety. Whoever had it before us had drawn a tiny map on the back of the ticket. It goes from a fountain to a place marked ‘stairs, then left’ and ends there. The chapter was about someone forgetting the name of a street. I thought you would like that. I’ve put the ticket back where it was.
+
+Send me the name of the color you chose for your hallway when you have a minute. I keep picturing it as a soft blue, but I think that’s only because I can see the rope on the fence from here. I hope the move has settled enough that you can sit down and drink a cup of something before you notice another box.
+
+Love,
+Ivo"#;
+
+const LEASE_FORWARD: &str = r#"Tessa,
+
+Here’s the renewal note from the yard office. Would you look at the notice period before I put it in our folder? I’ll ask them for a corrected addendum if they’ve carried last year’s dates across.
+
+Thanks,
+Pella
+
+---------- Forwarded message ---------
+From: Saren Voss <leasing@fenlock-yard.example>
+Date: Nov 30, 2026, 10:16 AM
+Subject: Lease renewal terms
+To: Pella Venn <pella@harbor.test>
+
+Hi Pella,
+
+We can renew the lease for Unit 4 at Fenlock Yard from April 1 for twelve months. The monthly rent would be $1,180, with the same deposit and no new setup fee. The bicycle store and the shared back room are included on the current terms.
+
+If you’d like to renew, please reply by February 16. Either party can give 60 days’ written notice before the end of the new term. Let me know if you need another set of keys listed on the addendum.
+
+--
+Saren Voss
+Property Coordinator, Fenlock Yard Office
++1 (202) 555-0162
+27 Example Court, Fenlock
+https://fenlock-yard.example/tenants
+
+This email and any attachments are confidential.
+They are intended solely for the named recipients.
+If you received this message in error, please notify the sender.
+Do not copy or distribute the contents.
+Please delete the message and any copies from your system."#;
+
+const SILT_AND_SPINDLE_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Silt &amp; Spindle Bulletin</title>
+</head>
+<body style="margin:0;background:#e8e3d9;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+<tr><td align="center">
+  <table role="presentation" width="560" cellpadding="0" cellspacing="0" style="width:100%;max-width:560px;background:#f9f6ee;color:#27241d;font-family:Georgia,serif;text-align:left;">
+    <tr><td style="padding:22px 28px;background:#263d35;color:#fff;">
+      <img src="https://media.silt-spindle.example/bulletin/masthead.png" width="196" height="48" alt="Silt &amp; Spindle masthead" style="display:block;">
+    </td></tr>
+    <tr><td style="padding:24px 28px;background:#d9e3d7;">
+      <p style="margin:0;font:14px sans-serif;">THE SILT &amp; SPINDLE BULLETIN · COLD-MONTH ISSUE</p>
+      <h1 style="margin:12px 0;font-size:34px;line-height:1.1;">Rooms for making</h1>
+      <p style="margin:0;font-size:17px;line-height:1.5;">Three places to make things together, from a dry space for patching sails to a library where you can borrow the tools as well as the books.</p>
+    </td></tr>
+    <tr><td style="padding:20px 28px;border-bottom:1px solid #cbc6b8;">
+      <h2 style="margin:0;font-size:23px;">A new home for the mending table</h2>
+      <p style="margin:8px 0;line-height:1.45;">The room above the reeds already has light from both sides and a tabletop wide enough to unroll a sail. We asked the volunteers how they planned an afternoon for beginners.</p>
+      <a href="https://silt-spindle.example/stories/mending-table" style="color:#285845;">Read more</a>
+    </td></tr>
+    <tr><td style="padding:20px 28px;border-bottom:1px solid #cbc6b8;">
+      <h2 style="margin:0;font-size:23px;">The tools on the second shelf</h2>
+      <p style="margin:8px 0;line-height:1.45;">At the Lowmere reading room, a library card now gets you a hand drill or a set of clamps. The librarian shows us how to get a clean cut with a borrowed saw.</p>
+      <a href="https://silt-spindle.example/stories/second-shelf" style="color:#285845;">Read more</a>
+    </td></tr>
+    <tr><td style="padding:20px 28px;">
+      <h2 style="margin:0;font-size:23px;">Under the kiln awning</h2>
+      <p style="margin:8px 0;line-height:1.45;">The potters at Willow Cut will fire a batch of small bowls this month. Bring a piece, leave your name, and come back when the chalkboard says the kiln has cooled.</p>
+      <a href="https://silt-spindle.example/stories/kiln-awning" style="color:#285845;">Read more</a>
+    </td></tr>
+    <tr><td style="padding:20px 28px;background:#263d35;color:#fff;font:14px/1.5 sans-serif;">
+      You signed up for the bulletin at a Silt &amp; Spindle open table.<br>
+      Silt &amp; Spindle, 14 Example Wharf, Bracken Reach<br>
+      <a href="https://silt-spindle.example/unsubscribe" style="color:#fff;">Unsubscribe</a>
+    </td></tr>
+  </table>
+</td></tr>
+</table>
+</body>
+</html>"#;
 
 /// Who each fixture message went to. Mail to the person by default, and a
 /// longer list on the first thread so the conversation shows cc, "+N more",
 /// and the Bcc Fell keeps on the person's own sent copy.
 type People = &'static [(&'static str, &'static str)];
 
-fn recipients(row: &DraftMail, me: &str) -> (People, People, People) {
+fn recipients(row: &DraftMail<'_>, me: &str) -> (People, People, People) {
     const TEAM: People = &[("Ada", "ada@harbor.test"), ("Maya", "maya@harbor.test")];
     const EVERYONE: People = &[
         ("Ada", "ada@harbor.test"),
@@ -881,7 +1421,7 @@ fn people(list: People) -> Vec<Address> {
         .collect()
 }
 
-fn message(account: &Account, now: i64, row: DraftMail) -> Message {
+fn message(account: &Account, now: i64, row: DraftMail<'_>) -> Message {
     let (to, cc, bcc) = recipients(&row, &account.email);
     let references = row.reply_to.map(MessageId::new).into_iter().collect();
     Message {
@@ -955,7 +1495,7 @@ const CORPUS_MAIL: &[(&str, &str)] = &[
 
 /// The parts sync would store: the HTML of the mail that has it, the plain
 /// text of every message, and a newsletter's bulk headers.
-fn parts(row: &DraftMail) -> MessageParts {
+fn parts(row: &DraftMail<'_>) -> MessageParts {
     if let Some((_, name)) = CORPUS_MAIL.iter().find(|(id, _)| *id == row.id)
         && let Some(mail) = fell_render::corpus()
             .into_iter()
@@ -1000,6 +1540,16 @@ fn parts(row: &DraftMail) -> MessageParts {
         "venue-1@fell.test" => (Some(VENUE_FIRST_HTML), &[]),
         "rows@fell.test" => (Some(ROWS_REPLY_HTML), &[]),
         "venue-3@fell.test" => (Some(VENUE_REPLY_HTML), &[]),
+        "silt-and-spindle@fell.test" => (
+            Some(SILT_AND_SPINDLE_HTML),
+            &[
+                (
+                    "List-Unsubscribe",
+                    "<https://silt-spindle.example/unsubscribe>",
+                ),
+                ("Precedence", "bulk"),
+            ],
+        ),
         _ => (None, &[]),
     };
     MessageParts {
@@ -1017,7 +1567,7 @@ fn parts(row: &DraftMail) -> MessageParts {
 
 /// The part list sync would store for a fixture's attachments, so the
 /// row's paperclip and names come from it as they do for synced mail.
-fn attachment_parts(row: &DraftMail) -> Vec<fell_core::MimePart> {
+fn attachment_parts(row: &DraftMail<'_>) -> Vec<fell_core::MimePart> {
     attachment_names(row)
         .into_iter()
         .enumerate()
@@ -1111,13 +1661,14 @@ fn reply_address(id: &str) -> Vec<Address> {
 }
 
 /// Names for the fixture attachments, as a forward lists them.
-fn attachment_names(row: &DraftMail) -> Vec<String> {
+fn attachment_names(row: &DraftMail<'_>) -> Vec<String> {
     if !row.attachment {
         return Vec::new();
     }
     let names: &[&str] = match row.id {
         "rows@fell.test" => &["inbox-rows.png"],
         "tickets@fell.test" => &["tickets-friday.pdf", "seat-map.png"],
+        "offsite-q1-12@fell.test" => &["q1-offsite-agenda.pdf", "q1-offsite-budget.xlsx"],
         _ => &["attachment"],
     };
     names.iter().map(|name| (*name).to_string()).collect()
@@ -1134,6 +1685,56 @@ fn first_line(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn realistic_replies_land_in_header_linked_threads() {
+        let store = Store::open_in_memory().unwrap();
+        let account = fixture_account();
+        seed_if_empty(&store, &account).unwrap();
+
+        for (rows, first_unread, recipient_count) in [(OFFSITE, 10, 5), (PICKUP, 4, 1)] {
+            let root = ThreadId::from_message_id(&MessageId::new(rows[0].id));
+            let thread = store.thread_messages(&account.id, &root).unwrap();
+            assert_eq!(thread.len(), rows.len());
+            assert!(
+                store
+                    .thread_subject_joins(&account.id, &root)
+                    .unwrap()
+                    .is_empty()
+            );
+            for (index, (mail, row)) in thread.iter().zip(rows).enumerate() {
+                assert_eq!(mail.headers.message_id, MessageId::new(row.id));
+                assert_eq!(mail.unread, index >= first_unread);
+                assert_eq!(mail.to.len(), recipient_count);
+                assert!(mail.to.iter().all(|to| to.email != mail.headers.from.email));
+                let references: Vec<_> = rows[..index]
+                    .iter()
+                    .map(|ancestor| MessageId::new(ancestor.id))
+                    .collect();
+                assert_eq!(mail.headers.in_reply_to.as_ref(), references.last());
+                assert_eq!(mail.headers.references, references);
+                let folder = if row.from == TESSA { "Sent" } else { "INBOX" };
+                assert_eq!(mail.folders, [folder]);
+            }
+        }
+
+        let inbox = store.folder_threads(&account.id, "INBOX").unwrap();
+        assert_eq!(inbox[0].subject, "Up to 30% off insulated jackets");
+        assert_eq!(inbox[4].subject, "Sent copies in the thread");
+        assert_eq!(inbox[10].subject, "Narrow window check");
+        assert_eq!(inbox[11].message_count, 12);
+        assert!(inbox[11].has_attachment);
+        assert_eq!(inbox[16].message_count, 5);
+
+        let agenda = store
+            .message(&account.id, &MessageId::new("offsite-q1-12@fell.test"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            agenda.attachment_names,
+            ["q1-offsite-agenda.pdf", "q1-offsite-budget.xlsx"]
+        );
+    }
 
     #[test]
     fn fixtures_land_in_the_store_and_span_folders() {
