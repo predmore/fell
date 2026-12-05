@@ -166,3 +166,65 @@ impl FoldMotion {
         frame
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{
+        InteractiveElement, ParentElement, Render, StatefulInteractiveElement, Styled, div, point,
+    };
+
+    #[test]
+    fn an_interrupted_glide_holds_the_painted_cursor_position() {
+        struct Cards(ScrollHandle);
+
+        impl Render for Cards {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                div()
+                    .id("fold-scroll")
+                    .h(px(120.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.0)
+                    .children((0..10).map(|_| div().h(px(40.)).flex_none()))
+            }
+        }
+
+        let mut app = gpui::TestAppContext::single();
+        let scroll = ScrollHandle::new();
+        let (_, cx) = app.add_window_view(|_, _| Cards(scroll.clone()));
+        cx.run_until_parked();
+        scroll.set_offset(point(px(0.), px(-180.)));
+
+        let now = Instant::now();
+        let motion = Motion::new(true);
+        let mut folds = FoldMotion::default();
+        folds.frame(&[MessageRow::Expanded; 10], motion, now);
+        let mut rows = [MessageRow::Collapsed; 10];
+        rows[1] = MessageRow::Earlier(7);
+        rows[2..8].fill(MessageRow::Hidden);
+        rows[9] = MessageRow::Expanded;
+        folds.begin(
+            &rows,
+            (5, 1),
+            &scroll,
+            (0, px(-140.)),
+            (motion, now),
+            HashMap::new,
+        );
+
+        let first = folds.frame(&rows, motion, now).unwrap().anchor.unwrap();
+        assert_eq!(first.y, px(-100.), "the fold row starts where it was drawn");
+        let final_frame = folds.frame(&rows, motion, now + motion::SLIDE).unwrap();
+        let final_anchor = final_frame.anchor.unwrap();
+        assert_eq!(final_anchor.index, 1);
+        assert_eq!(
+            final_anchor.y,
+            px(60.),
+            "the old cursor was painted at Y=60"
+        );
+    }
+}
