@@ -60,6 +60,7 @@ struct Palette {
     warning: u32,
     panel: u32,
     rule: u32,
+    input_border: u32,
     hunk: u32,
     /// The focused agent edit: a stronger tint than the others.
     hunk_focus: u32,
@@ -73,6 +74,7 @@ impl Palette {
 }
 
 fn palette(kind: ThemeKind) -> Palette {
+    let input_border = crate::theme::builtin_for_compose(kind == ThemeKind::Dark).input_border;
     match kind {
         ThemeKind::Dark => Palette {
             bg: 0x1c1b19,
@@ -88,6 +90,7 @@ fn palette(kind: ThemeKind) -> Palette {
             warning: 0xe0af68,
             panel: 0x242320,
             rule: 0x6e675f,
+            input_border,
             hunk: 0x243044,
             hunk_focus: 0x2e3f5c,
             signature: false,
@@ -106,6 +109,7 @@ fn palette(kind: ThemeKind) -> Palette {
             warning: 0x79530f,
             panel: 0xfffdfb,
             rule: 0x8f877e,
+            input_border,
             hunk: 0xe7eef8,
             hunk_focus: 0xd3e0f2,
             signature: false,
@@ -149,6 +153,7 @@ fn palette_from_theme(theme: &crate::theme::Theme) -> Palette {
         warning: ensure_all(theme.star, &[bg, panel], TEXT_CONTRAST),
         panel,
         rule: theme.border,
+        input_border: theme.input_border,
         hunk,
         hunk_focus,
         signature: false,
@@ -606,6 +611,7 @@ pub struct ComposeView {
     applied_revision: u64,
     painted_frame: std::rc::Rc<std::cell::RefCell<Option<DraftFrame>>>,
     field: Field,
+    field_focus: FieldFocus,
     to_line: String,
     cc_line: String,
     bcc_line: String,
@@ -733,6 +739,7 @@ impl ComposeView {
             applied_revision: snap.revision,
             painted_frame: Default::default(),
             field: Field::Body,
+            field_focus: FieldFocus::default(),
             to_line: join_addrs(&snap.to),
             cc_line: join_addrs(&snap.cc),
             bcc_line: join_addrs(&snap.bcc),
@@ -1693,6 +1700,7 @@ impl ComposeView {
         self.registers.cancel_keys();
         self.applied_revision = snap.revision;
         self.field = Field::Body;
+        self.field_focus = FieldFocus::default();
         self.recipient_errors = Default::default();
         self.recipient_selection = None;
         self.recipient_heights = Default::default();
@@ -3809,52 +3817,33 @@ impl ComposeView {
                 None
             }
         };
+        let layout = FieldLayout::new(window.viewport_size().width, self.ui_px);
+        let motion = self.motion;
+        let now = Instant::now();
+        let missing_to =
+            shown_send_block(snap, self.send_tried).map(String::as_str) == Some(NO_RECIPIENT);
+        let ([to, cc, bcc, subject, to_error], animating) =
+            self.field_focus.frame(self.field, missing_to, motion, now);
+        if animating {
+            window.request_animation_frame();
+        }
         let mut column = div()
             .flex()
             .flex_col()
             .bg(rgb(colors.panel))
-            .px(px(recipient_rows::FIELDS_PADDING))
+            .px(px(FIELDS_PADDING))
             .py_1();
         let redirects = redirects(snap);
         // A context row's subject gives way, with an ellipsis, so who and
         // when stay on one line at any width.
-        // The padding, border, label and gap around the value, and a
-        // margin, since the shaped width runs a little under the painted.
-        let row_px = f32::from(window.viewport_size().width) - 32.0 - 10.0 - LABEL_PX - 12.0 - 24.0;
+        // Leave a margin since the shaped width runs under the painted width.
+        let row_px = f32::from(layout.value_width(window.viewport_size().width)) - 24.;
         let none = HashSet::new();
-        let to_color =
-            if shown_send_block(snap, self.send_tried).map(String::as_str) == Some(NO_RECIPIENT) {
-                colors.error
-            } else {
-                colors.dim
-            };
-        let motion = self.motion;
-        let now = Instant::now();
-        for (index, (field, label, value, addresses, redirects, placeholder)) in [
-            (
-                Field::To,
-                "To",
-                &self.to_line,
-                &snap.to,
-                &redirects,
-                ("add a recipient", to_color),
-            ),
-            (
-                Field::Cc,
-                "Cc",
-                &self.cc_line,
-                &snap.cc,
-                &none,
-                ("none", colors.dim),
-            ),
-            (
-                Field::Bcc,
-                "Bcc",
-                &self.bcc_line,
-                &snap.bcc,
-                &none,
-                ("none", colors.dim),
-            ),
+        let to_label = motion::mix(colors.muted, colors.error, to_error);
+        for (index, (field, label, value, addresses, redirects, opacity)) in [
+            (Field::To, "To", &self.to_line, &snap.to, &redirects, to),
+            (Field::Cc, "Cc", &self.cc_line, &snap.cc, &none, cc),
+            (Field::Bcc, "Bcc", &self.bcc_line, &snap.bcc, &none, bcc),
         ]
         .into_iter()
         .enumerate()
@@ -3885,7 +3874,7 @@ impl ComposeView {
                     value,
                     saved: edited.as_deref().unwrap_or(addresses),
                     redirects,
-                    placeholder,
+                    placeholder_opacity: opacity,
                     selection,
                     show_errors: self.recipient_errors[index].is_some() || !snap.issues.is_empty(),
                 },
@@ -3924,10 +3913,14 @@ impl ComposeView {
             });
             column = column.child(field_row(
                 label,
-                active,
+                if field == Field::To {
+                    to_label
+                } else {
+                    colors.muted
+                },
+                opacity,
                 colors,
-                recipient_rows::label_width(window),
-                recipient_rows::line_height(self.ui_px),
+                layout,
                 shown,
                 overlay,
             ));
@@ -3942,21 +3935,33 @@ impl ComposeView {
         };
         column
             .child(
-                subject_row(&self.subject_line, self.field == Field::Subject, colors)
-                    .on_mouse_down(gpui::MouseButton::Middle, {
-                        let view = view.clone();
-                        move |_, _, cx| {
-                            cx.stop_propagation();
-                            let _ = view.update(cx, |compose, cx| {
-                                if compose.move_focus_for_paste(Field::Subject, cx) {
-                                    compose.paste_primary(cx);
-                                }
-                            });
-                        }
-                    }),
+                field_row(
+                    "Subject",
+                    colors.muted,
+                    subject,
+                    colors,
+                    layout,
+                    subject_value(
+                        &self.subject_line,
+                        self.field == Field::Subject,
+                        subject,
+                        colors,
+                    ),
+                    None,
+                )
+                .on_mouse_down(gpui::MouseButton::Middle, {
+                    let view = view.clone();
+                    move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = view.update(cx, |compose, cx| {
+                            if compose.move_focus_for_paste(Field::Subject, cx) {
+                                compose.paste_primary(cx);
+                            }
+                        });
+                    }
+                }),
             )
-            // A new message of the person's own has nothing to reply to;
-            // an agent's draft always says what it answers, even nothing.
+            // An agent's draft always says whether it answers another message.
             .when(
                 snap.send_requested_by.is_some()
                     || snap.reply_context.is_some()
@@ -3964,7 +3969,7 @@ impl ComposeView {
                         .in_reply_to
                         .as_deref()
                         .is_some_and(|id| !id.trim().is_empty()),
-                |column| column.child(reply_row(snap, &redirects, colors, &fit)),
+                |column| column.child(reply_row(snap, &redirects, colors, layout, &fit)),
             )
             .children(reply_check.map(|check| reply_to_notice(check, colors)))
             .children(snap.forwarded.as_ref().map(|forward| {
@@ -3981,7 +3986,7 @@ impl ComposeView {
                     &dot_before(&display_safe(&forward.subject)),
                     when.as_deref().unwrap_or(""),
                 );
-                context_row("Forwarding", &who, &what, when, colors)
+                context_row("Forwarding", &who, &what, when, colors, layout)
             }))
             .children(if !snap.hunks.is_empty() {
                 // The row, less the fields' padding, the bar's own padding
@@ -4714,30 +4719,108 @@ fn agent_label(agent: &str) -> String {
     display_safe(agent.strip_prefix("agent:").unwrap_or(agent))
 }
 
+const FIELDS_PADDING: f32 = 16.;
+const FIELD_INDENT: f32 = 4.;
+const FIELD_GAP: f32 = 4.;
+const FIELD_END_PADDING: f32 = 4.;
+
+#[derive(Clone, Copy)]
+struct FieldLayout {
+    label_width: Pixels,
+    line_height: Pixels,
+}
+
+impl FieldLayout {
+    fn new(viewport: Pixels, ui_px: f32) -> Self {
+        Self {
+            label_width: px(96. * (ui_px / 15.)).min(viewport / 4.),
+            line_height: recipient_rows::line_height(ui_px),
+        }
+    }
+
+    fn value_width(self, viewport: Pixels) -> Pixels {
+        viewport
+            - self.label_width
+            - px(2. * FIELDS_PADDING
+                + FIELD_INDENT
+                + FIELD_GAP
+                + crate::recipient_menu::TEXT_INSET
+                + FIELD_END_PADDING)
+    }
+}
+
+/// The four input outlines and the To error tone fade. The caret follows input.
+#[derive(Default)]
+struct FieldFocus {
+    target: Option<[bool; 5]>,
+    opacity: [f32; 5],
+    from: [f32; 5],
+    fade: Option<Transition>,
+    clock: motion::Clock,
+}
+
+impl FieldFocus {
+    fn frame(
+        &mut self,
+        field: Field,
+        missing_to: bool,
+        motion: Motion,
+        real: Instant,
+    ) -> ([f32; 5], bool) {
+        let now = self.clock.frame(real);
+        let target = [
+            field == Field::To,
+            field == Field::Cc,
+            field == Field::Bcc,
+            field == Field::Subject,
+            missing_to,
+        ];
+        if self.target != Some(target) {
+            self.fade = self.target.and_then(|_| motion.start(motion::FADE, now));
+            self.from = self.opacity;
+            self.target = Some(target);
+        }
+        self.fade = self
+            .fade
+            .filter(|fade| motion.enabled() && fade.running(now));
+        self.opacity = if let Some(fade) = self.fade {
+            let incoming = fade.progress(now);
+            let outgoing = fade.remaining(now);
+            std::array::from_fn(|index| {
+                if target[index] {
+                    motion::lerp(self.from[index], 1., incoming)
+                } else {
+                    self.from[index] * outgoing
+                }
+            })
+        } else {
+            self.clock.idle();
+            target.map(|target| if target { 1. } else { 0. })
+        };
+        (self.opacity, self.fade.is_some())
+    }
+}
+
 fn field_row(
     label: &str,
-    active: bool,
+    label_color: u32,
+    opacity: f32,
     colors: Palette,
-    label_width: gpui::Pixels,
-    line_height: gpui::Pixels,
+    layout: FieldLayout,
     shown: gpui::Div,
     overlay: Option<gpui::Deferred>,
 ) -> gpui::Div {
     div()
         .flex()
-        .gap(px(
-            recipient_rows::FIELD_GAP - crate::recipient_menu::TEXT_INSET
-        ))
-        .pl(px(recipient_rows::FIELD_INDENT))
+        .gap(px(FIELD_GAP))
+        .pl(px(FIELD_INDENT))
         .py_1()
-        .border_l(px(recipient_rows::FIELD_RULE))
-        .border_color(rgb(if active { colors.accent } else { colors.panel }))
         .child(
             div()
-                .w(label_width)
+                .w(layout.label_width)
                 .flex_shrink_0()
-                .line_height(line_height)
-                .text_color(rgb(colors.fg))
+                .line_height(layout.line_height)
+                .text_color(rgb(label_color))
                 .child(label.to_string()),
         )
         .child(
@@ -4745,40 +4828,45 @@ fn field_row(
                 .relative()
                 .flex_1()
                 .min_w_0()
-                .child(shown.pl(px(crate::recipient_menu::TEXT_INSET)))
+                .children((opacity > 0.).then(|| {
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(colors.input_border))
+                        .opacity(opacity)
+                }))
+                .child(
+                    shown
+                        .min_h(layout.line_height)
+                        .line_height(layout.line_height)
+                        .pl(px(crate::recipient_menu::TEXT_INSET))
+                        .pr(px(FIELD_END_PADDING)),
+                )
                 .children(overlay),
         )
 }
 
-fn subject_row(subject: &str, active: bool, colors: Palette) -> gpui::Div {
+fn subject_value(subject: &str, active: bool, opacity: f32, colors: Palette) -> gpui::Div {
     div()
+        .relative()
         .flex()
-        .gap_3()
-        .px_1()
-        .py_1()
-        .border_l(px(2.))
-        .border_color(rgb(if active { colors.accent } else { colors.panel }))
-        .child(
+        .items_center()
+        .font_weight(FontWeight(560.))
+        .child(subject.to_string())
+        .when(active, |row| row.child(caret(colors, Mode::Insert)))
+        .children((subject.is_empty() && opacity > 0.).then(|| {
             div()
-                .w(px(LABEL_PX))
-                .flex_shrink_0()
-                .text_color(rgb(colors.fg))
-                .child("Subject"),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .font_weight(FontWeight(560.))
-                .flex()
-                .items_center()
-                .child(subject.to_string())
-                .when(active, |row| row.child(caret(colors, Mode::Insert))),
-        )
+                .absolute()
+                .top_0()
+                .left(px(crate::recipient_menu::TEXT_INSET + 8.))
+                .font_weight(FontWeight(400.))
+                .text_color(rgb(colors.muted))
+                .opacity(opacity)
+                .child("Add a subject")
+        }))
 }
-
-/// The header's label column: wide enough for "Forwarding" on one line.
-const LABEL_PX: f32 = 100.0;
 
 /// Why send is blocked when To is empty.
 const NO_RECIPIENT: &str = "add at least one recipient";
@@ -4804,6 +4892,7 @@ fn reply_row(
     snap: &Snapshot,
     redirects: &HashSet<String>,
     colors: Palette,
+    layout: FieldLayout,
     fit: &dyn Fn(&str, &str, &str) -> String,
 ) -> gpui::Div {
     match (&snap.reply_context, snap.in_reply_to.as_deref()) {
@@ -4835,16 +4924,29 @@ fn reply_row(
                 // Too little room beside the sender's address: the subject
                 // and date take the next line.
                 let what = fit("", &subject, &when);
-                return context_lines("In reply to", &who, "", None, Some((what, when)), colors);
+                return context_lines(
+                    "In reply to",
+                    &who,
+                    "",
+                    None,
+                    Some((what, when)),
+                    colors,
+                    layout,
+                );
             }
-            context_row("In reply to", &who, &what, Some(when), colors)
+            context_row("In reply to", &who, &what, Some(when), colors, layout)
         }
         // The original is gone from the mailbox: said in words, as the
         // drafts list says it, not as a raw Message-ID.
-        (None, Some(id)) if !id.trim().is_empty() => {
-            context_row("In reply to", crate::present::REPLY_GONE, "", None, colors)
-        }
-        _ => context_row("In reply to", "none (new message)", "", None, colors),
+        (None, Some(id)) if !id.trim().is_empty() => context_row(
+            "In reply to",
+            crate::present::REPLY_GONE,
+            "",
+            None,
+            colors,
+            layout,
+        ),
+        _ => context_row("In reply to", "New message", "", None, colors, layout),
     }
 }
 
@@ -4917,8 +5019,9 @@ fn context_row(
     what: &str,
     when: Option<String>,
     colors: Palette,
+    layout: FieldLayout,
 ) -> gpui::Div {
-    context_lines(label, who, what, when, None, colors)
+    context_lines(label, who, what, when, None, colors, layout)
 }
 
 /// One line of who, what and when; or, with `below`, who alone and then
@@ -4930,6 +5033,7 @@ fn context_lines(
     when: Option<String>,
     below: Option<(String, String)>,
     colors: Palette,
+    layout: FieldLayout,
 ) -> gpui::Div {
     let words = |line: gpui::Div, what: &str, when: Option<String>| {
         let mut line = line;
@@ -4959,21 +5063,15 @@ fn context_lines(
     if let Some((what, when)) = below {
         value = value.child(words(div().flex().min_w(px(0.)), &what, Some(when)));
     }
-    div()
-        .flex()
-        .gap_3()
-        .px_1()
-        .py_1()
-        .border_l(px(2.))
-        .border_color(rgb(colors.panel))
-        .text_color(rgb(colors.fg))
-        .child(
-            div()
-                .w(px(LABEL_PX))
-                .flex_shrink_0()
-                .child(label.to_string()),
-        )
-        .child(value)
+    field_row(
+        label,
+        colors.muted,
+        0.,
+        colors,
+        layout,
+        value.text_color(rgb(colors.muted)),
+        None,
+    )
 }
 
 fn now_unix_secs() -> i64 {
@@ -8111,6 +8209,7 @@ fn attachment_row(snap: &Snapshot, colors: Palette, wide: bool) -> gpui::Div {
         .as_ref()
         .and_then(|forward| forward.not_forwarded.as_deref())
         .map(|names| format!("{} not forwarded", display_safe(names)));
+    let empty = own.is_empty() && dropped.is_none();
     let row = div()
         .flex()
         .when(!wide, |row| row.flex_col())
@@ -8124,10 +8223,11 @@ fn attachment_row(snap: &Snapshot, colors: Palette, wide: bool) -> gpui::Div {
         .child(
             div()
                 .min_w(px(0.))
-                .child(if own.is_empty() && dropped.is_some() {
-                    "Attachments\u{a0}\u{a0}".to_string()
+                .when(empty, |label| label.text_color(rgb(colors.muted)))
+                .child(if empty {
+                    "No attachments".to_string()
                 } else if own.is_empty() {
-                    "Attachments\u{a0}\u{a0}none".to_string()
+                    "Attachments\u{a0}\u{a0}".to_string()
                 } else {
                     format!("Attachments\u{a0}\u{a0}{own}")
                 }),
@@ -9747,6 +9847,10 @@ mod tests {
         for theme in themes {
             let colors = super::palette_from_theme(&theme);
             let name = &theme.name;
+            assert!(
+                contrast(colors.input_border, colors.panel) >= MARK_CONTRAST,
+                "{name} compose input outline"
+            );
             // A link's URL and where it goes take the body colour on an
             // agent edit's tint, focused or not.
             let tints = [colors.hunk, colors.hunk_focus];
@@ -10288,6 +10392,41 @@ mod tests {
             assert!(super::leave_header(from, &mut editor) == to);
             assert!(editor.mode == super::Mode::Normal);
         }
+    }
+
+    #[test]
+    fn header_focus_cross_fades_from_the_last_drawn_state() {
+        use super::{Field, FieldFocus, Motion, motion};
+        let now = super::Instant::now();
+        let mut focus = FieldFocus::default();
+        let full = Motion::new(true);
+        let reduced = Motion::new(false);
+        let step = motion::FADE / 4;
+
+        assert_eq!(
+            focus.frame(Field::To, false, full, now),
+            ([1., 0., 0., 0., 0.], false)
+        );
+        assert_eq!(
+            focus.frame(Field::Cc, false, full, now),
+            ([1., 0., 0., 0., 0.], true)
+        );
+        let (mid, running) = focus.frame(Field::Cc, false, full, now + step);
+        assert!(running && (0. ..1.).contains(&mid[0]) && (0. ..1.).contains(&mid[1]));
+        assert_eq!(
+            focus.frame(Field::Subject, false, full, now + step),
+            (mid, true)
+        );
+        let (next, running) = focus.frame(Field::Subject, false, full, now + step * 2);
+        assert!(running && next[0] < mid[0] && next[1] < mid[1] && next[3] > 0.);
+        assert_eq!(
+            focus.frame(Field::Subject, false, reduced, now + step * 3),
+            ([0., 0., 0., 1., 0.], false)
+        );
+        assert_eq!(
+            focus.frame(Field::Body, true, reduced, now + step * 4),
+            ([0., 0., 0., 0., 1.], false)
+        );
     }
 
     #[test]
