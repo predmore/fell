@@ -620,9 +620,9 @@ impl WebMail {
     }
 }
 
-/// Space between paragraphs in the native reader and themed web snapshots.
+/// One em between paragraphs in the native reader and themed web snapshots.
 pub fn reader_paragraph_gap(size: f32) -> f32 {
-    size * 0.75
+    size
 }
 
 /// Reconcile native history with the source before hiding any of the author's
@@ -2578,9 +2578,9 @@ mod tests {
     #[test]
     fn reading_rhythm_scales_with_ui_text() {
         for (size, pitch, paragraph_gap, list_gap) in [
-            (13., 20.8, 9.75, 3.25),
-            (15., 24., 11.25, 3.75),
-            (18., 28.8, 13.5, 4.5),
+            (13., 20.8, 13., 3.25),
+            (15., 24., 15., 3.75),
+            (18., 28.8, 18., 4.5),
         ] {
             assert!((reader_line_height(size) - pitch).abs() < 0.001);
             assert_eq!(reader_paragraph_gap(size), paragraph_gap);
@@ -2684,13 +2684,13 @@ mod tests {
         let hidden = format!("<div hidden>Intro</div>{list}");
         let reset = format!("<style>* {{ margin: 0 }}</style>{intro}");
         let flush = intro.replace("<ul>", "<ul style='padding-inline-start:0'>");
-        assert_eq!(estimate(&intro) - estimate(list), 24. + 11.25);
+        assert_eq!(estimate(&intro) - estimate(list), 24. + 15.);
         assert_eq!(estimate(&intro) - estimate(&flush), 24.);
         assert_eq!(estimate(&hidden), estimate(list));
         // The reset sets both the list's top margin and the body's spacing.
         assert_eq!(
             estimate(&intro) - estimate(&reset),
-            11.25 + layout::READER_BOTTOM_PAD
+            15. + layout::READER_BOTTOM_PAD
         );
     }
 

@@ -780,8 +780,8 @@ pub(super) mod tests {
         let [link] = links.as_slice() else {
             panic!("expected one tab stop for the plain-text URL");
         };
-        assert_eq!(link.placement().line.get(), (70.5, 94.5));
-        assert_eq!((link.top, link.bottom), (70.5, 94.5));
+        assert_eq!(link.placement().line.get(), (78., 102.));
+        assert_eq!((link.top, link.bottom), (78., 102.));
     }
 
     #[test]
