@@ -42,6 +42,7 @@ mod text_field;
 mod text_render;
 mod theme;
 mod thread_summary;
+mod ui_scale;
 mod ui_trace;
 mod view;
 mod worker;

@@ -93,6 +93,7 @@ use crate::sync_worker::{self, SyncEvent, SyncHandle};
 use crate::text_cut;
 use crate::text_render::{BodyBlock, RenderedBody};
 use crate::theme::{self, Theme};
+use crate::ui_scale::space;
 use crate::ui_trace::UiTrace;
 use crate::worker::Worker;
 
@@ -9489,10 +9490,10 @@ fn header(
     account_frame: AccountHeaderFrame<'_>,
 ) -> gpui::Div {
     const LEFT_PAD: f32 = LIST_BORDER_PX + THREAD_ROW_LEFT_PAD;
-    const RIGHT_PAD: f32 = 8.;
-    const FOLDER_GAP: f32 = 24.;
-    const COUNT_GAP: f32 = 12.;
-    const DETAIL_GAP: f32 = 8.;
+    const RIGHT_PAD: f32 = space::SM;
+    const FOLDER_GAP: f32 = space::XL;
+    const COUNT_GAP: f32 = space::MD;
+    const DETAIL_GAP: f32 = space::SM;
     const DETAIL_MIN_WIDTH: f32 = 420.;
 
     let style = conversation_line_style(window, theme, px(theme.ui_px));
@@ -12199,8 +12200,8 @@ fn empty_state(theme: &Theme, banner: Banner, actions: Option<gpui::Div>) -> gpu
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(4.))
-            .px(px(24.))
+            .gap(px(space::XS))
+            .px(px(space::XL))
             .text_center()
             .child(
                 div()
@@ -17206,19 +17207,19 @@ fn which_key_popup(
         .absolute()
         .bottom(px(40. - rise))
         .opacity(opacity)
-        .left(px(16.))
+        .left(px(space::LG))
         .bg(rgb(theme.surface))
         .border_1()
         .border_color(rgb(theme.border))
         .map(|card| crate::elevation::panel(card, theme))
-        .px(px(12.))
+        .px(px(space::MD))
         .py(px(10.))
         .flex()
         .flex_col()
-        .gap(px(4.))
+        .gap(px(space::XS))
         .child(
             div()
-                .pb(px(4.))
+                .pb(px(space::XS))
                 .text_color(rgb(theme.dimmed))
                 .font_family_opt(theme.mono_family.clone())
                 .child(session.prefix_text()),
@@ -17290,13 +17291,13 @@ const PICKER_PX: f32 = 420.0;
 const PALETTE_MAX_PX: f32 = 420.0;
 const PICKER_MAX_PX: f32 = 380.0;
 const PALETTE_ROW_PX: f32 = 36.0;
-const PALETTE_ROW_MARGIN: f32 = 4.0;
+const PALETTE_ROW_MARGIN: f32 = space::XS;
 const PALETTE_ROW_PAD: f32 = 10.0;
 const ABOUT_ROW_PAD_Y: f32 = 7.0;
 const ABOUT_ROW_GAP: f32 = 2.0;
 const PICKER_ROW_PX: f32 = 34.0;
-const PICKER_GROUP_GAP: f32 = 8.0;
-const PICKER_ROW_MARGIN: f32 = 4.0;
+const PICKER_GROUP_GAP: f32 = space::SM;
+const PICKER_ROW_MARGIN: f32 = space::XS;
 const PICKER_ROW_PAD: f32 = 10.0;
 /// Where the palette, folder picker and help card sit below the window's top.
 const CARD_TOP_PX: f32 = 72.0;
@@ -17311,7 +17312,7 @@ fn card_fit(
     theme: &Theme,
     window: &Window,
 ) -> Option<f32> {
-    let room = f32::from(window.viewport_size().height) - CARD_TOP_PX - 16.0;
+    let room = f32::from(window.viewport_size().height) - CARD_TOP_PX - space::LG;
     match session.visible_overlay() {
         Overlay::Palette => {
             let rows_px = session.palette().into_iter().map(|item| match item.action {
@@ -17525,7 +17526,7 @@ fn palette(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(space::SM))
                 .border_b(px(1.))
                 .border_color(rgb(theme.border))
                 .child(div().text_color(rgb(theme.accent)).child(":"))
@@ -17539,7 +17540,7 @@ fn palette(
                 .min_h(px(0.))
                 .overflow_y_scroll()
                 .track_scroll(scroll)
-                .py(px(4.))
+                .py(px(space::XS))
                 .children(items.iter().enumerate().map(|(index, item)| {
                     let is_about = item.action == Action::About;
                     let detail = match item.action {
@@ -17622,15 +17623,15 @@ fn palette(
 fn about(theme: &Theme, cx: &mut Context<Inbox>) -> gpui::Div {
     div()
         .w(px(420.))
-        .mx(px(12.))
-        .p(px(16.))
+        .mx(px(space::MD))
+        .p(px(space::LG))
         .bg(rgb(theme.surface))
         .border_1()
         .border_color(rgb(theme.border))
         .map(|card| crate::elevation::panel(card, theme))
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(space::SM))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|inbox, _, _, cx| {
@@ -17673,13 +17674,13 @@ fn folder_picker(
     window: &Window,
     cx: &mut Context<Inbox>,
 ) -> gpui::Div {
-    const MARGIN: f32 = 12.0;
+    const MARGIN: f32 = space::MD;
     const PAD: f32 = 14.0;
-    const GAP: f32 = 8.0;
+    const GAP: f32 = space::SM;
     const CARET: f32 = 2.0;
     const CARET_GAP: f32 = 2.0;
     let query_gap = if session.folder_intent == FolderIntent::Label {
-        8.0
+        space::SM
     } else {
         0.0
     };
@@ -17698,7 +17699,7 @@ fn folder_picker(
         0.0
     };
     let width = PICKER_PX.min((f32::from(window.viewport_size().width) - inset).max(0.0));
-    let row_pad = if merging { 12.0 } else { PICKER_ROW_PAD };
+    let row_pad = if merging { space::MD } else { PICKER_ROW_PAD };
     let label_room = (width - 2.0 - 2.0 * (PICKER_ROW_MARGIN + row_pad)).max(0.0);
     let style = conversation_line_style(window, theme, px(theme.ui_px));
     let measure = |text: &str| line_px_with_style(window, &style, text, FontWeight::NORMAL).ceil();
@@ -17868,7 +17869,7 @@ fn folder_picker(
                     let label = present::display_safe(&choice.title);
                     let room = label_room
                         - if session.folder_intent == FolderIntent::Label || accounts {
-                            16.0 + 8.0
+                            16.0 + GAP
                         } else {
                             0.0
                         };

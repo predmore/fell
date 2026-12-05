@@ -12,6 +12,7 @@ use gpui::HighlightStyle;
 use super::*;
 use crate::model::search::{CompletionField, MatchLanding, Search, SearchReply, Suggestion};
 use crate::recipient_menu::{self, Menu};
+use crate::ui_scale::space;
 
 const PREVIEW_BATCH: usize = 32;
 const SUGGESTION_LIMIT: usize = 4;
@@ -1715,7 +1716,7 @@ pub(super) fn feedback(
                 .h_full()
                 .pl(px(THREAD_ROW_LEFT_PAD))
                 .pr(px(THREAD_ROW_RIGHT_PAD))
-                .gap(px(8.))
+                .gap(px(space::SM))
                 .flex()
                 .items_center()
                 .text_color(rgb(if accept { theme.accent } else { theme.dimmed }))

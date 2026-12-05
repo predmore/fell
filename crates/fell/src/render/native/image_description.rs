@@ -7,6 +7,7 @@ use gpui::{
 };
 
 use super::{Palette, paint};
+use crate::ui_scale::space;
 use crate::view::reader_links::{self, Placement};
 
 #[cfg(test)]
@@ -31,7 +32,7 @@ impl Render for Description {
             .child(
                 div()
                     .id("image-description-text")
-                    .max_w(px(320.).min(window.viewport_size().width - px(24.)))
+                    .max_w(px(320.).min(window.viewport_size().width - px(space::XL)))
                     .max_h(window.viewport_size().height * 0.6)
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
@@ -181,7 +182,8 @@ pub(super) fn with_description(
                             view,
                             mouse_position: point(
                                 (bounds.left() + caption_padding).max(visible.left()),
-                                caption_bottom.clamp(visible.top(), visible.bottom()) + px(4.),
+                                caption_bottom.clamp(visible.top(), visible.bottom())
+                                    + px(space::XS),
                             ),
                             check_visible_and_update: Rc::new(move |_, window, _| {
                                 focus.is_focused(window) && state.upgrade().is_some()

@@ -3744,7 +3744,7 @@ fn blocked_text(alts: &[&str]) -> String {
 }
 
 const REMOTE_CAPTION_HEIGHT: u32 = 20;
-const REMOTE_CAPTION_INSET: f32 = 8.;
+const REMOTE_CAPTION_INSET: f32 = crate::ui_scale::space::SM;
 
 fn image_caption_overlay(caption: Div, centered: bool) -> Div {
     div()

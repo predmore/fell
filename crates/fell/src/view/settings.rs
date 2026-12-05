@@ -25,6 +25,7 @@ use crate::model::settings::{self as nav, Availability, Page, Request, Row, Sect
 use crate::motion::{self, CrossFade, Glide, Motion, Transition};
 use crate::onboarding::SetupTarget;
 use crate::settings::{self, Edit, Snapshot, Values};
+use crate::ui_scale::space;
 use crate::{embeddings, mailbox, theme};
 
 const MODEL: fell_core::embed::LocalModel = MINILM_L6_V2_INT8;
@@ -1779,7 +1780,7 @@ const HELD_ACTION_SLIDE: f32 = 5.;
 const CARD_WIDTH: f32 = 530.;
 const BROKEN_FILE_BUTTON_WIDTH: f32 = 88.;
 const BROKEN_FILE_LINK_WIDTH: f32 = 14.;
-const BODY_PADDING: f32 = 16.;
+const BODY_PADDING: f32 = space::LG;
 const BINDING_ROW_HEIGHT: f32 = 39.;
 const MAX_BINDING_ROWS: f32 = 9.;
 const IDENTITY_ROW_HEIGHT: f32 = 48.;
@@ -1966,7 +1967,7 @@ pub(super) fn card(
         .min_h(px(0.))
         .overflow_y_scroll()
         .px(px(10.))
-        .py(px(8.))
+        .py(px(space::SM))
         .when_some(scroll, |body, scroll| body.track_scroll(scroll));
     let selected = session.settings_nav.selected;
     let mut details = None;
@@ -2423,14 +2424,14 @@ pub(super) fn card(
                         .py(px(5.))
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(space::SM))
                         .child(row_label(theme, action.label(), None::<&str>, false))
                         .child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .justify_end()
-                                .gap(px(4.))
+                                .gap(px(space::XS))
                                 .max_w(gpui::relative(0.57))
                                 .children(keys.split(" · ").map(|keys| {
                                     div()
@@ -2602,8 +2603,8 @@ pub(super) fn card(
                     .flex()
                     .justify_end()
                     .flex_wrap()
-                    .gap(px(8.))
-                    .p(px(12.))
+                    .gap(px(space::SM))
+                    .p(px(space::MD))
                     .border_t_1()
                     .border_color(rgb(theme.border))
                     .child(account_button(
@@ -2654,8 +2655,8 @@ pub(super) fn card(
                     .flex_none()
                     .flex()
                     .justify_end()
-                    .gap(px(8.))
-                    .p(px(12.))
+                    .gap(px(space::SM))
+                    .p(px(space::MD))
                     .border_t_1()
                     .border_color(rgb(theme.border))
                     .child(confirm_button(theme, "Cancel", false, live, cx))
@@ -2857,7 +2858,7 @@ fn account_button(
 fn install_plan(theme: &theme::Theme, root: Option<&Path>) -> gpui::Div {
     div()
         .px(px(10.))
-        .py(px(8.))
+        .py(px(space::SM))
         .flex()
         .flex_col()
         .gap(px(10.))
@@ -2873,7 +2874,7 @@ fn install_plan(theme: &theme::Theme, root: Option<&Path>) -> gpui::Div {
         )
         .child(
             div()
-                .p(px(8.))
+                .p(px(space::SM))
                 .rounded_sm()
                 .border_1()
                 .border_color(rgb(theme.border))
@@ -3056,7 +3057,7 @@ fn value_column_width(
 }
 
 /// Room under a two-line harness value.
-const DETAIL_PAD_PX: f32 = 4.0;
+const DETAIL_PAD_PX: f32 = space::XS;
 
 fn harness_value(
     theme: &theme::Theme,
