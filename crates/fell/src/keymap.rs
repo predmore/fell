@@ -694,14 +694,23 @@ fn default_bindings() -> Vec<Binding> {
         ('c', Action::CloseMessageFold),
         ('R', Action::ExpandAllMessages),
         ('M', Action::CollapseEarlierMessages),
-        ('z', Action::FullWidth),
     ] {
         bind(
             &[KeyId::Char('z'), KeyId::Char(key)],
             action,
             Some("Message folds"),
         );
+        bind(
+            &[KeyId::Leader, KeyId::Char('z'), KeyId::Char(key)],
+            action,
+            Some("Message folds"),
+        );
     }
+    bind(
+        &[KeyId::Char('z'), KeyId::Char('z')],
+        Action::FullWidth,
+        Some("Message folds"),
+    );
     bind(
         &[KeyId::Char(']'), KeyId::Char(']')],
         Action::NextMessage,
@@ -1324,6 +1333,14 @@ mod tests {
                 SeqMatch::Action(action)
             );
             assert_eq!(match_seq(&keymap, &chord), SeqMatch::None);
+            if key != 'z' {
+                let chord = [KeyId::Leader, z, KeyId::Char(key)];
+                assert_eq!(
+                    match_seq_in(&keymap, &chord, true),
+                    SeqMatch::Action(action)
+                );
+                assert_eq!(match_seq(&keymap, &chord), SeqMatch::None);
+            }
             assert!(folds.iter().any(|item| item.key == key.to_string()
                 && item.label == action.label()
                 && !item.is_group));

@@ -1104,9 +1104,19 @@ impl Session {
     pub fn reply_target_at(&self, message_cursor: usize) -> Option<&ConvMessage> {
         self.cursor_thread().filter(|row| row.draft.is_none())?;
         match self.pane {
-            Pane::Conversation => self.messages.get(message_cursor),
+            Pane::Conversation => self.message_at_row(message_cursor),
             Pane::List => self.messages.last(),
         }
+    }
+
+    /// A folded run is a row of its own. Message commands must not act on
+    /// the hidden message whose slot the row occupies.
+    pub fn message_at_row(&self, index: usize) -> Option<&ConvMessage> {
+        let message = self.messages.get(index)?;
+        (message.expanded
+            || self.messages.len() <= 4
+            || self.thread_folds.rows(&self.messages)[index] == MessageRow::Collapsed)
+            .then_some(message)
     }
 
     pub fn cursor_draft(&self) -> Option<&str> {
@@ -1271,8 +1281,7 @@ impl Session {
             return true;
         }
         let Some(part) = self
-            .messages
-            .get(index)
+            .message_at_row(index)
             .and_then(|message| message.attachments.first())
             .cloned()
         else {
@@ -3936,7 +3945,7 @@ impl Session {
                 if self.pane == Pane::Conversation
                     && self.cursor_draft().is_none()
                     && let Some(thread) = &self.cursor_id
-                    && let Some(message) = self.messages.get(self.message_cursor)
+                    && let Some(message) = self.message_at_row(self.message_cursor)
                 {
                     step.threading = Some(ThreadEdit::Split {
                         thread: thread.clone(),
@@ -4056,7 +4065,7 @@ impl Session {
             }
             Action::ToggleQuotes => {
                 self.count.clear();
-                if self.messages.get(self.message_cursor).is_some() {
+                if self.message_at_row(self.message_cursor).is_some() {
                     self.toggle_open(self.message_cursor);
                     step.message_disclosure_changed = true;
                 }
@@ -4591,6 +4600,11 @@ impl Session {
                 };
                 changed = message.expanded != open;
                 message.expanded = open;
+                if !changed && action == Action::CloseMessageFold {
+                    changed = self
+                        .thread_folds
+                        .refold(&self.messages, self.message_cursor);
+                }
             }
         }
         self.message_cursor =
@@ -8380,6 +8394,11 @@ mod tests {
         assert!(s.messages[1].expanded);
         assert!(fold(&mut s, 'c').message_fold_changed);
         assert!(!s.messages[1].expanded);
+        assert!(
+            fold(&mut s, 'c').message_fold_changed,
+            "zc can close the revealed run"
+        );
+        assert_eq!(s.thread_folds.rows(&s.messages)[1], MessageRow::Earlier(7));
 
         assert!(fold(&mut s, 'M').message_fold_changed);
         assert!(s.messages[..11].iter().all(|m| !m.expanded));
@@ -8401,6 +8420,38 @@ mod tests {
         s.set_messages(messages);
         assert_eq!(s.thread_folds.rows(&s.messages)[1], MessageRow::Earlier(7));
         assert!(s.messages[10].expanded);
+    }
+
+    #[test]
+    fn closing_one_message_keeps_it_available_to_reopen() {
+        let mut s = session();
+        s.pane = Pane::Conversation;
+        s.set_messages((0..7).map(|i| empty_message(i == 3 || i == 6)).collect());
+        s.message_cursor = 3;
+        assert!(s.on_key(KeyId::Enter, 10).message_fold_changed);
+        assert_eq!(s.message_cursor, 3);
+        assert!(s.message_at_row(3).is_some());
+        assert!(!s.messages[3].expanded);
+        assert!(s.on_key(KeyId::Char('o'), 10).message_fold_changed);
+        assert!(s.messages[3].expanded);
+    }
+
+    #[test]
+    fn a_folded_run_has_no_message_to_reply_to_or_split() {
+        let mut s = session();
+        s.pane = Pane::Conversation;
+        s.set_messages((0..7).map(|i| empty_message(i == 6)).collect());
+        s.message_cursor = 1;
+        assert!(s.reply_target().is_none());
+        assert!(s.perform(Action::Reply, 10).reply.is_none());
+        assert!(s.perform(Action::SplitThread, 10).threading.is_none());
+        assert!(
+            !s.perform(Action::ToggleQuotes, 10)
+                .message_disclosure_changed
+        );
+        s.on_key(KeyId::Enter, 10);
+        assert!(s.reply_target().is_some());
+        assert!(s.perform(Action::Reply, 10).reply.is_some());
     }
 
     #[test]

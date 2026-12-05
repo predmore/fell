@@ -7045,6 +7045,7 @@ impl Inbox {
                     .bounds_for_item(index + self.conv_message_start)
             })
             .flatten()
+            .filter(|item| item.size.height > px(0.))
         else {
             self.scroll_conversation();
             return;
@@ -13556,15 +13557,19 @@ fn conversation(
                     },
                     progress,
                     [
-                        draw_message(
-                            (old_id, index),
-                            message,
-                            old,
-                            cursor,
-                            separator,
-                            Live(false),
-                        ),
-                        draw_message((id, index), message, row, cursor, separator, live),
+                        (old != MessageRow::Hidden).then(|| {
+                            draw_message(
+                                (old_id, index),
+                                message,
+                                old,
+                                cursor,
+                                separator,
+                                Live(false),
+                            )
+                        }),
+                        (row != MessageRow::Hidden).then(|| {
+                            draw_message((id, index), message, row, cursor, separator, live)
+                        }),
                     ],
                 )
             } else {
