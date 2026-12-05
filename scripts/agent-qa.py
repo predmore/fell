@@ -362,9 +362,10 @@ def wait_for_demo_store(store):
                 )) as db:
                     account = db.execute("SELECT id, email FROM accounts").fetchall()
             except sqlite3.Error as error:
-                if (getattr(error, "sqlite_errorcode", None) not in (
-                        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_NOTADB)
-                        and str(error) != "no such table: accounts"):
+                if str(error) not in {
+                    "database is locked", "database table is locked",
+                    "file is not a database", "no such table: accounts",
+                }:
                     raise
             else:
                 if account:
