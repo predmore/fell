@@ -323,17 +323,21 @@ fn plain_list_indent(level: u32, indent: u32, marker: &Marker<'_>) -> Indent {
     }
 }
 
-fn plain_item(line: &str, indent: u32) -> Option<Marker<'_>> {
+fn plain_item(line: &str) -> Option<Marker<'_>> {
     let marker = marker(line)?;
-    // Unindented mail often uses one space after each number. ListRun
-    // still leaves an isolated unindented marker in the prose.
-    let plain_decimal = indent == 0
-        && marker.gap == " "
-        && marker
+    (!marker.content.is_empty() && marker.has_padding()).then_some(marker)
+}
+
+fn single_space_decimal(line: &str) -> Option<Marker<'_>> {
+    let item = marker(line)?;
+    (line.starts_with(item.token)
+        && item.gap == " "
+        && !item.content.is_empty()
+        && item
             .label
             .ordinal
-            .is_some_and(|ordinal| ordinal.style == ListLabelStyle::Decimal);
-    (!marker.content.is_empty() && (marker.has_padding() || plain_decimal)).then_some(marker)
+            .is_some_and(|ordinal| ordinal.style == ListLabelStyle::Decimal))
+    .then_some(item)
 }
 
 // Word's plain alternative can lose the leading indentation but keep the
@@ -367,7 +371,29 @@ pub fn plain_list_runs(body: &str) -> Vec<(Range<usize>, Vec<Block>)> {
     let mut lists: Vec<(Range<usize>, Vec<Block>)> = Vec::new();
     while let Some((start, line)) = lines.next() {
         let indent = plain_indent(line);
-        let Some(marker) = plain_item(line, indent) else {
+        // A single-space list needs a whole paragraph of consecutive
+        // numbers. A hard-wrapped item may continue at the left edge.
+        let numbered_paragraph = line.starts_with("1. ")
+            && single_space_decimal(line).is_some()
+            && body[..start]
+                .strip_suffix('\n')
+                .and_then(|before| before.rsplit('\n').next())
+                .is_none_or(|before| before.trim().is_empty())
+            && lines
+                .clone()
+                .take_while(|(_, line)| !line.trim().is_empty())
+                .enumerate()
+                .all(|(at, (_, line))| {
+                    single_space_decimal(line)
+                        .and_then(|item| item.label.ordinal)
+                        .is_some_and(|ordinal| ordinal.value == at as u64 + 2)
+                });
+        let item = if numbered_paragraph {
+            single_space_decimal
+        } else {
+            plain_item
+        };
+        let Some(marker) = item(line) else {
             continue;
         };
         let first_indent = indent;
@@ -383,7 +409,7 @@ pub fn plain_list_runs(body: &str) -> Vec<(Range<usize>, Vec<Block>)> {
         let mut end = start + line.len();
         while let Some(&(at, line)) = lines.peek() {
             let indent = plain_indent(line);
-            if let Some(marker) = plain_item(line, indent) {
+            if let Some(marker) = item(line) {
                 let level = if first_indent == 0 && indent == 0 {
                     word_bullet_level(marker.token).saturating_sub(first_level)
                 } else {
@@ -444,5 +470,11 @@ mod tests {
         assert!(plain_list_runs("1. One line.\n\n2. Another paragraph.").is_empty());
         assert!(plain_list_runs("1. Radio.\n3. Shoes.").is_empty());
         assert!(plain_list_runs("    1. An indented line.").is_empty());
+        assert!(plain_list_runs(
+            "1. Bring the plans for the meeting and the\nbudget sheet.\n2. Check the room.\n3. Send the notes."
+        ).is_empty());
+        assert!(plain_list_runs(
+            "1. Bring the plans.\n2. Check the room, the projector and\nthe chairs.\n3. Send the notes."
+        ).is_empty());
     }
 }
