@@ -298,3 +298,7 @@ mod tests {
         assert_eq!(cached, None);
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/agent/summary.rs"]
+mod agent_e2e;
