@@ -1080,6 +1080,22 @@ impl Inbox {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        // A first Ask can precede the panel's account assignment. When
+        // replacing a session, the inbox and the panel must both still
+        // belong to the account whose consent was checked.
+        if account != &self.account_id
+            || (waiting_generation.is_some()
+                && self.session.agent_panel.account != account.as_str())
+        {
+            self.abandon_ask_wait(account, waiting_generation, ASK_ACCOUNT_CHANGED);
+            if waiting_generation.is_none() {
+                self.session
+                    .agent_panel
+                    .discard_thread_ask(account.as_str());
+            }
+            cx.notify();
+            return;
+        }
         let panel = &self.session.agent_panel;
         let thread = panel.thread_ask(account.as_str());
         let alert = decision.is_err();
@@ -1190,13 +1206,6 @@ impl Inbox {
             let decision = reply.await;
             let _ = this.update(cx, |inbox, cx| {
                 inbox.agent.launching = false;
-                if inbox.account_id != account
-                    || inbox.session.agent_panel.account != account.as_str()
-                {
-                    inbox.abandon_ask_wait(&account, Some(generation), ASK_ACCOUNT_CHANGED);
-                    cx.notify();
-                    return;
-                }
                 inbox.finish_thread_ask(&account, Some(generation), decision, None, cx);
             });
         })
@@ -4315,6 +4324,63 @@ mod tests {
                     panel.send_queue(),
                     Some(Effect::Send { text: "Follow-up question".into(), chips: Vec::new() })
                 );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn ask_consent_cannot_start_a_thread_session_for_a_different_account() {
+        let (mut app, window) = crate::view::tests::pending_inbox();
+        window
+            .update(&mut app, |inbox, _, cx| {
+                let now = Instant::now();
+                let original = super::super::AccountId("original".into());
+                for (inbox_account, panel_account) in
+                    [("current", "original"), ("original", "current")]
+                {
+                    inbox.account_id = super::super::AccountId(inbox_account.into());
+                    let panel = &mut inbox.session.agent_panel;
+                    panel.account = panel_account.into();
+                    let mut session = Session::new(
+                        original.as_str().into(),
+                        "goose".into(),
+                        "Goose".into(),
+                        never_fell,
+                        now,
+                    );
+                    session.state = HostState::Ready;
+                    session.generation = 4;
+                    session.waiting_for_harness = true;
+                    panel.begin_session(session, now);
+                    panel.attach_thread_ask(
+                        original.as_str().into(),
+                        "same-thread-id".into(),
+                        "Lunch plans".into(),
+                    );
+
+                    inbox.finish_thread_ask(
+                        &original,
+                        Some(4),
+                        Ok(Some(ask_harness("goose"))),
+                        None,
+                        cx,
+                    );
+
+                    assert!(!inbox.agent.launching);
+                    assert!(inbox.agent.hosts.is_empty());
+                    let panel = &mut inbox.session.agent_panel;
+                    assert!(panel.thread_ask(original.as_str()).is_none());
+                    assert!(
+                        !panel
+                            .session_at_generation_mut(original.as_str(), 4)
+                            .unwrap()
+                            .waiting_for_harness
+                    );
+                    assert_eq!(
+                        inbox.session.toast.as_ref().unwrap().text,
+                        ASK_ACCOUNT_CHANGED
+                    );
+                }
             })
             .unwrap();
     }
