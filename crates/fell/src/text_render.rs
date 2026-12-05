@@ -8,9 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use fell_render::{
-    Block, PlainHistory, is_quote_line, is_signature_rule, plain_history, plain_list_runs,
-};
+use fell_render::{Block, Fold, fold_plain_history, plain_list_runs};
 use gpui::SharedString;
 
 /// A message body the conversation view can paint.
@@ -28,6 +26,15 @@ pub enum BodyBlock {
     List(Arc<[Block]>),
     /// Quoted history. Collapsed until the reader expands it.
     Quote(PlainText),
+    /// A quoted question kept beside the sender's answer.
+    Quoted(PlainText),
+    /// A short signature shown in place.
+    Quiet(PlainText),
+    /// A forwarded message's compact header.
+    Forward {
+        summary: SharedString,
+        header: PlainText,
+    },
     /// A signature block. Collapsed until the reader expands it.
     Signature(PlainText),
     /// A compose draft's markdown, painted with the compose window's
@@ -98,97 +105,36 @@ pub fn render_stored_body(body_text: Option<&str>, snippet: &str, subject: &str)
             blocks: vec![BodyBlock::Text(shared(snippet.trim()))],
         };
     }
+    let folded = fold_plain_history(&raw, subject);
     let mut blocks = Vec::new();
-    match plain_history(&raw, subject) {
-        PlainHistory::Forward | PlainHistory::QuotedForward { .. } => push_text(&raw, &mut blocks),
-        PlainHistory::Reply { start } if !raw[..start].trim().is_empty() => {
-            blocks = split_blocks(&raw[..start]);
-            blocks.push(BodyBlock::Quote(shared(raw[start..].trim())));
+    if matches!(&folded.sections[..], [section]
+        if section.fold.is_none() && !section.quiet && !section.quoted)
+    {
+        push_text(&raw, &mut blocks);
+    } else {
+        for section in &folded.sections {
+            let text = folded.plain_section_text(section);
+            let text = text.trim();
+            if let Some(summary) = &section.forwarded_from {
+                blocks.push(BodyBlock::Forward {
+                    summary: crate::present::display_safe(summary).into(),
+                    header: shared(text),
+                });
+                continue;
+            }
+            if text.is_empty() {
+                continue;
+            }
+            match section.fold {
+                Some(Fold::Quote) => blocks.push(BodyBlock::Quote(shared(text))),
+                Some(_) => blocks.push(BodyBlock::Signature(shared(text))),
+                None if section.quoted => blocks.push(BodyBlock::Quoted(shared(text))),
+                None if section.quiet => blocks.push(BodyBlock::Quiet(shared(text))),
+                None => push_text(text, &mut blocks),
+            }
         }
-        _ => blocks = split_blocks(&raw),
     }
     RenderedBody { blocks }
-}
-
-/// Longest signature shown in place, as the HTML path does.
-const INLINE_SIGNATURE_LINES: usize = 2;
-
-fn split_blocks(raw: &str) -> Vec<BodyBlock> {
-    let mut blocks = Vec::new();
-    let mut text: Vec<&str> = Vec::new();
-    let mut quote: Vec<&str> = Vec::new();
-    let mut signature: Vec<&str> = Vec::new();
-    let mut in_signature = false;
-
-    let flush_text = |text: &mut Vec<&str>, blocks: &mut Vec<BodyBlock>| {
-        let joined = text.join("\n");
-        text.clear();
-        push_text(&joined, blocks);
-    };
-    let flush_quote = |quote: &mut Vec<&str>, blocks: &mut Vec<BodyBlock>| {
-        if quote.is_empty() {
-            return;
-        }
-        let joined = quote
-            .iter()
-            .map(|line| strip_one_quote_marker(line))
-            .collect::<Vec<_>>()
-            .join("\n");
-        quote.clear();
-        if !joined.trim().is_empty() {
-            blocks.push(BodyBlock::Quote(shared(joined.trim())));
-        }
-    };
-    let flush_signature = |signature: &mut Vec<&str>, blocks: &mut Vec<BodyBlock>| {
-        if signature.is_empty() {
-            return;
-        }
-        let joined = signature.join("\n");
-        signature.clear();
-        let lines = joined
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count();
-        if lines == 0 {
-            return;
-        }
-        // A name and a line under it read faster than the fold hiding them.
-        if lines <= INLINE_SIGNATURE_LINES {
-            blocks.push(BodyBlock::Text(shared(joined.trim())));
-        } else {
-            blocks.push(BodyBlock::Signature(shared(joined.trim())));
-        }
-    };
-
-    for line in raw.lines() {
-        let trimmed = line.trim_end();
-        if is_quote_line(trimmed) {
-            flush_text(&mut text, &mut blocks);
-            flush_signature(&mut signature, &mut blocks);
-            in_signature = false;
-            quote.push(trimmed);
-            continue;
-        }
-        if !in_signature && is_signature_rule(line) {
-            flush_text(&mut text, &mut blocks);
-            flush_quote(&mut quote, &mut blocks);
-            in_signature = true;
-            continue;
-        }
-        if in_signature {
-            signature.push(trimmed);
-        } else {
-            flush_quote(&mut quote, &mut blocks);
-            text.push(trimmed);
-        }
-    }
-    flush_text(&mut text, &mut blocks);
-    flush_quote(&mut quote, &mut blocks);
-    flush_signature(&mut signature, &mut blocks);
-    if blocks.is_empty() {
-        blocks.push(BodyBlock::Text(shared(raw.trim())));
-    }
-    blocks
 }
 
 fn push_text(text: &str, blocks: &mut Vec<BodyBlock>) {
@@ -205,17 +151,6 @@ fn push_text(text: &str, blocks: &mut Vec<BodyBlock>) {
         at = range.end;
     }
     push_prose(&text[at..], blocks);
-}
-
-/// Drop one quote marker and at most one space after it, so `>>` stays nested.
-fn strip_one_quote_marker(line: &str) -> String {
-    let rest = line.trim_start();
-    let indent_len = line.len() - rest.len();
-    let Some(rest) = rest.strip_prefix('>') else {
-        return line.to_string();
-    };
-    let rest = rest.strip_prefix(' ').unwrap_or(rest);
-    format!("{}{rest}", &line[..indent_len])
 }
 
 #[cfg(test)]
@@ -256,15 +191,8 @@ mod tests {
     fn a_short_signature_shows_in_place() {
         let rendered = render_stored_body(Some("Thanks.\n\n-- \nCaleb\nFell"), "", "");
         assert!(
-            rendered
-                .blocks
-                .iter()
-                .all(|block| matches!(block, BodyBlock::Text(_))),
-            "{:?}",
-            rendered.blocks
-        );
-        assert!(
-            matches!(&rendered.blocks[..], [_, BodyBlock::Text(text)] if text.as_str() == "Caleb\nFell")
+            matches!(&rendered.blocks[..], [BodyBlock::Text(_), BodyBlock::Quiet(text)]
+                if text.as_str() == "Caleb\nFell")
         );
     }
 
@@ -317,9 +245,11 @@ mod tests {
     fn an_outlook_header_folds_the_rest() {
         let body = "Amen\n\nGet Outlook for Android\n\nFrom: Ada <ada@example.test>\nSent: Monday, January 5, 2026 9:00 AM\nTo: Jon\nSubject: Re: Plans\n\nEarlier text\n\nFrom: Jon\nSent: Sunday\nSubject: Plans\n\nEven earlier";
         let rendered = render_stored_body(Some(body), "", "");
-        assert_eq!(rendered.blocks.len(), 2, "{:?}", rendered.blocks);
+        assert_eq!(rendered.blocks.len(), 3, "{:?}", rendered.blocks);
         assert!(matches!(&rendered.blocks[0], BodyBlock::Text(text) if text.starts_with("Amen")));
-        assert!(matches!(&rendered.blocks[1], BodyBlock::Quote(text)
+        assert!(matches!(&rendered.blocks[1], BodyBlock::Quiet(text)
+            if text.as_str() == "Get Outlook for Android"));
+        assert!(matches!(&rendered.blocks[2], BodyBlock::Quote(text)
             if text.starts_with("From: Ada") && text.ends_with("Even earlier")));
         // A From: line that is not a header stays.
         let note = render_stored_body(Some("From: the team, thanks.\nSee you."), "", "");
@@ -357,7 +287,8 @@ mod tests {
             "",
         );
         assert!(
-            matches!(&forward.blocks[..], [BodyBlock::Text(_)]),
+            matches!(&forward.blocks[..], [BodyBlock::Text(_), BodyBlock::Forward { .. }, BodyBlock::Text(text)]
+                if text.as_str() == "The plan."),
             "{:?}",
             forward.blocks
         );
@@ -372,16 +303,21 @@ mod tests {
         for prefix in ["FW", "Fwd", "WG", "TR", "RV"] {
             let subject = format!("[Harbor] {prefix}: Plans");
             let outer = render_stored_body(Some(body), "", &subject);
-            assert_eq!(outer.blocks, [BodyBlock::Text(shared(body))], "{subject}");
 
             let inner = body.replace("Subject: Plans", &format!("Subject: {subject}"));
             let inner = inner.replace("\nFrom:", "\n-----Original Message-----\nFrom:");
             let rendered = render_stored_body(Some(&inner), "", "Re: Plans");
-            assert_eq!(
-                rendered.blocks,
-                [BodyBlock::Text(shared(&inner))],
-                "{subject}"
-            );
+            for forward in [outer, rendered] {
+                assert!(
+                    matches!(&forward.blocks[..],
+                        [BodyBlock::Text(intro), BodyBlock::Forward { summary, header }, BodyBlock::Text(body)]
+                        if intro.as_str() == "FYI" && summary.as_str() == "Forwarded from Ada · Mon"
+                            && header.contains("ada@example.test") && body.as_str() == "The plan."
+                    ),
+                    "{subject}: {:?}",
+                    forward.blocks
+                );
+            }
         }
     }
 

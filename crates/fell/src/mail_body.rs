@@ -37,8 +37,6 @@ pub struct HtmlBody {
     pub suggested: fell_render::RenderMode,
     pub web: Arc<fell_render::WebMail>,
     pub sender_attestation: Option<String>,
-    /// Lines of text in each section, for a folded section's label.
-    pub fold_lines: Vec<usize>,
     /// Each section is written right to left: its rule and fold line are
     /// mirrored.
     pub rtl: Vec<bool>,
@@ -154,35 +152,19 @@ pub fn prepare_html(html: &str, headers_in: &[(String, String)]) -> HtmlBody {
         crate::render::remote_image_sources(&folded.document);
     let track_blocked_table_position =
         has_unsized_remote_images && has_table_columns(&folded.document.blocks);
-    let texts: Vec<String> = folded
+    let rtl = folded
         .sections
         .iter()
         .map(|section| {
-            fell_render::StyledDocument {
-                blocks: folded.blocks(section).to_vec(),
-            }
-            .plain_text()
+            let text = fell_render::StyledDocument::blocks_text(folded.blocks(section));
+            crate::render::is_right_to_left(&text)
         })
-        .collect();
-    let fold_lines = folded
-        .sections
-        .iter()
-        .zip(&texts)
-        .map(|(section, text)| match section.fold {
-            None => 0,
-            Some(_) => text.lines().filter(|line| !line.trim().is_empty()).count(),
-        })
-        .collect();
-    let rtl = texts
-        .iter()
-        .map(|text| crate::render::is_right_to_left(text))
         .collect();
     HtmlBody {
         folded,
         suggested,
         web,
         sender_attestation,
-        fold_lines,
         rtl,
         gallery,
         remote_images,
@@ -1182,12 +1164,20 @@ mod tests {
 
         let id = "a@fell.test";
         let plain = "FYI\n\nFrom: Ada <ada@example.test>\nSent: Mon\nSubject: Plans\n\nThe plan.";
+        let expected = [
+            BodyBlock::Text("FYI".into()),
+            BodyBlock::Forward {
+                summary: "Forwarded from Ada · Mon".into(),
+                header: "From: Ada <ada@example.test>\nSent: Mon\nSubject: Plans".into(),
+            },
+            BodyBlock::Text("The plan.".into()),
+        ];
         let mut mail = mail(id, id, 0, None);
         mail.headers.subject = "WG: Plans".into();
         mail.body_text = Some(plain.into());
         let store = store_with(std::slice::from_ref(&mail));
         let view = open(&store, id);
-        assert_eq!(view[0].body.blocks, [BodyBlock::Text(plain.into())]);
+        assert_eq!(view[0].body.blocks, expected);
 
         let mut parts = html_parts("<p hidden>Empty alternative</p>", &[]);
         parts.plain = Some(plain.into());
@@ -1199,7 +1189,7 @@ mod tests {
         let Rich::PlainPart(body) = prepared.rich() else {
             panic!("expected the plain alternative");
         };
-        assert_eq!(body.blocks, [BodyBlock::Text(plain.into())]);
+        assert_eq!(body.blocks, expected);
     }
 
     #[test]
@@ -1327,15 +1317,6 @@ mod tests {
     }
 
     #[test]
-    fn folds_count_their_lines_for_the_label() {
-        let body = prepare_html(
-            "<p>Yes.</p><div class=\"gmail_quote\"><div>On Mon, Ada wrote:</div><blockquote><p>One</p><p>Two</p></blockquote></div>",
-            &[],
-        );
-        assert_eq!(body.fold_lines, vec![0, 3]);
-    }
-
-    #[test]
     fn a_sent_reply_has_the_same_card_body_before_and_after_refresh() {
         let parent = mail("parent@fell.test", "parent@fell.test", 20, None);
         let mut reply = mail(
@@ -1358,8 +1339,6 @@ mod tests {
         let refreshed = read_job(&store, &account().id, &last.id, &last.mail_headers)
             .unwrap()
             .prepare();
-        assert_eq!(first.fold_lines, [0, 2]);
-        assert_eq!(first.fold_lines, refreshed.body.fold_lines);
         assert_eq!(first.folded.sections, refreshed.body.folded.sections);
         assert_eq!(first.folded.document, refreshed.body.folded.document);
     }

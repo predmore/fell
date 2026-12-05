@@ -3,6 +3,8 @@
 //! The conversation view folds earlier messages and signatures away, as it
 //! already does for `>` lines and `-- ` in plain text. [`fold_history`]
 //! marks the top-level blocks of a [`StyledDocument`] that are history.
+//! Plain mail goes through the same classifier after its `>` lines are
+//! grouped into quote blocks.
 //!
 //! The HTML walk helps by turning the containers mail clients write around
 //! quoted history (`gmail_quote`, `protonmail_quote`, `yahoo_quoted`) into one
@@ -40,6 +42,9 @@ pub struct Section {
     /// open, under the history rule, in the dimmed colour. Only on an open
     /// section.
     pub quoted: bool,
+    /// A forwarded header's display line. Its original blocks remain
+    /// available for matching the source HTML in the web reader.
+    pub forwarded_from: Option<String>,
 }
 
 /// A document and its sections, in order. The sections cover every block.
@@ -62,6 +67,7 @@ impl FoldedDocument {
                 blocks: 0..len,
                 quiet: false,
                 quoted: false,
+                forwarded_from: None,
             }]
         };
         Self { document, sections }
@@ -71,8 +77,29 @@ impl FoldedDocument {
         &self.document.blocks[section.blocks.clone()]
     }
 
+    /// Plain mail uses hard breaks for layout, including indentation in
+    /// later paragraphs. Preserve those breaks and spaces for the reader.
+    pub fn plain_section_text(&self, section: &Section) -> String {
+        let mut text = String::new();
+        write_plain_paragraphs(&mut text, self.blocks(section));
+        text
+    }
+
     pub fn has_folds(&self) -> bool {
         self.sections.iter().any(|section| section.fold.is_some())
+    }
+}
+
+fn write_plain_paragraphs(text: &mut String, blocks: &[Block]) {
+    for (index, block) in blocks.iter().enumerate() {
+        if index > 0 {
+            text.push_str("\n\n");
+        }
+        match block {
+            Block::Paragraph { inlines } => push_inlines(text, inlines),
+            Block::Quote { blocks } => write_plain_paragraphs(text, blocks),
+            _ => text.push_str(&StyledDocument::blocks_text(std::slice::from_ref(block))),
+        }
     }
 }
 
@@ -137,6 +164,9 @@ pub(crate) fn quote_container(blocks: Vec<Block>) -> Vec<Block> {
     if blocks.is_empty() {
         return blocks;
     }
+    if begins_with_forward(&blocks) {
+        return blocks;
+    }
     let first_quote = blocks
         .iter()
         .position(|block| matches!(block, Block::Quote { .. }));
@@ -182,15 +212,22 @@ pub(crate) fn signature_container(mut blocks: Vec<Block>) -> Vec<Block> {
 /// Only the history after the sender's last own words folds: in an
 /// interleaved reply (a question quoted, answered, the next quoted) the
 /// quotes the sender answers stay open, marked [`Section::quoted`].
-/// `subject` is the message's own subject: a forward (`Fwd:`, `FW:` and
-/// their translations) is what the sender is sending, so nothing in it
-/// folds as quoted history, and neither does anything under Gmail's or
-/// Apple Mail's forward line.
+/// An explicit forward or an Outlook forward identified by its subject
+/// opens the forwarded message. The history under that message can still fold.
 ///
 /// Folds nothing when that would leave nothing unfolded, so a bare forward
 /// or a message that is all quote still shows.
 pub fn fold_history(document: StyledDocument, subject: &str) -> FoldedDocument {
-    classify_history(document, subject, true)
+    let mut folded = classify_history(expose_forwards(document), subject, true);
+    folded.sections = join_adjacent_folds(folded.sections);
+    folded
+}
+
+/// The same history sections for plain-text mail. Adjacent signature and
+/// quote sections remain separate so the plain reader can preserve quote
+/// levels when copying them from a shared fold.
+pub fn fold_plain_history(body: &str, subject: &str) -> FoldedDocument {
+    classify_history(crate::html::plain_context_document(body), subject, true)
 }
 
 /// Sender-authored paragraphs for search and context. Interleaved reply
@@ -199,13 +236,21 @@ pub fn authored_paragraphs(body: &str, subject: &str) -> Vec<String> {
     if crate::looks_like_html(body) {
         return authored_html_paragraphs(body, subject);
     }
+    authored_plain_paragraphs(body, subject)
+}
+
+/// Sender-authored paragraphs from a known plain MIME part.
+pub fn authored_plain_paragraphs(body: &str, subject: &str) -> Vec<String> {
     authored_document_paragraphs(crate::html::plain_context_document(body), subject)
 }
 
 /// Sender-authored paragraphs from a known HTML MIME part, which can
 /// start with an XML preamble or ordinary text.
 pub fn authored_html_paragraphs(html: &str, subject: &str) -> Vec<String> {
-    authored_document_paragraphs(crate::html::html_document(html, true), subject)
+    authored_document_paragraphs(
+        expose_forwards(crate::html::html_document(html, true)),
+        subject,
+    )
 }
 
 fn authored_document_paragraphs(document: StyledDocument, subject: &str) -> Vec<String> {
@@ -227,11 +272,38 @@ fn classify_history(document: StyledDocument, subject: &str, reader: bool) -> Fo
     let mut drop = vec![false; blocks.len()];
     let mut rest_is_quote = false;
     let mut in_signature = false;
-    // Under a forward line, or in a forward, quotes are the forwarded mail.
-    let mut forwarding = is_forward_subject(subject);
+    let mut forward_subject = is_forward_subject(subject);
+    let mut kept_forward_quote = false;
+    let mut after_forward_line = None;
+    let mut forward_body_start = None;
+    let mut forwarded_headers = Vec::new();
+    let mut forward_header_end = 0;
     for (at, block) in blocks.iter().enumerate() {
         if rest_is_quote {
             kinds.push(Some(Fold::Quote));
+            continue;
+        }
+        if at < forward_header_end {
+            kinds.push(None);
+            continue;
+        }
+        if block_text(block).as_deref().is_some_and(is_forward_line) {
+            in_signature = false;
+            forward_subject = false;
+            after_forward_line = Some(at);
+            forward_body_start = Some(at + 1);
+            kinds.push(None);
+            continue;
+        }
+        if is_original_message(block)
+            && (after_forward_line.is_some()
+                || forward_subject
+                || (at + 1 < blocks.len() && starts_outlook_history(&blocks, at + 1) == Some(true)))
+        {
+            after_forward_line.get_or_insert(at);
+            forward_subject = false;
+            forward_body_start = Some(at + 1);
+            kinds.push(None);
             continue;
         }
         let header = match header_ends[at] {
@@ -241,57 +313,85 @@ fn classify_history(document: StyledDocument, subject: &str, reader: bool) -> Fo
             }
             None => starts_outlook_history(&blocks, at),
         };
+        if (after_forward_line.is_some() || forward_subject || header == Some(true))
+            && let Some((end, summary)) = forwarded_header(&blocks, at)
+        {
+            in_signature = false;
+            forward_subject = false;
+            forward_body_start = Some(end);
+            forward_header_end = end;
+            let start = after_forward_line.take().unwrap_or(at);
+            if reader {
+                forwarded_headers.push((start..end, summary));
+            }
+            kinds.push(None);
+            continue;
+        }
         match header {
-            // The forwarded mail's own header: it ends the sender's
-            // signature and stays open, with everything under it.
-            Some(true) => {
+            // Keep unconventional forward headers intact too. Consume the
+            // forward signal here so it can't exempt a later reply header.
+            Some(forward) if forward || forward_subject || after_forward_line.is_some() => {
                 in_signature = false;
-                forwarding = true;
+                forward_subject = false;
+                after_forward_line = None;
+                forward_body_start = Some(at + 1);
                 kinds.push(None);
                 continue;
             }
-            Some(false) if forwarding => {
-                in_signature = false;
-                kinds.push(None);
-                continue;
-            }
-            Some(false) => {
+            Some(_) => {
                 rest_is_quote = true;
                 // The rule Outlook draws above the header goes with it.
                 if at > 0 && matches!(blocks[at - 1], Block::ThematicBreak) {
                     kinds[at - 1] = Some(Fold::Quote);
                 }
+                include_attribution(&blocks, &mut kinds, at);
                 kinds.push(Some(Fold::Quote));
                 continue;
             }
             None => {}
         }
+        if after_forward_line.is_some()
+            && block_text(block).is_some_and(|text| {
+                text.lines()
+                    .next()
+                    .and_then(header_field)
+                    .is_some_and(|(field, _)| field == "From")
+            })
+        {
+            after_forward_line = None;
+            forward_body_start = Some(at + 1);
+            kinds.push(None);
+            continue;
+        }
+        if !is_blank(block) {
+            after_forward_line = None;
+        }
         match block {
-            // A forward is what the sender is sending, even under their
-            // signature: it ends the signature and stays open.
-            Block::Quote { blocks: inner } if forwarding || is_forward(inner) => {
+            // Some clients wrap the forwarded body in a quote. Text above
+            // it may be part of an unparsed header. Keep the first quote
+            // open. If other body text intervenes, an attribution can
+            // identify this quote as history.
+            Block::Quote { blocks: quoted }
+                if forward_body_start.is_some_and(|start| {
+                    blocks[start..at].iter().all(is_blank)
+                        || (preceding_attribution(&blocks, at).is_none()
+                            && !starts_with_attribution(quoted))
+                }) || (forward_subject && !kept_forward_quote) =>
+            {
                 in_signature = false;
-                kinds.push(None);
-            }
-            Block::Paragraph { inlines } if is_forward_line(&inlines_text(inlines)) => {
-                in_signature = false;
-                forwarding = true;
+                forward_body_start = None;
+                kept_forward_quote = true;
                 kinds.push(None);
             }
             Block::Quote { .. } => {
                 in_signature = false;
-                // "On Monday, Ada wrote:" belongs to the quote under it.
-                if at > 0 && kinds[at - 1].is_none() && is_attribution(&blocks[at - 1]) {
-                    kinds[at - 1] = Some(Fold::Quote);
-                }
+                forward_body_start = None;
+                include_attribution(&blocks, &mut kinds, at);
                 kinds.push(Some(Fold::Quote));
             }
             Block::Paragraph { inlines } if first_line_is_rule(inlines) => {
                 in_signature = true;
                 drop[at] = inlines_text(inlines).trim() == "--";
-                kinds.push(Some(Fold::Signature));
-            }
-            Block::Paragraph { inlines } if is_mobile_signature(inlines) => {
                 kinds.push(Some(Fold::Signature));
             }
             Block::Code { text, .. } if code_starts_with_rule(text) => {
@@ -302,11 +402,12 @@ fn classify_history(document: StyledDocument, subject: &str, reader: bool) -> Fo
             _ => kinds.push(None),
         }
     }
+    mark_trailers(&blocks, &mut kinds);
     let own = |at: usize| {
         kinds[at].is_none()
             && !drop[at]
             && !is_blank(&blocks[at])
-            // A disclaimer a server adds under the quote is not an answer.
+            // Fine print below the history does not indicate an answer.
             && !matches!(blocks[at], Block::Small { .. })
     };
     // Quotes the sender answers under them stay open.
@@ -324,7 +425,15 @@ fn classify_history(document: StyledDocument, subject: &str, reader: bool) -> Fo
     }
     let mut kept = Vec::with_capacity(blocks.len());
     let mut sections: Vec<Section> = Vec::new();
-    for (((block, kind), dropped), quoted) in blocks.into_iter().zip(kinds).zip(drop).zip(quoted) {
+    let mut headers = forwarded_headers.into_iter().peekable();
+    let mut forward_end = 0;
+    for (index, (((block, kind), dropped), quoted)) in blocks
+        .into_iter()
+        .zip(kinds)
+        .zip(drop)
+        .zip(quoted)
+        .enumerate()
+    {
         if dropped {
             continue;
         }
@@ -349,20 +458,34 @@ fn classify_history(document: StyledDocument, subject: &str, reader: bool) -> Fo
             }
             (_, block) => block,
         };
+        let summary = headers
+            .next_if(|(range, _)| index == range.start)
+            .map(|(range, summary)| {
+                forward_end = range.end;
+                summary
+            });
         let at = kept.len();
         kept.push(block);
         match sections.last_mut() {
-            Some(last) if last.fold == kind && last.quoted == quoted => last.blocks.end = at + 1,
+            Some(last)
+                if last.fold == kind
+                    && last.quoted == quoted
+                    && summary.is_none()
+                    && last.forwarded_from.is_some() == (index < forward_end) =>
+            {
+                last.blocks.end = at + 1;
+            }
             _ => sections.push(Section {
                 fold: kind,
                 blocks: at..at + 1,
-                quiet: false,
+                quiet: summary.is_some(),
                 quoted,
+                forwarded_from: summary,
             }),
         }
     }
     let sections = if reader {
-        join_adjacent_folds(show_short_signatures(sections, &kept))
+        show_short_signatures(sections, &kept)
     } else {
         sections
     };
@@ -382,12 +505,15 @@ fn show_short_signatures(sections: Vec<Section>, blocks: &[Block]) -> Vec<Sectio
     let mut out: Vec<Section> = Vec::with_capacity(sections.len());
     for mut section in sections {
         if section.fold == Some(Fold::Signature) {
-            let text = StyledDocument {
-                blocks: blocks[section.blocks.clone()].to_vec(),
-            }
-            .plain_text();
+            let signature = &blocks[section.blocks.clone()];
+            let text = StyledDocument::blocks_text(signature);
             let lines = text.lines().filter(|line| !line.trim().is_empty()).count();
-            if lines <= INLINE_SIGNATURE_LINES {
+            if lines <= INLINE_SIGNATURE_LINES
+                && !signature.iter().filter_map(block_trailer).any(|kind| {
+                    matches!(kind, Trailer::Disclaimer)
+                        || (lines != 1 && matches!(kind, Trailer::MobileSignature))
+                })
+            {
                 section.fold = None;
                 section.quiet = true;
             }
@@ -396,7 +522,9 @@ fn show_short_signatures(sections: Vec<Section>, blocks: &[Block]) -> Vec<Sectio
             Some(last)
                 if last.fold == section.fold
                     && last.quiet == section.quiet
-                    && last.quoted == section.quoted =>
+                    && last.quoted == section.quoted
+                    && last.forwarded_from.is_none()
+                    && section.forwarded_from.is_none() =>
             {
                 last.blocks.end = section.blocks.end
             }
@@ -436,6 +564,43 @@ fn join_adjacent_folds(sections: Vec<Section>) -> Vec<Section> {
     out
 }
 
+/// Gmail wraps a new forward in `gmail_quote`. Apple Mail sometimes puts a
+/// cite block just below its forward line. Expose the forwarded body at the
+/// current level, leaving any nested history intact.
+fn expose_forwards(StyledDocument { blocks }: StyledDocument) -> StyledDocument {
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut after_forward_line = false;
+    let mut after_attribution = false;
+    for block in blocks {
+        match block {
+            Block::Quote { blocks }
+                if after_forward_line || (!after_attribution && begins_with_forward(&blocks)) =>
+            {
+                out.extend(blocks);
+                after_forward_line = false;
+            }
+            other => {
+                if !is_blank(&other) {
+                    let text = block_text(&other);
+                    let last = text.as_deref().and_then(|text| text.lines().last());
+                    after_forward_line = last.is_some_and(is_forward_line);
+                    after_attribution = last.is_some_and(is_attribution_line)
+                        || text.is_some_and(|text| is_attribution_line(&text));
+                }
+                out.push(other);
+            }
+        }
+    }
+    StyledDocument { blocks: out }
+}
+
+fn begins_with_forward(blocks: &[Block]) -> bool {
+    blocks
+        .first()
+        .and_then(block_text)
+        .is_some_and(|text| text.lines().next().is_some_and(is_forward_line))
+}
+
 /// Give a history line its own block when it ends or starts a paragraph of
 /// lines: an `On … wrote:` line over a quote, an Outlook `From:` header
 /// line or `-----Original Message-----`, a forward line, and a phone's
@@ -454,36 +619,57 @@ fn split_history_lines(blocks: Vec<Block>) -> Vec<Block> {
             continue;
         }
         let quote_next = matches!(blocks.peek(), Some(Block::Quote { .. }));
-        let last_text = inlines_text(lines[lines.len() - 1]);
-        let last_line_is_history = (quote_next && last_text.trim_end().ends_with("wrote:"))
-            || is_phone_signature(&last_text)
-            || is_forward_line(&last_text);
-        let cut = if last_line_is_history {
-            Some(lines.len() - 1)
-        } else {
-            lines
-                .iter()
-                .skip(1)
-                .position(|line| {
-                    let text = inlines_text(line);
-                    let text = text.trim_start();
-                    text.starts_with("-----Original Message-----")
-                        || is_quoted_from_line(text)
-                        || is_forward_line(text)
-                })
-                .map(|at| at + 1)
-        };
-        match cut {
-            Some(at) => {
-                out.push(Block::Paragraph {
-                    inlines: join_lines(&lines[..at]),
-                });
-                out.push(Block::Paragraph {
-                    inlines: join_lines(&lines[at..]),
-                });
+        let text: Vec<_> = lines.iter().map(|line| inlines_text(line)).collect();
+        let end = text.iter().rposition(|line| !line.trim().is_empty());
+        let attribution = end.filter(|_| quote_next).and_then(|end| {
+            if is_attribution_line(&text[end]) {
+                Some(end)
+            } else if end > 0 && is_attribution_line(&text[end - 1..=end].join(" ")) {
+                Some(end - 1)
+            } else {
+                None
             }
-            None => out.push(Block::Paragraph { inlines }),
+        });
+        let mut start = 0;
+        let mut active_field = None;
+        for (at, line) in text.iter().enumerate() {
+            let forward_line = is_forward_line(line);
+            let original_message = line.trim() == "-----Original Message-----";
+            let field = header_field(line).map(|(key, _)| key);
+            let from = field == Some("From")
+                && (is_quoted_from_line(line)
+                    || at == 0
+                    || is_forward_line(&text[at - 1])
+                    || text[at - 1].trim() == "-----Original Message-----"
+                    || text.get(at + 1).is_some_and(|next| {
+                        continues_header("From", line, next) && names_an_address(next)
+                    }));
+            let header_body = active_field
+                .is_some_and(|key| field.is_none() && !continues_header(key, &text[at - 1], line));
+            if at > start
+                && (forward_line
+                    || original_message
+                    || from
+                    || header_body
+                    || attribution == Some(at)
+                    || (end == Some(at) && is_phone_signature(line))
+                    || is_forward_line(&text[at - 1])
+                    || text[at - 1].trim() == "-----Original Message-----")
+            {
+                out.push(Block::Paragraph {
+                    inlines: join_lines(&lines[start..at]),
+                });
+                start = at;
+            }
+            active_field = if from || (active_field.is_some() && !header_body) {
+                field.or(active_field)
+            } else {
+                None
+            };
         }
+        out.push(Block::Paragraph {
+            inlines: join_lines(&lines[start..]),
+        });
     }
     out
 }
@@ -626,55 +812,257 @@ fn code_starts_with_rule(text: &str) -> bool {
 
 /// "Sent from my iPhone", "Get Outlook for Android" and the like, which
 /// phones and apps add under a message.
-fn is_mobile_signature(inlines: &[Inline]) -> bool {
-    is_phone_signature(&inlines_text(inlines))
-}
-
 pub fn is_phone_signature(text: &str) -> bool {
     let text = text.trim();
     text.len() < 60
         && !text.contains('\n')
-        && ["Get Outlook for ", "Sent from my ", "Sent from Mail for "]
-            .iter()
-            .any(|start| text.starts_with(start))
+        && [
+            "Get Outlook for ",
+            "Sent from my ",
+            "Sent from Mail for ",
+            "Sent from Yahoo Mail for ",
+        ]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
 }
 
-/// Outlook's header over the earlier message, written as text: the older
-/// `-----Original Message-----` line, or a `From:` line that names an
-/// address followed by `Sent:` or `Date:` and `Subject:`, in this block or
-/// the few after it. `Some(true)` when the header is a forward's
-/// (`Subject: FW: …`), which stays open. A sender's own `From:` /
-/// `Subject:` lines (a template, a ticket) name no address, and a header
-/// with nothing under it quotes nothing; neither is a header.
-fn starts_outlook_history(blocks: &[Block], at: usize) -> Option<bool> {
-    let first = block_text(&blocks[at])?;
-    let first = first.trim_start();
-    if let Some(rest) = first.strip_prefix("-----Original Message-----") {
-        return (!rest.trim().is_empty() || content_after(&blocks[at + 1..])).then_some(false);
+enum Trailer {
+    Disclaimer,
+    MobileSignature,
+    ContactSignature,
+}
+
+fn trailer(text: &str) -> Option<Trailer> {
+    if is_disclaimer_text(text) {
+        Some(Trailer::Disclaimer)
+    } else if is_phone_signature(text) {
+        Some(Trailer::MobileSignature)
+    } else if is_contact_signature(text) {
+        Some(Trailer::ContactSignature)
+    } else {
+        None
     }
-    if !first.lines().next().is_some_and(is_quoted_from_line) {
-        return None;
-    }
-    let mut sent = false;
-    for (offset, block) in blocks[at..].iter().take(5).enumerate() {
-        let text = block_text(block)?;
-        let lines: Vec<&str> = text.lines().collect();
-        for (index, line) in lines.iter().enumerate() {
-            let line = line.trim_start();
-            sent |= line.starts_with("Sent:") || line.starts_with("Date:");
-            if let Some(subject) = line.strip_prefix("Subject:") {
-                if !sent {
-                    continue;
-                }
-                let below = lines[index + 1..]
-                    .iter()
-                    .any(|line| !line.trim().is_empty());
-                return (below || content_after(&blocks[at + offset + 1..]))
-                    .then(|| is_forward_subject(subject));
-            }
+}
+
+fn block_trailer(block: &Block) -> Option<Trailer> {
+    match block {
+        Block::Small { blocks } => {
+            is_disclaimer_text(&StyledDocument::blocks_text(blocks)).then_some(Trailer::Disclaimer)
         }
+        _ => block_text(block).as_deref().and_then(trailer),
     }
-    None
+}
+
+/// Only authored text can answer a `>` line. Use the raw inlines for the
+/// signature rule so that its trailing space is preserved.
+pub(crate) fn is_inline_reply(inlines: &[Inline]) -> bool {
+    if first_line_is_rule(inlines) {
+        return false;
+    }
+    let text = inlines_text(inlines);
+    let first = text.lines().next().unwrap_or_default().trim();
+    !first.is_empty()
+        && !is_phone_signature(first)
+        && !is_attribution_line(first)
+        && !is_attribution_line(&text)
+        // A probable contact signature is weak evidence of an answer,
+        // even if folding it would require a following disclaimer.
+        && trailer(&text).is_none()
+}
+
+/// Recognize a contiguous trailer, possibly separated from the message by
+/// its quoted history. A similar sentence followed by body text stays open.
+fn mark_trailers(blocks: &[Block], kinds: &mut [Option<Fold>]) {
+    let mut disclaimer_underneath = false;
+    for (block, kind) in blocks.iter().zip(kinds).rev() {
+        if kind.is_some() || is_blank(block) {
+            continue;
+        }
+        match block_trailer(block) {
+            Some(Trailer::Disclaimer) => disclaimer_underneath = true,
+            Some(Trailer::MobileSignature) => {}
+            Some(Trailer::ContactSignature) if disclaimer_underneath => {}
+            _ if matches!(block, Block::Small { .. }) => continue,
+            _ => break,
+        }
+        *kind = Some(Fold::Signature);
+    }
+}
+
+/// Some senders drop the space from the signature delimiter. Only treat
+/// it as a signature when a disclaimer and contact details corroborate it.
+fn is_contact_signature(text: &str) -> bool {
+    let mut lines = text.lines();
+    lines.next().is_some_and(|line| line.trim() == "--")
+        && (2..=6).contains(&lines.clone().count())
+        && lines.any(|line| {
+            let line = line.trim();
+            names_an_address(line) || line.starts_with("https://") || line.starts_with("http://")
+        })
+}
+
+fn is_disclaimer_text(text: &str) -> bool {
+    let text = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let common = [
+        "this email and any attachments are confidential",
+        "this e-mail and any attachments are confidential",
+        "this message and any attachments are confidential",
+        "this email may contain confidential or privileged information",
+        "this email contains confidential and privileged information",
+        "this email is intended solely for the named recipient",
+        "this message is intended solely for the named recipient",
+        "this message is intended only for the use of the individual",
+        "they are intended solely for the named",
+        "do not copy, distribute or rely on the contents",
+        "please delete the message and any copies",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix));
+    let mistaken_recipient = [
+        "if you received this message in error",
+        "if you have received this email in error",
+        "if you are not the intended recipient",
+        "confidentiality notice:",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+        && [
+            "notify the sender",
+            "delete this message",
+            "delete this email",
+            "do not disclose",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase));
+    let printing_notice = matches!(
+        text.trim_end_matches('.'),
+        "please consider the environment before printing"
+            | "please consider the environment before printing this email"
+            | "please consider the environment before printing this message"
+    );
+    common || mistaken_recipient || printing_notice
+}
+
+fn is_original_message(block: &Block) -> bool {
+    block_text(block).is_some_and(|text| text.trim() == "-----Original Message-----")
+}
+
+fn header_field(line: &str) -> Option<(&'static str, &str)> {
+    let (field, value) = line.trim().split_once(':')?;
+    let field = ["From", "Date", "Sent", "To", "Cc", "Bcc", "Subject"]
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(field))?;
+    Some((field, value.trim()))
+}
+
+fn continues_header(field: &str, previous: &str, line: &str) -> bool {
+    let value = line.trim();
+    !value.is_empty()
+        && !value.starts_with('>')
+        && (line.starts_with(char::is_whitespace)
+            // Gmail also hard-wraps address lists, sometimes inside <…>.
+            || (matches!(field, "From" | "To" | "Cc" | "Bcc")
+                && (previous.trim_end().ends_with([',', '<'])
+                    || (field == "From" && value.starts_with('<') && value.ends_with('>')))
+                && names_an_address(line)))
+}
+
+fn header_fields(text: &str) -> Option<Vec<(&'static str, String)>> {
+    let mut fields: Vec<(&str, String)> = Vec::new();
+    let mut previous = "";
+    for line in text.trim().lines() {
+        if let Some((key, value)) = header_field(line) {
+            fields.push((key, value.to_owned()));
+        } else {
+            let (key, value) = fields.last_mut()?;
+            if !continues_header(key, previous, line) {
+                return None;
+            }
+            if !value.is_empty() && !value.ends_with('<') {
+                value.push(' ');
+            }
+            value.push_str(line.trim());
+        }
+        previous = line;
+    }
+    Some(fields)
+}
+
+struct MailHeader {
+    end: usize,
+    from: String,
+    date: String,
+    subject: Option<String>,
+}
+
+/// Read just the header fields. A block with other text stays part of the
+/// body, as does a second occurrence of a field.
+fn mail_header(blocks: &[Block], start: usize) -> Option<MailHeader> {
+    let mut seen = Vec::new();
+    let mut from = None;
+    let mut date = None;
+    let mut subject = None;
+    let mut end = start;
+    for block in blocks[start..].iter().take(7) {
+        let Some(text) = block_text(block) else { break };
+        let Some(fields) = header_fields(&text) else {
+            break;
+        };
+        if fields.is_empty() || (end == start && fields[0].0 != "From") {
+            break;
+        }
+        if fields.iter().any(|(field, _)| seen.contains(field)) {
+            break;
+        }
+        for (field, value) in fields {
+            match field {
+                "From" => from = Some(value),
+                "Date" | "Sent" => date = Some(value),
+                "Subject" => subject = Some(value),
+                _ => {}
+            }
+            seen.push(field);
+        }
+        end += 1;
+    }
+    Some(MailHeader {
+        from: from.filter(|from| !from.is_empty())?,
+        date: date.filter(|date| !date.is_empty())?,
+        subject,
+        end,
+    })
+    .filter(|header| content_after(&blocks[header.end..]))
+}
+
+fn forwarded_header(blocks: &[Block], start: usize) -> Option<(usize, String)> {
+    let MailHeader {
+        end, from, date, ..
+    } = mail_header(blocks, start)?;
+    let name = from
+        .split_once('<')
+        .or_else(|| from.split_once("[mailto:"))
+        .map_or(from.as_str(), |(name, _)| name.trim().trim_matches('"'));
+    let name = if name.is_empty() {
+        from.trim_matches(|ch| ch == '<' || ch == '>')
+    } else {
+        name
+    };
+    Some((end, format!("Forwarded from {name} · {date}")))
+}
+
+/// Outlook starts its plain reply history with a separator or a complete
+/// header with an address. A header with no body beneath it stays visible.
+fn starts_outlook_history(blocks: &[Block], at: usize) -> Option<bool> {
+    if is_original_message(&blocks[at]) {
+        return content_after(&blocks[at + 1..]).then_some(false);
+    }
+    let MailHeader { from, subject, .. } = mail_header(blocks, at)?;
+    let subject = subject?;
+    names_an_address(&from).then(|| is_forward_subject(&subject))
 }
 
 /// A `From:` line of a quoted header: it names an address, as every
@@ -717,37 +1105,117 @@ pub fn is_forward_subject(subject: &str) -> bool {
 /// An Outlook `#divRplyFwdMsg` header over a forward.
 fn is_forward_header(blocks: &[Block]) -> bool {
     blocks.iter().filter_map(block_text).any(|text| {
-        text.lines().any(|line| {
-            line.trim_start()
-                .strip_prefix("Subject:")
-                .is_some_and(is_forward_subject)
-        })
+        header_fields(&text).map_or_else(
+            || {
+                text.lines().any(|line| {
+                    header_field(line)
+                        .is_some_and(|(key, value)| key == "Subject" && is_forward_subject(value))
+                })
+            },
+            |fields| {
+                fields
+                    .iter()
+                    .any(|(key, value)| *key == "Subject" && is_forward_subject(value))
+            },
+        )
     })
 }
 
 /// Gmail's `---------- Forwarded message ---------` and Apple Mail's
 /// `Begin forwarded message:`, written as a paragraph of their own.
 pub fn is_forward_line(text: &str) -> bool {
-    let text = text.trim_start();
-    (text.starts_with('-') && text.contains("Forwarded message"))
-        || text.starts_with("Begin forwarded message")
-}
-
-/// "On Mon, 5 Jan 2026 at 09:00, Ada <ada@example.test> wrote:"
-fn is_attribution(block: &Block) -> bool {
-    let Some(text) = block_text(block) else {
-        return false;
-    };
     let text = text.trim();
-    text.len() < 400 && text.ends_with("wrote:")
+    (text.starts_with('-')
+        && text.ends_with('-')
+        && text
+            .trim_matches('-')
+            .trim()
+            .eq_ignore_ascii_case("Forwarded message"))
+        || ["Begin forwarded message:", "Forwarded message:"]
+            .iter()
+            .any(|line| text.eq_ignore_ascii_case(line))
 }
 
-fn is_forward(blocks: &[Block]) -> bool {
-    let Some(text) = blocks.first().and_then(block_text) else {
+/// The attribution immediately above its quote, including hard-wrapped
+/// client headers and a blank line between the header and the quote.
+fn include_attribution(blocks: &[Block], kinds: &mut [Option<Fold>], at: usize) {
+    if let Some(previous) = preceding_attribution(blocks, at)
+        && matches!(kinds[previous], None | Some(Fold::Signature))
+    {
+        kinds[previous..at].fill(Some(Fold::Quote));
+    }
+}
+
+fn preceding_attribution(blocks: &[Block], at: usize) -> Option<usize> {
+    let previous = (0..at).rev().find(|&at| !is_blank(&blocks[at]))?;
+    block_text(&blocks[previous])
+        .is_some_and(|text| is_attribution_line(&text))
+        .then_some(previous)
+}
+
+fn starts_with_attribution(blocks: &[Block]) -> bool {
+    blocks
+        .iter()
+        .find(|block| !is_blank(block))
+        .and_then(block_text)
+        .is_some_and(|text| {
+            is_attribution_line(&text) || text.lines().next().is_some_and(is_attribution_line)
+        })
+}
+
+/// Common Gmail and Apple Mail attributions, including localized headers.
+pub(crate) fn is_attribution_line(text: &str) -> bool {
+    let text = text.trim();
+    if text.len() >= 400 || text.lines().count() > 2 {
+        return false;
+    }
+    let Some(text) = text.strip_suffix(':').map(str::trim_end) else {
         return false;
     };
-    let text = text.trim_start();
-    text.contains("Forwarded message") || text.starts_with("Begin forwarded message")
+    english_attribution(text)
+        || (text.starts_with("Le ") && text.ends_with(" a écrit"))
+        || (text.starts_with("El ") && text.ends_with(" escribió"))
+        || (text.starts_with("Em ") && text.ends_with(" escreveu"))
+        || (text.starts_with("Am ") && (text.ends_with(" schrieb") || text.contains(" schrieb ")))
+        || (text.starts_with("Op ") && (text.ends_with(" schreef") || text.contains(" schreef ")))
+}
+
+fn english_attribution(text: &str) -> bool {
+    let Some(text) = text
+        .strip_prefix("On ")
+        .and_then(|text| text.strip_suffix(" wrote"))
+    else {
+        return false;
+    };
+    if names_an_address(text) {
+        return true;
+    }
+    let Some((date, writer)) = text.rsplit_once(',') else {
+        return false;
+    };
+    if matches!(writer.trim(), "" | "I" | "we" | "We") {
+        return false;
+    }
+    let day = date.split([',', ' ']).next().unwrap_or_default();
+    date.contains(|ch: char| ch.is_ascii_digit())
+        || [
+            "Mon",
+            "Monday",
+            "Tue",
+            "Tuesday",
+            "Wed",
+            "Wednesday",
+            "Thu",
+            "Thursday",
+            "Fri",
+            "Friday",
+            "Sat",
+            "Saturday",
+            "Sun",
+            "Sunday",
+        ]
+        .iter()
+        .any(|name| day.eq_ignore_ascii_case(name))
 }
 
 fn is_blank(block: &Block) -> bool {
@@ -1150,8 +1618,16 @@ mod tests {
             let sections = texts(&doc);
             assert_eq!(sections[0], (None, "See below.".into()), "{subject}");
             assert_eq!(sections[1].0, Some(Fold::Signature), "{subject}");
-            assert_eq!(sections[2].0, None, "{subject}: {sections:?}");
-            assert!(sections[2].1.ends_with("The plan."), "{subject}");
+            assert_eq!(
+                sections.last(),
+                Some(&(None, "The plan.".into())),
+                "{subject}"
+            );
+            assert_eq!(
+                doc.sections[2].forwarded_from.as_deref(),
+                Some("Forwarded from Ada · Monday"),
+                "{subject}"
+            );
         }
         // The same as a reply folds the earlier mail.
         let doc = fold_history(html_to_document(html), "RE: Plans");
@@ -1164,6 +1640,465 @@ mod tests {
             "<div>FYI</div><div>Begin forwarded message:</div><blockquote type=\"cite\"><div><b>From: </b>Ada</div><p>The plan.</p></blockquote>",
         );
         assert!(!doc.has_folds(), "{:?}", texts(&doc));
+
+        let doc = fold_plain_history(
+            "> Should I send this on?\n\nFrom: Ada <ada@example.test>\nSent: Monday\nTo: Jo\nSubject: Plans\n\nThe plan.",
+            "FW: Plans",
+        );
+        assert!(!doc.has_folds(), "{:?}", texts(&doc));
+        assert!(
+            doc.sections
+                .iter()
+                .any(|section| section.forwarded_from.is_some())
+        );
+        assert_eq!(texts(&doc).last(), Some(&(None, "The plan.".into())));
+    }
+
+    #[test]
+    fn plain_client_attributions_fold_with_their_history() {
+        for attribution in [
+            "On Tue, Nov 24, 2026 at 2:40 PM Ada <ada@example.test> wrote:",
+            "On Nov 24, 2026, at 14:40, Ada wrote:",
+            "On Tuesday, November 24, 2026, Ada wrote:",
+            "On 24 Nov 2026 at 14:40 Ada <\nada@example.test> wrote:",
+            "Le 24 nov. 2026 à 14:40, Ada a écrit :",
+            "Am 24.11.2026 um 14:40 schrieb Ada:",
+        ] {
+            let body = format!("Sounds good.\n{attribution}\n\n> Lunch?");
+            let doc = fold_plain_history(&body, "Re: Lunch");
+            assert_eq!(
+                texts(&doc),
+                [
+                    (None, "Sounds good.".into()),
+                    (Some(Fold::Quote), format!("{attribution}\nLunch?")),
+                ],
+            );
+        }
+
+        let doc = fold_plain_history(
+            "Sounds good.\n\n-- \nAda\n\nOn Monday, Jo wrote:\n> Lunch?",
+            "Re: Lunch",
+        );
+        assert_eq!(
+            texts(&doc),
+            [
+                (None, "Sounds good.".into()),
+                (None, "Ada".into()),
+                (Some(Fold::Quote), "On Monday, Jo wrote:\nLunch?".into()),
+            ],
+        );
+        assert!(doc.sections[1].quiet);
+
+        let doc = fold_plain_history(
+            "Thanks for the note.\n\nOn second thought, I wrote:\n\n> the date was wrong",
+            "Re: Lunch",
+        );
+        assert_eq!(
+            texts(&doc)[0],
+            (
+                None,
+                "Thanks for the note.\nOn second thought, I wrote:".into()
+            )
+        );
+        assert_eq!(
+            texts(&doc)[1],
+            (Some(Fold::Quote), "the date was wrong".into())
+        );
+    }
+
+    #[test]
+    fn plain_inline_answers_keep_the_questions_in_place() {
+        let doc = fold_plain_history(
+            "Two answers.\n\n> Keep the room?\n\nYes.\n\n> Who meets the driver?\n\nI'll meet them.\n\nOn Monday, Ada wrote:\n> Previous message.",
+            "Re: Plans",
+        );
+        assert_eq!(
+            doc.sections
+                .iter()
+                .map(|section| (section.fold, section.quoted))
+                .collect::<Vec<_>>(),
+            [
+                (None, false),
+                (None, true),
+                (None, false),
+                (None, true),
+                (None, false),
+                (Some(Fold::Quote), false),
+            ]
+        );
+        assert_eq!(texts(&doc)[5].1, "On Monday, Ada wrote:\nPrevious message.");
+    }
+
+    #[test]
+    fn html_inline_answers_keep_single_line_questions() {
+        let doc = folded(
+            "<div>&gt; Keep the room?</div><div>Yes.</div><div>&gt; Who meets the driver?</div><div>I'll meet them.</div><div>On Monday, Ada wrote:</div><div>&gt; Earlier mail.</div>",
+        );
+        assert_eq!(
+            doc.sections
+                .iter()
+                .map(|section| (section.fold, section.quoted))
+                .collect::<Vec<_>>(),
+            [
+                (None, true),
+                (None, false),
+                (None, true),
+                (None, false),
+                (Some(Fold::Quote), false)
+            ],
+        );
+
+        let doc = folded(
+            "<div>&gt; Keep the room?</div><div>Yes.</div><div>&gt; Who drives?</div><div>I will.</div><div>&gt; Gate code is 4412</div>",
+        );
+        assert!(!doc.has_folds());
+        assert_eq!(
+            texts(&doc).last(),
+            Some(&(None, "I will.\n> Gate code is 4412".into()))
+        );
+    }
+
+    #[test]
+    fn html_inline_answers_can_follow_blank_lines() {
+        for (blank, leading_blank) in [
+            ("<div><br></div>", ""),
+            ("<p>&nbsp;</p>", ""),
+            ("", "&nbsp;<br>"),
+        ] {
+            let doc = folded(&format!(
+                "<div>&gt; Is Thursday still free?</div>{blank}<p>{leading_blank}Yes.</p>\
+                 <div>&gt; Who can unlock the room?</div>{blank}<p>{leading_blank}I'll bring the key.</p>\
+                 <p>On Monday, Ada wrote:</p><blockquote>We should book a room.</blockquote>"
+            ));
+            let questions: Vec<_> = doc
+                .sections
+                .iter()
+                .filter(|section| section.quoted && section.fold.is_none())
+                .map(|section| StyledDocument::blocks_text(doc.blocks(section)))
+                .collect();
+            assert_eq!(
+                questions,
+                ["Is Thursday still free?", "Who can unlock the room?"],
+                "{blank}{leading_blank}: {:?}",
+                texts(&doc)
+            );
+            assert_eq!(doc.sections.last().unwrap().fold, Some(Fold::Quote));
+        }
+    }
+
+    #[test]
+    fn html_trailers_do_not_count_as_inline_answers() {
+        for separator in ["<br>", "</p><p>"] {
+            for trailer in [
+                "Sent from my iPhone",
+                "-- <br>Ada<br>Harbor Field Office",
+                "This email and any attachments are confidential.<br>Please delete this email if it reached you in error.",
+            ] {
+                let body = format!(
+                    "<p>&gt; Is Thursday still free?{separator}Yes.{separator}&gt; Could we start at nine?{separator}{trailer}</p>"
+                );
+                let doc = folded(&body);
+                let sections = texts(&doc);
+                assert!(
+                    sections.iter().any(|(fold, text)| {
+                        fold.is_none()
+                            && text.contains("Is Thursday still free?")
+                            && text.contains("Yes.")
+                            && text.contains("> Could we start at nine?")
+                    }),
+                    "{body}: {sections:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn html_contact_signature_does_not_count_as_an_inline_answer() {
+        let doc = folded(concat!(
+            "<p>&gt; Is Thursday still free?</p><p>Yes.</p>",
+            "<p>&gt; Could we start at nine?</p>",
+            "<p>--<br>Ada Lovelace<br>ada@harbor.test</p>",
+            "<p>This email and any attachments are confidential.</p>",
+        ));
+        assert_eq!(
+            texts(&doc),
+            [
+                (None, "> Is Thursday still free?\nYes.\n> Could we start at nine?".into()),
+                (Some(Fold::Signature), "--\nAda Lovelace\nada@harbor.test\nThis email and any attachments are confidential.".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn quotes_and_confidential_prose_in_the_middle_stay_open() {
+        let source = "Here are the categories.\n\n> Confidential\n\nThis email is confidential.\n\nI'll send more details tomorrow.";
+        let doc = fold_plain_history(source, "Categories");
+        assert!(!doc.has_folds());
+        assert!(
+            doc.document
+                .plain_text()
+                .contains("This email is confidential.")
+        );
+        for last in [
+            "If you received this message in error, I think the list is wrong; tell me and I'll fix it.",
+            "This email is intended solely for the board; please don't forward it yet.",
+        ] {
+            let doc = fold_plain_history(&format!("Here is the draft.\n\n{last}"), "Draft");
+            assert!(!doc.has_folds());
+            assert!(doc.document.plain_text().ends_with(last));
+        }
+        let doc = folded(
+            "<p>Thanks, see you then.</p><blockquote>See you Thursday?</blockquote><p style='font-size:10px'>Acme Ltd is registered in England, no. 12345.</p>",
+        );
+        assert_eq!(doc.sections[1].fold, Some(Fold::Quote));
+        assert!(doc.document.plain_text().ends_with("no. 12345."));
+    }
+
+    #[test]
+    fn plain_paragraphs_keep_indentation_when_history_is_split_off() {
+        let authored = "Please run this:\n\n    cargo test\n    cargo fmt";
+        let doc = fold_plain_history(
+            &format!("{authored}\n\n> Use the old command."),
+            "Re: Tests",
+        );
+        assert!(doc.has_folds());
+        assert_eq!(doc.plain_section_text(&doc.sections[0]), authored);
+    }
+
+    #[test]
+    fn a_forward_in_a_reply_keeps_the_new_body_and_folds_its_history() {
+        let doc = fold_plain_history(
+            "Forwarding the quote.\n\n---------- Forwarded message ---------\nFrom: Vela Tarn <orders@example.test>\nDate: Nov 24, 2026, 2:40 PM\nSubject: Lunch\nTo: Tessa\n\nLunch for 28 is $840.\n\nOn Monday, Tessa wrote:\n> Could you send a quote?",
+            "Re: Offsite",
+        );
+        assert_eq!(
+            doc.sections[1].forwarded_from.as_deref(),
+            Some("Forwarded from Vela Tarn · Nov 24, 2026, 2:40 PM")
+        );
+        let sections = texts(&doc);
+        assert!(
+            sections[1]
+                .1
+                .starts_with("---------- Forwarded message ---------")
+        );
+        assert_eq!(sections[2], (None, "Lunch for 28 is $840.".into()));
+        assert_eq!(
+            sections[3],
+            (
+                Some(Fold::Quote),
+                "On Monday, Tessa wrote:\nCould you send a quote?".into()
+            )
+        );
+    }
+
+    #[test]
+    fn wrapped_forward_headers_keep_the_quoted_body_open() {
+        let doc = fold_plain_history(
+            "Forwarding the quote.\n\n---------- Forwarded message ---------\nFrom: Vela Tarn <\norders@example.test>\nDate: Nov 24, 2026,\n 2:40 PM\nSubject: Lunch quote for\n the offsite\nTo: Tessa\n\n> Lunch for 28 is $840.\n\nOn Monday, Tessa wrote:\n> Could you send a quote?",
+            "Re: Offsite",
+        );
+        let sections = texts(&doc);
+        assert_eq!(
+            doc.sections[1].forwarded_from.as_deref(),
+            Some("Forwarded from Vela Tarn · Nov 24, 2026, 2:40 PM"),
+            "{sections:?}"
+        );
+        assert!(
+            sections[1]
+                .1
+                .contains("Subject: Lunch quote for\n the offsite")
+        );
+        assert_eq!(sections[2], (None, "Lunch for 28 is $840.".into()));
+        assert_eq!(sections[3].0, Some(Fold::Quote));
+
+        let html = folded(concat!(
+            "<p>Forwarding the quote.</p><div id='divRplyFwdMsg'>",
+            "<b>From:</b> Vela Tarn<br>&lt;orders@example.test&gt;<br>",
+            "<b>Sent:</b> Nov 24, 2026,<br>&nbsp;2:40 PM<br>",
+            "<b>Subject:</b><br>&nbsp;FW: Lunch quote for the offsite<br><b>To:</b> Tessa</div>",
+            "<blockquote>Lunch for 28 is $840.</blockquote>",
+            "<p>On Monday, Tessa wrote:</p><blockquote>Could you send a quote?</blockquote>",
+        ));
+        let sections = texts(&html);
+        assert_eq!(
+            html.sections[1].forwarded_from.as_deref(),
+            Some("Forwarded from Vela Tarn · Nov 24, 2026, 2:40 PM"),
+            "{sections:?}"
+        );
+        assert_eq!(sections[2], (None, "Lunch for 28 is $840.".into()));
+        assert_eq!(sections[3].0, Some(Fold::Quote));
+    }
+
+    #[test]
+    fn a_malformed_forward_header_leaves_the_body_visible() {
+        let doc = fold_plain_history(
+            "Begin forwarded message:\nFrom: Ada Lovelace\nSent via Harbor's mail relay\nSubject: Lunch\n\n> Lunch is booked.\n\nOn Monday, Jo wrote:\n> What's the plan?",
+            "Re: Lunch",
+        );
+        let sections = texts(&doc);
+        assert!(sections[0].1.contains("Sent via Harbor's mail relay"));
+        assert!(sections[0].1.ends_with("Lunch is booked."), "{sections:?}");
+        assert_eq!(sections[0].0, None);
+        assert_eq!(
+            sections[1],
+            (
+                Some(Fold::Quote),
+                "On Monday, Jo wrote:\nWhat's the plan?".into()
+            )
+        );
+    }
+
+    #[test]
+    fn gmail_and_apple_forward_wrappers_keep_body_open_and_fold_nested_history() {
+        for forward in [
+            r#"<div class="gmail_quote"><div>---------- Forwarded message ---------<br>From: Ada &lt;ada@example.test&gt;<br>Date: 5 Jan 2026<br>Subject: Plans<br>To: Jo</div><p>Thursday works for me.</p><div class="gmail_quote"><div>On Monday, Jo wrote:</div><blockquote>Does Thursday work?</blockquote></div></div>"#,
+            r#"<p>Begin forwarded message:</p><blockquote type="cite"><p>From: Ada<br>Date: 5 Jan 2026<br>Subject: Plans<br>To: Jo</p><p>Thursday works for me.</p><div>On Monday, Jo wrote:</div><blockquote type="cite">Does Thursday work?</blockquote></blockquote>"#,
+        ] {
+            let doc = folded(forward);
+            let sections = texts(&doc);
+            assert_eq!(
+                doc.sections[0].forwarded_from.as_deref(),
+                Some("Forwarded from Ada · 5 Jan 2026"),
+                "{sections:?}"
+            );
+            assert_eq!(sections[1], (None, "Thursday works for me.".into()));
+            assert_eq!(
+                sections[2],
+                (
+                    Some(Fold::Quote),
+                    "On Monday, Jo wrote:\nDoes Thursday work?".into()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn outlook_original_message_after_a_forward_line_stays_open() {
+        let doc = fold_plain_history(
+            "Begin forwarded message:\n\n-----Original Message-----\nFrom: Ada <ada@example.test>\nSent: Monday 9:00 AM\nTo: Jo\nSubject: Plans\n\nThe plan.",
+            "Re: Plans",
+        );
+        assert!(!doc.has_folds());
+        assert_eq!(
+            doc.sections[0].forwarded_from.as_deref(),
+            Some("Forwarded from Ada · Monday 9:00 AM")
+        );
+        assert_eq!(texts(&doc)[1], (None, "The plan.".into()));
+
+        for recipients in [
+            "Jo <jo@example.test>,\n Cy <cy@example.test>",
+            "Jo <jo@example.test>,\nCy <cy@example.test>",
+            "Jo <jo@example.test>, Cy Example <\ncy@example.test>",
+        ] {
+            let wrapped = fold_plain_history(
+                &format!(
+                    "Begin forwarded message:\nFrom: Ada\nDate: Monday\nSubject: Plans\nTo: {recipients}\n\nThe plan."
+                ),
+                "Re: Plans",
+            );
+            assert!(wrapped.sections[0].forwarded_from.is_some());
+            assert!(
+                wrapped
+                    .plain_section_text(&wrapped.sections[0])
+                    .contains("cy@example.test")
+            );
+            assert_eq!(texts(&wrapped)[1], (None, "The plan.".into()));
+        }
+    }
+
+    #[test]
+    fn an_incomplete_forward_keeps_its_header_and_body_open() {
+        let doc = fold_plain_history(
+            "---------- Forwarded message ---------\nFrom: Ada\n\n> The plan.",
+            "Re: Plans",
+        );
+        assert!(!doc.has_folds());
+        assert!(
+            doc.sections
+                .iter()
+                .all(|section| section.forwarded_from.is_none())
+        );
+        assert!(doc.document.plain_text().contains("From: Ada\nThe plan."));
+    }
+
+    #[test]
+    fn an_old_forward_inside_reply_history_stays_folded() {
+        let plain = fold_plain_history(
+            "The new price is $840.\n\n> ---------- Forwarded message ---------\n> From: Ada\n> Date: 5 Jan 2026\n> Subject: Plans\n>\n> The old price was $890.",
+            "Re: Quote",
+        );
+        let html = folded(
+            "<p>The new price is $840.</p><p>On Monday, Jo wrote:</p><blockquote><p>Begin forwarded message:</p><p>From: Ada<br>Date: 5 Jan 2026<br>Subject: Plans</p><p>The old price was $890.</p></blockquote>",
+        );
+        for doc in [plain, html] {
+            assert_eq!(doc.sections.len(), 2, "{:?}", texts(&doc));
+            assert_eq!(doc.sections[1].fold, Some(Fold::Quote));
+            assert!(texts(&doc)[1].1.ends_with("The old price was $890."));
+        }
+    }
+
+    #[test]
+    fn mobile_footers_stay_quiet_alone_and_join_a_signature() {
+        for footer in [
+            "Sent from my iPhone",
+            "Get Outlook for iOS",
+            "Get Outlook for Android",
+            "Sent from my Galaxy",
+            "Sent from Mail for Windows",
+        ] {
+            let body = format!("East gate.\n\n{footer}\n\nOn Tuesday, Ada wrote:\n> West gate?");
+            let doc = fold_plain_history(&body, "Re: Pickup");
+            assert_eq!(texts(&doc)[1], (None, footer.into()));
+            assert!(doc.sections[1].quiet);
+            assert_eq!(doc.sections[2].fold, Some(Fold::Quote));
+
+            let body = format!("East gate.\n\n-- \nJo\n\n{footer}");
+            let doc = fold_plain_history(&body, "Re: Pickup");
+            assert_eq!(
+                texts(&doc)[1],
+                (Some(Fold::Signature), format!("Jo\n{footer}"))
+            );
+
+            let body =
+                format!("Please remove this from the template:\n\n{footer}\n\nThe logo can stay.");
+            let doc = fold_plain_history(&body, "Re: Template");
+            assert_eq!(doc.sections.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_corporate_disclaimer_joins_the_signature_before_an_outlook_chain() {
+        let footer = "This email and any attachments are confidential.\nThey are intended solely for the named recipients.\nIf you received this message in error, please notify the sender.";
+        let chain = "From: Ada <ada@example.test>\nSent: Monday\nTo: Jo\nSubject: Re: Plans\n\nEarlier mail.\n\nFrom: Jo <jo@example.test>\nSent: Sunday\nTo: Ada\nSubject: Plans\n\nOriginal mail.";
+        let body = format!("The room is booked.\n\n-- \nJo\n\n{footer}\n\n{chain}");
+        let doc = fold_plain_history(&body, "Re: Plans");
+        assert_eq!(
+            texts(&doc),
+            [
+                (None, "The room is booked.".into()),
+                (Some(Fold::Signature), format!("Jo\n{footer}")),
+                (Some(Fold::Quote), chain.replace("\n\n", "\n")),
+            ],
+        );
+        let doc = folded(
+            "<p>The room is booked.</p><p>This email contains confidential and privileged information.<br>If you received this message in error, please notify the sender.</p><p>Please consider the environment before printing.</p>",
+        );
+        assert_eq!(doc.sections[1].fold, Some(Fold::Signature));
+        assert_eq!(doc.sections.len(), 2);
+    }
+
+    #[test]
+    fn a_bare_signature_delimiter_needs_contact_details_and_a_disclaimer() {
+        let text = "The room is booked.\n\n--\nJo Trent\nBookings Coordinator\nhttps://example.test\n\nThis email and any attachments are confidential.";
+        let doc = fold_plain_history(text, "Plans");
+        let sections = texts(&doc);
+        assert_eq!(sections.len(), 2, "{sections:?}");
+        assert_eq!(sections[0], (None, "The room is booked.".into()));
+        assert_eq!(sections[1].0, Some(Fold::Signature));
+        assert!(sections[1].1.contains("Jo Trent"));
+        assert!(sections[1].1.ends_with("attachments are confidential."));
+        let no_disclaimer = text.split_once("\n\nThis email").unwrap().0;
+        assert!(!fold_plain_history(no_disclaimer, "Plans").has_folds());
     }
 
     #[test]

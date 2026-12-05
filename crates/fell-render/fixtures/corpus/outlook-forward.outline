@@ -6,11 +6,9 @@ p Ruth
 p Ruth Allard
   | Office manager
   | example.org
+## quiet
+p Forwarded from Sven Okafor · Tuesday, November 17, 2026 3:12 PM
 ## open
-p **From:** Sven Okafor <sven@office-supply.example.com>
-  | **Sent:** Tuesday, November 17, 2026 3:12 PM
-  | **To:** Ruth Allard <ruth@example.org>
-  | **Subject:** Chairs for the meeting room
 p Hello Ruth,
 p Here is the quote for twelve stacking chairs, delivered: £1,140 before VAT. We can deliver on Thursday 26 November, between 8 and 10.
 p Best regards,
