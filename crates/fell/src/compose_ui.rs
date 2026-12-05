@@ -36,6 +36,7 @@ use crate::mailbox::AccountConfigError;
 use crate::motion::{self, Glide, Motion, OpacityFade, Transition};
 use crate::present::display_safe;
 use crate::reply_check::{ReplyCheck, ReplyChecks};
+use crate::ui_scale::space;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ThemeKind {
@@ -3837,7 +3838,7 @@ impl ComposeView {
         // A context row's subject gives way, with an ellipsis, so who and
         // when stay on one line at any width.
         // Leave a margin since the shaped width runs under the painted width.
-        let row_px = f32::from(layout.value_width(window.viewport_size().width)) - 24.;
+        let row_px = f32::from(layout.value_width(window.viewport_size().width)) - space::XL;
         let none = HashSet::new();
         let to_label = motion::mix(colors.muted, colors.error, to_error);
         for (index, (field, label, value, addresses, redirects, opacity)) in [
@@ -3906,7 +3907,7 @@ impl ComposeView {
                         .absolute()
                         .left_0()
                         .top(gpui::relative(1.))
-                        .mt(px(4.) + growth)
+                        .mt(px(space::XS) + growth)
                         .w_full()
                         .child(popup),
                 )
@@ -3992,7 +3993,8 @@ impl ComposeView {
                 // The row, less the fields' padding, the bar's own padding
                 // and rule, and a margin for the shaped width running
                 // under the painted.
-                let room = f32::from(window.viewport_size().width) - 32.0 - 8.0 - 2.0 - 6.0;
+                let room =
+                    f32::from(window.viewport_size().width) - 2. * FIELDS_PADDING - 8.0 - 2.0 - 6.0;
                 let measure = |text: &str| text_px(window, text, self.ui_px, family);
                 Some(hunk_banner(snap, self.focused_hunk, colors, room, &measure))
             } else if snap.send_requested_by.is_some() {
@@ -4719,10 +4721,10 @@ fn agent_label(agent: &str) -> String {
     display_safe(agent.strip_prefix("agent:").unwrap_or(agent))
 }
 
-const FIELDS_PADDING: f32 = 16.;
-const FIELD_INDENT: f32 = 4.;
-const FIELD_GAP: f32 = 4.;
-const FIELD_END_PADDING: f32 = 4.;
+const FIELDS_PADDING: f32 = space::LG;
+const FIELD_INDENT: f32 = space::XS;
+const FIELD_GAP: f32 = space::XS;
+const FIELD_END_PADDING: f32 = space::XS;
 
 #[derive(Clone, Copy)]
 struct FieldLayout {
@@ -4860,7 +4862,7 @@ fn subject_value(subject: &str, active: bool, opacity: f32, colors: Palette) -> 
             div()
                 .absolute()
                 .top_0()
-                .left(px(crate::recipient_menu::TEXT_INSET + 8.))
+                .left(px(crate::recipient_menu::TEXT_INSET + space::SM))
                 .font_weight(FontWeight(400.))
                 .text_color(rgb(colors.muted))
                 .opacity(opacity)

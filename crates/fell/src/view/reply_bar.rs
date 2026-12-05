@@ -15,13 +15,14 @@ use gpui::{
 
 use crate::keymap::{self, Action, Binding, SeqMatch};
 use crate::model::{Overlay, Session};
+use crate::ui_scale::space;
 
 use super::{
     CONVERSATION_PAD_PX, Inbox, Live, MESSAGE_PAD_PX, ReaderColumns, Theme,
     conversation_line_style, line_px_with_style, motion,
 };
 
-const FIELD_PAD_PX: f32 = 12.;
+const FIELD_PAD_PX: f32 = space::MD;
 const HINT_GAP_PX: f32 = 14.;
 const KEY_GAP_PX: f32 = 5.;
 
@@ -321,7 +322,7 @@ pub(super) fn render(
         .when(alpha < 1., |bar| bar.opacity(alpha))
         .flex_none()
         .pt(px(6.))
-        .pb(px(12.))
+        .pb(px(space::MD))
         .pl(px(CONVERSATION_PAD_PX + columns.card.inset))
         .child(
             div()

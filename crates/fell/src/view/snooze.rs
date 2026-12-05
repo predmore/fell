@@ -10,6 +10,7 @@ use crate::model::snooze::{
 use crate::model::{Overlay, Toast};
 
 use super::{Inbox, ReadIntent, Theme, ThreadId, motion, now_unix, palette_caret};
+use crate::ui_scale::space;
 
 impl Inbox {
     pub(super) fn watch_snooze_clock(cx: &mut Context<Self>) -> gpui::Task<()> {
@@ -153,7 +154,7 @@ pub(super) fn card(
     available: f32,
     cx: &mut Context<Inbox>,
 ) -> gpui::Div {
-    let width = (available - 24.0).clamp(1.0, 416.0);
+    let width = (available - space::XL).clamp(1.0, 416.0);
     let height = height.unwrap_or_else(|| card_height(picker.error));
     let scale = motion::lerp(0.97, 1.0, opacity);
     let now = now_unix();
@@ -203,7 +204,7 @@ pub(super) fn card(
                 .child(
                     div()
                         .h(px(42.0))
-                        .px(px(16.0))
+                        .px(px(space::LG))
                         .flex()
                         .items_center()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -212,7 +213,7 @@ pub(super) fn card(
                 .child(
                     div()
                         .h(px(36.0))
-                        .px(px(16.0))
+                        .px(px(space::LG))
                         .flex()
                         .items_center()
                         .border_b_1()
@@ -224,7 +225,7 @@ pub(super) fn card(
                                 .min_w_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(px(space::XS))
                                 .when(!typing, |input| input.child(palette_caret(theme)))
                                 .child(
                                     div()
@@ -265,7 +266,7 @@ pub(super) fn card(
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(8.0))
+                                .gap(px(space::SM))
                                 .when(selected, |row| row.bg(rgb(theme.selection)))
                                 .text_color(rgb(if selected {
                                     theme.on_selection
@@ -310,7 +311,7 @@ pub(super) fn card(
                     card.child(
                         div()
                             .h(px(ERROR_HEIGHT))
-                            .px(px(16.0))
+                            .px(px(space::LG))
                             .flex()
                             .items_center()
                             .text_size(px(theme.ui_px - 1.0))
