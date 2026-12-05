@@ -26,7 +26,7 @@ class Transcript:
         self.remaining = 64 * 1024
         self.start = time.monotonic()
         self.requests = {}
-        self.fell_reads = set()
+        self.fell_reads = {}
         self.fell_read_names = set()
         self.lock = threading.Lock()
 
@@ -80,10 +80,14 @@ class Transcript:
         if method:
             error = message.get("error", {})
             result = message.get("result", {})
+            evidence = {}
             if method == "session/prompt":
                 self.write_reply()
+                evidence["fell_reads_completed"] = sum(
+                    status == "completed" for status in self.fell_reads.values()
+                )
             self.record(event=method + "/result", ok="error" not in message,
-                        code=error.get("code"), stop_reason=result.get("stopReason"))
+                        code=error.get("code"), stop_reason=result.get("stopReason"), **evidence)
 
     def update(self, update):
         kind = update.get("sessionUpdate")
@@ -99,9 +103,15 @@ class Transcript:
                 self.record(event=kind)
         else:
             tool_id = update["toolCallId"]
-            if update.get("name") in self.fell_read_names:
-                self.fell_reads.add(tool_id)
-            self.record(event=kind, kind=update.get("kind"), status=update.get("status"),
+            name = update.get("name")
+            status = update.get("status")
+            if name in self.fell_read_names:
+                self.fell_reads.setdefault(tool_id, None)
+            elif name is not None:
+                self.fell_reads.pop(tool_id, None)
+            if tool_id in self.fell_reads and status is not None:
+                self.fell_reads[tool_id] = status
+            self.record(event=kind, kind=update.get("kind"), status=status,
                         fell_read=tool_id in self.fell_reads)
 
 

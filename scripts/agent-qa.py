@@ -92,10 +92,12 @@ def set_up_harness(profile, name, adapter, log, grok_home):
     command = [SCRIPTS / "agent-qa-acp.py", log, adapter]
     launcher = ['#!/bin/sh', f'export PATH={shlex.quote(str(adapter.parent))}:"$PATH"']
     if name == "grok":
+        home = profile / "grok-user"
+        home.mkdir()
         if grok_home is None:
             grok_home = profile / "grok-home"
             grok_home.mkdir()
-        launcher.append(f"export HOME={shlex.quote(str(profile))}")
+        launcher.append(f"export HOME={shlex.quote(str(home))}")
         launcher.append(f"export GROK_HOME={shlex.quote(str(grok_home))}")
     launcher.append(f'exec {shlex.join(map(str, command))} "$@"')
     wrapper.write_text("\n".join(launcher) + "\n", encoding="utf-8")
@@ -120,25 +122,17 @@ def collect(log, timeout, *, startup=False):
                 except ValueError:
                     continue  # A write may still be finishing.
             exit_status = None
-            for index in range(len(records) - 1, -1, -1):
-                item = records[index]
+            for item in reversed(records):
                 event = item["event"]
                 if startup and event == "session/new/result" and item["ok"]:
                     return "ready"
                 if event == "session/prompt/result" and item["ok"]:
                     response = log.with_suffix(".jsonl.txt")
                     reply = response.read_text(encoding="utf-8").lower() if response.exists() else ""
-                    queried = False
-                    for prior in reversed(records[:index]):
-                        if prior["connection"] != item["connection"]:
-                            continue
-                        if prior["event"] == "session/prompt":
-                            break
-                        if prior.get("fell_read") and prior.get("status") == "completed":
-                            queried = True
-                            break
+                    single_prompt = sum(row["event"] == "session/prompt" for row in records) == 1
                     expected = ["mill lane", "80", "projector"]
-                    if (item["stop_reason"] == "end_turn" and queried
+                    if (single_prompt and item["stop_reason"] == "end_turn"
+                            and item.get("fell_reads_completed", 0)
                             and all(fact in reply for fact in expected)):
                         return "complete"
                     return "completed without expected mail evidence"
