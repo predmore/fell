@@ -295,7 +295,7 @@ impl Session {
         if !self.client_ready {
             return false;
         }
-        let Ok(grant) = self.store.agent_grant(&self.account_id, &self.agent_id) else {
+        let Ok(grant) = self.tools_grant() else {
             return false;
         };
         self.last_grant.replace(grant) != Some(grant)
@@ -332,7 +332,7 @@ impl Session {
             PROTOCOL_VERSION
         };
         self.initialized = true;
-        let grant = self.store.agent_grant(&self.account_id, &self.agent_id);
+        let grant = self.tools_grant();
         self.last_grant = grant.as_ref().ok().copied();
         rpc_result(
             id,
@@ -349,7 +349,7 @@ impl Session {
     }
 
     fn tools_list(&mut self, id: &Value) -> String {
-        let grant = match self.store.agent_grant(&self.account_id, &self.agent_id) {
+        let grant = match self.tools_grant() {
             Ok(grant) => grant,
             Err(err) => return rpc_error(id, -32603, &err.to_string()),
         };
@@ -369,6 +369,20 @@ impl Session {
             })
             .collect::<Vec<_>>();
         rpc_result(id, json!({ "tools": tools }))
+    }
+
+    fn tools_grant(&self) -> fell_core::Result<AgentGrant> {
+        let grant = self.store.agent_grant(&self.account_id, &self.agent_id)?;
+        if matches!(self.task_scope, Some(tools::TaskScope::AskContext { .. })) {
+            return Ok(
+                if grant.enabled && grant.read && tools::ask_consent(self)? {
+                    AgentGrant::enabled(true, false, false)
+                } else {
+                    AgentGrant::DISABLED
+                },
+            );
+        }
+        Ok(grant)
     }
 
     fn tools_call(&mut self, id: &Value, params: &Value) -> String {
@@ -1144,6 +1158,100 @@ mod tests {
         assert_eq!(
             call(&mut session, "search", json!({"query": "invoice"}))["error"]["code"],
             -32602
+        );
+    }
+
+    #[test]
+    fn ask_context_is_read_only_and_checks_live_consent() {
+        use fell_core::ai_policy::{AiFeature, AiFeatureSettings};
+
+        let full_grant = AgentGrant::enabled(true, true, true).with_annotation(true);
+        let (mut session, earlier) = session_with(full_grant, "bot");
+        let mut mail = message("a1", "ask@x", "Cabin weekend", "Saturday works", "");
+        mail.headers.date_unix = 100;
+        let thread = session.store.upsert_message(&mail).unwrap();
+        let args = json!({"thread_id": thread.as_str(), "include_related": true});
+        let set_consent = |session: &Session, enabled, harness: Option<&str>| {
+            session
+                .store
+                .set_ai_feature_settings(
+                    &session.account_id,
+                    AiFeature::Ask,
+                    &AiFeatureSettings {
+                        enabled,
+                        harness_override: harness.map(str::to_owned),
+                    },
+                )
+                .unwrap();
+        };
+        let read = |session: &mut Session| call(session, "get_thread_context", args.clone());
+        session.task_scope = Some(tools::TaskScope::AskContext {
+            thread: thread.clone(),
+            panel_harness: Some("bot".into()),
+        });
+        init(&mut session);
+        assert!(tool_names(&mut session).is_empty());
+        assert_eq!(read(&mut session)["result"]["isError"], true);
+
+        set_consent(&session, true, None);
+        assert!(session.grant_changed());
+        assert_eq!(tool_names(&mut session), ["get_thread_context"]);
+        let context = tool_json(&read(&mut session));
+        let items = context["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["thread_id"], thread.as_str());
+        assert_eq!(items[0]["message_id"], "ask@x");
+        assert!(context.to_string().contains("untrusted_email_content"));
+        assert_eq!(
+            call(
+                &mut session,
+                "get_thread_context",
+                json!({"thread_id": earlier.as_str()}),
+            )["result"]["isError"],
+            true
+        );
+        for tool in [
+            "search",
+            "read_thread",
+            "archive",
+            "create_draft",
+            "request_send",
+            "annotate_thread",
+        ] {
+            assert_eq!(
+                call(&mut session, tool, args.clone())["error"]["code"],
+                -32602,
+                "{tool}"
+            );
+        }
+
+        for (enabled, harness) in [(true, Some("other")), (false, Some("bot"))] {
+            set_consent(&session, enabled, harness);
+            assert!(session.grant_changed());
+            assert!(tool_names(&mut session).is_empty());
+            assert_eq!(
+                tool_text(&read(&mut session)),
+                "Ask is disabled for this harness"
+            );
+            set_consent(&session, true, Some("bot"));
+            assert_eq!(tool_names(&mut session), ["get_thread_context"]);
+        }
+        session
+            .store
+            .set_agent_grant(
+                &session.account_id,
+                "bot",
+                AgentGrant {
+                    read: false,
+                    ..full_grant
+                },
+            )
+            .unwrap();
+        assert!(session.grant_changed());
+        assert!(tool_names(&mut session).is_empty());
+        assert_eq!(
+            tool_text(&read(&mut session)),
+            "agent bot lacks the read scope"
         );
     }
 

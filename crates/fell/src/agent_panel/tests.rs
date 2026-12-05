@@ -441,8 +441,8 @@ fn an_ask_queued_while_switching_an_idle_harness_waits_for_the_new_session() {
     type_text(&mut panel, "When are we meeting?", now);
 
     assert_eq!(press(&mut panel, enter(), now), Outcome::Handled(vec![]));
-    assert!(panel.has_thread_ask("acct"));
-    assert!(!panel.has_thread_ask("other"));
+    assert_eq!(panel.thread_ask("acct"), Some("thread"));
+    assert_eq!(panel.thread_ask("other"), None);
     assert!(panel.send_now().is_empty());
     assert!(panel.send_queue().is_none());
 

@@ -480,18 +480,31 @@ impl Panel {
         }
     }
 
-    pub fn has_thread_ask(&self, account: &str) -> bool {
+    pub fn thread_ask(&self, account: &str) -> Option<&str> {
         let queued = self
             .session()
             .filter(|session| session.account == account)
             .and_then(|session| session.queue.as_ref())
             .map_or(&[][..], |queue| queue.chips.as_slice());
-        self.held_chips
-            .as_deref()
-            .unwrap_or_default()
+        queued
             .iter()
-            .chain(queued)
-            .any(|chip| matches!(chip, Chip::AskThread { account: attached, .. } if attached == account))
+            .chain(self.held_chips.as_deref().unwrap_or_default())
+            .find_map(|chip| match chip {
+                Chip::AskThread {
+                    account: attached,
+                    id,
+                    ..
+                } if attached == account => Some(id.as_str()),
+                _ => None,
+            })
+    }
+
+    pub fn retry_thread_ask(&self, account: &str) -> Option<&str> {
+        self.thread_ask(account).or_else(|| {
+            self.session()
+                .filter(|session| session.account == account)
+                .and_then(|session| session.mcp_scope.ask_thread())
+        })
     }
 
     /// Send what the prompt holds: now, or queued behind a running turn or

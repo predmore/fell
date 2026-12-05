@@ -31,11 +31,15 @@ pub(crate) enum ToolScope {
     Undo,
 }
 
-/// A ceiling on the live grant for one headless task.
+/// A ceiling on the live grant for a scoped session.
 pub(crate) enum TaskScope {
     Read,
     ReadAnnotate,
     ThreadContext(ThreadId),
+    AskContext {
+        thread: ThreadId,
+        panel_harness: Option<String>,
+    },
     PinnedContext {
         feature: AiFeature,
         thread: ThreadId,
@@ -52,7 +56,7 @@ impl TaskScope {
                 scope == ToolScope::Read
                     || (scope == ToolScope::Annotate && name == "annotate_thread")
             }
-            Self::ThreadContext(_) | Self::PinnedContext { .. } => {
+            Self::ThreadContext(_) | Self::AskContext { .. } | Self::PinnedContext { .. } => {
                 scope == ToolScope::Read && name == "get_thread_context"
             }
         }
@@ -96,6 +100,11 @@ pub(crate) fn call(session: &mut Session, name: &str, args: &Value) -> CallResul
     if let Err(err) = authorize(session, scope) {
         return CallResult::Tool(tool_err(err));
     }
+    match ask_consent(session) {
+        Ok(true) => {}
+        Ok(false) => return CallResult::Tool(tool_err("Ask is disabled for this harness")),
+        Err(err) => return CallResult::Tool(tool_err(store_error(err))),
+    }
     let cost = mutation_cost(scope, name, args);
     if cost != 0
         && let Err(err) = session.mutations.allow(cost)
@@ -119,6 +128,28 @@ pub(crate) fn call(session: &mut Session, name: &str, args: &Value) -> CallResul
 
 pub(crate) fn task_allows(task: Option<&TaskScope>, name: &str, scope: ToolScope) -> bool {
     task.is_none_or(|task| task.allows(name, scope))
+}
+
+pub(crate) fn ask_consent(session: &Session) -> fell_core::Result<bool> {
+    match &session.task_scope {
+        Some(TaskScope::AskContext { panel_harness, .. }) => {
+            feature_consent(session, AiFeature::Ask, panel_harness.as_deref())
+        }
+        _ => Ok(true),
+    }
+}
+
+fn feature_consent(
+    session: &Session,
+    feature: AiFeature,
+    panel_harness: Option<&str>,
+) -> fell_core::Result<bool> {
+    let settings = session
+        .store
+        .ai_feature_settings(&session.account_id, feature)?;
+    Ok(settings.enabled
+        && settings.harness_override.as_deref().or(panel_harness)
+            == Some(session.agent_id.as_str()))
 }
 
 fn is_compose_tool(name: &str) -> bool {

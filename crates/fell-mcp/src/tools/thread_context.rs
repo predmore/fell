@@ -8,8 +8,8 @@ use fell_core::{
 use serde_json::{Map, Value, json};
 
 use super::{
-    MAX_TOOL_TEXT_BYTES, Session, TaskScope, Tool, ToolScope, object_schema, optional_bool,
-    optional_i64, optional_string, prop, require_string, store_error,
+    MAX_TOOL_TEXT_BYTES, Session, TaskScope, Tool, ToolScope, feature_consent, object_schema,
+    optional_bool, optional_i64, optional_string, prop, require_string, store_error,
 };
 
 pub(super) fn tool() -> Tool {
@@ -61,7 +61,9 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
     let requested = require_string(args, "thread_id")?;
     let mut options = ContextOptions::default();
     let (pinned_thread, task_context) = match &session.task_scope {
-        Some(TaskScope::ThreadContext(thread)) => (Some(thread), None),
+        Some(TaskScope::ThreadContext(thread) | TaskScope::AskContext { thread, .. }) => {
+            (Some(thread), None)
+        }
         Some(TaskScope::PinnedContext {
             feature,
             thread,
@@ -93,14 +95,7 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
         {
             return Err(format!("{} context uses fixed options", feature.as_str()));
         }
-        let settings = session
-            .store
-            .ai_feature_settings(&session.account_id, feature)
-            .map_err(store_error)?;
-        if !settings.enabled
-            || settings.harness_override.as_deref().or(panel_harness)
-                != Some(session.agent_id.as_str())
-        {
+        if !feature_consent(session, feature, panel_harness).map_err(store_error)? {
             return Err(match feature {
                 AiFeature::Summary => "AI summaries are disabled for this harness",
                 _ => "AI triage is disabled for this harness",
@@ -128,7 +123,7 @@ pub(super) fn get(session: &Session, args: &Value) -> Result<Value, String> {
         options.related_limit = limit.min(MAX_RELATED_CONTEXT_ITEMS as i64) as usize;
     }
 
-    if matches!(&session.task_scope, Some(TaskScope::ThreadContext(_))) {
+    if pinned_thread.is_some() {
         options.include_related = false;
     }
 

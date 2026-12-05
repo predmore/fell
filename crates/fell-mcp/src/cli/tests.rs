@@ -1214,6 +1214,28 @@ fn serve_task_thread_scope_requires_a_thread_and_narrows_the_grant() {
 }
 
 #[test]
+fn ask_scope_requires_one_thread_and_uses_live_context() {
+    let mut opts = Opts {
+        agent: Some("bot".into()),
+        task_scope: Some("ask-context".into()),
+        ..Opts::default()
+    };
+    assert!(opts.task_scope().is_err());
+    opts.task_thread = Some("ask-thread".into());
+    opts.task_context_hash = Some("a".repeat(64));
+    assert!(opts.task_scope().is_err());
+    opts.task_context_hash = None;
+    opts.task_panel_harness = Some("other".into());
+    assert!(opts.task_scope().is_err());
+    opts.task_panel_harness = Some("bot".into());
+    assert!(
+        matches!(opts.task_scope().unwrap(), Some(TaskScope::AskContext {
+        thread, panel_harness: Some(id)
+    }) if thread.as_str() == "ask-thread" && id == "bot")
+    );
+}
+
+#[test]
 fn summary_scope_requires_a_thread_and_lowercase_context_hash() {
     let mut opts = Opts {
         task_scope: Some("summary-context".into()),

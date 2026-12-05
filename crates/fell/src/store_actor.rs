@@ -42,6 +42,11 @@ pub(crate) enum AskHarnessError {
     Configuration(crate::agent_config::Problem),
 }
 
+pub(crate) struct AskHarness {
+    pub id: String,
+    pub panel_default: bool,
+}
+
 impl std::fmt::Display for AskHarnessError {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -54,14 +59,17 @@ impl std::fmt::Display for AskHarnessError {
 fn ask_harness_for(
     settings: &AiFeatureSettings,
     config: impl FnOnce() -> Result<crate::agent_config::Config, crate::agent_config::Problem>,
-) -> Result<Option<String>, AskHarnessError> {
+) -> Result<Option<AskHarness>, AskHarnessError> {
     if !settings.enabled {
         return Ok(None);
     }
     let config = config().map_err(AskHarnessError::Configuration)?;
     Ok(
         match settings.policy(config.selected(), |id| config.locality(id)) {
-            AiPolicy::Allowed { harness_id, .. } => Some(harness_id),
+            AiPolicy::Allowed { harness_id, .. } => Some(AskHarness {
+                panel_default: settings.harness_override.is_none(),
+                id: harness_id,
+            }),
             AiPolicy::Denied(_) => None,
         },
     )
@@ -243,7 +251,7 @@ impl StoreClient {
     pub(crate) fn ask_harness(
         &self,
         account: AccountId,
-    ) -> impl Future<Output = Result<Option<String>, AskHarnessError>> + use<> {
+    ) -> impl Future<Output = Result<Option<AskHarness>, AskHarnessError>> + use<> {
         let reply = send(
             self.background_lane(),
             move |store| {

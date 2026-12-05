@@ -8,8 +8,8 @@ use std::{
 };
 
 use fell_agent::{
-    AuthMethod, ExitInfo, HarnessId, HostError, HostEvent, MailCitation, McpTool, Mode, ModeId,
-    PermissionId, PermissionKind, PermissionOption, PlanEntry, ToolCallDelta, ToolCallInfo,
+    AuthMethod, ExitInfo, HarnessId, HostError, HostEvent, MailCitation, McpScope, McpTool, Mode,
+    ModeId, PermissionId, PermissionKind, PermissionOption, PlanEntry, ToolCallDelta, ToolCallInfo,
     ToolStatus, TurnEndReason, TurnId, offered_mail_citations,
 };
 use fell_core::notes::display_safe;
@@ -348,6 +348,7 @@ pub type FellMatcher = fn(&ToolCallInfo, &str) -> bool;
 pub struct Session {
     pub account: String,
     pub agent_id: String,
+    pub mcp_scope: McpScope,
     pub label: String,
     pub state: HostState,
     pub items: Vec<Item>,
@@ -370,7 +371,7 @@ pub struct Session {
     pub checking_ask: bool,
     /// Prompts queue while Fell resolves or replaces the harness.
     pub waiting_for_harness: bool,
-    /// The current turn must finish before Ask can switch harnesses.
+    /// The current turn must finish before Ask can switch sessions.
     pub deferred_ask_switch: bool,
     /// Permission cards still waiting.
     pending: usize,
@@ -427,6 +428,7 @@ impl Session {
         Self {
             account,
             agent_id,
+            mcp_scope: McpScope::Account,
             label,
             state: HostState::Starting { since: now },
             items: Vec::new(),
@@ -514,6 +516,14 @@ impl Session {
     pub fn push_user(&mut self, text: String, chips: Vec<Chip>) {
         self.items.push(Item::User { text, chips });
         self.touch(self.items.len() - 1);
+    }
+
+    pub fn fail_queue(&mut self, failure: &str) {
+        if let Some(queued) = self.queue.take() {
+            self.steering = false;
+            self.push_user(queued.text, queued.chips);
+            self.push_notice(Notice::TurnFailed(failure.into()));
+        }
     }
 
     pub fn push_notice(&mut self, notice: Notice) {
