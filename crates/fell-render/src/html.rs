@@ -1117,7 +1117,9 @@ fn inline_reply_questions(blocks: &[Block]) -> Vec<(usize, usize)> {
     let mut previous_quote = None;
     for (block_at, block) in blocks.iter().enumerate() {
         let Block::Paragraph { inlines } = block else {
-            previous_quote = None;
+            if !block_is_empty(block) {
+                previous_quote = None;
+            }
             continue;
         };
         let mut remaining = inlines.as_slice();
@@ -1127,7 +1129,9 @@ fn inline_reply_questions(blocks: &[Block]) -> Vec<(usize, usize)> {
         {
             if quote_mark(line).is_some() {
                 previous_quote = Some((block_at, line_at));
-            } else if let Some(question) = previous_quote.take() {
+            } else if !line.iter().all(inline_is_blank)
+                && let Some(question) = previous_quote.take()
+            {
                 // Read the whole unquoted run for disclaimers that wrap.
                 let reply_len = remaining
                     .split_inclusive(|inline| matches!(inline, Inline::LineBreak))
