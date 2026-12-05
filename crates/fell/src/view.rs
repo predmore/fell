@@ -8615,7 +8615,8 @@ fn warm_card(index: usize, message: &ConvMessage) -> ConvFrame {
         let mut bytes = 0;
         let mut lines = 0;
         body.blocks.iter().all(|block| {
-            let BodyBlock::Text(text) = block else {
+            let (BodyBlock::Text(text) | BodyBlock::Quiet(text) | BodyBlock::Quoted(text)) = block
+            else {
                 return false;
             };
             bytes += text.len();
@@ -12831,7 +12832,10 @@ impl ReaderBodies {
                     && message.body.blocks.iter().any(|block| match block {
                         BodyBlock::Text(text)
                         | BodyBlock::Quote(text)
+                        | BodyBlock::Quoted(text)
+                        | BodyBlock::Quiet(text)
                         | BodyBlock::Signature(text) => !text.trim().is_empty(),
+                        BodyBlock::Forward { summary, .. } => !summary.is_empty(),
                         BodyBlock::List(blocks) => !blocks.is_empty(),
                         BodyBlock::Markdown { .. } => true,
                     });
@@ -14840,13 +14844,9 @@ fn expanded_message(
                             |(reader, _)| reader.quotes.contains(&message.id),
                         ),
                         columns,
-                        name_key: index
-                            == frame
-                                .leaving
-                                .as_ref()
-                                .map_or(session.message_cursor, |(reader, _)| {
-                                    reader.layout.message_cursor
-                                }),
+                        name_key: live.0
+                            && session.pane == Pane::Conversation
+                            && index == frame.mark_cursor.unwrap_or(session.message_cursor),
                         focused: cursor,
                         fill,
                         index,
@@ -15532,8 +15532,10 @@ fn plain_message_body(
         );
         for (at, block) in body.blocks.iter().enumerate() {
             let (kind, text) = match block {
-                BodyBlock::Text(text) => (None, text),
-                BodyBlock::List(_) | BodyBlock::Markdown { .. } => {
+                BodyBlock::Text(text) | BodyBlock::Quoted(text) | BodyBlock::Quiet(text) => {
+                    (None, text)
+                }
+                BodyBlock::List(_) | BodyBlock::Markdown { .. } | BodyBlock::Forward { .. } => {
                     runs.push((at, None, Vec::new()));
                     continue;
                 }
@@ -15571,6 +15573,60 @@ fn plain_message_body(
                         .line_height(px(theme.ui_px * 1.45)),
                     )
                     .into_any_element(),
+                None if let BodyBlock::Forward { summary, header } = &body.blocks[at] => {
+                    fold_section(
+                        theme,
+                        FoldLabel::Forwarded(summary.clone()),
+                        folds,
+                        (folds.columns.prose, folds.columns.pane_right),
+                        reveal,
+                        || {
+                            folds.columns.flow(
+                                |columns| columns.prose,
+                                |_, live| {
+                                    div()
+                                        .line_height(px(theme.ui_px * 1.4))
+                                        .text_color(rgb(theme.dimmed))
+                                        .child(crate::render::plain_text(
+                                            header,
+                                            quiet,
+                                            (at, crate::render::TextCtx::default()),
+                                            folds.live && folds.open && live,
+                                        ))
+                                        .into_any_element()
+                                },
+                            )
+                        },
+                        cx,
+                    )
+                }
+                None if let BodyBlock::Quoted(text) = &body.blocks[at] => folds.columns.flow(
+                    |columns| columns.prose,
+                    |_, live| {
+                        let rtl = crate::render::is_right_to_left(text);
+                        div()
+                            .pt(px(8.))
+                            .pb(px(16.))
+                            .child(
+                                history_rule(div(), rtl, crate::theme::strong_border(theme))
+                                    .text_color(rgb(theme.dimmed))
+                                    .line_height(px(theme.ui_px * 1.4))
+                                    .child(crate::render::plain_text(
+                                        text,
+                                        quiet,
+                                        (
+                                            at,
+                                            crate::render::TextCtx {
+                                                quote: 1,
+                                                ..Default::default()
+                                            },
+                                        ),
+                                        folds.live && live,
+                                    )),
+                            )
+                            .into_any_element()
+                    },
+                ),
                 None => folds.columns.flow(
                     |columns| columns.prose,
                     |_, live| {
@@ -15586,17 +15642,20 @@ fn plain_message_body(
                                     (at, crate::render::TextCtx::default()),
                                     folds.live && live,
                                 )),
+                                BodyBlock::Quiet(text) => block
+                                    .text_color(rgb(theme.dimmed))
+                                    .child(crate::render::plain_text(
+                                        text,
+                                        quiet,
+                                        (at, crate::render::TextCtx::default()),
+                                        folds.live && live,
+                                    )),
                                 _ => block,
                             })
                             .into_any_element()
                     },
                 ),
                 Some(kind) => {
-                    let lines = texts
-                        .iter()
-                        .flat_map(|text| text.lines())
-                        .filter(|line| !line.trim().is_empty())
-                        .count();
                     let rtl = texts
                         .iter()
                         .find(|text| text.chars().any(char::is_alphabetic))
@@ -15604,9 +15663,8 @@ fn plain_message_body(
                     let line_height = px(theme.ui_px * 1.4);
                     fold_section(
                         theme,
-                        FoldLabel {
+                        FoldLabel::History {
                             kind,
-                            lines,
                             show_key: Some(run) == first_hidden,
                             rtl,
                         },
@@ -15711,6 +15769,31 @@ fn html_sections(
                         probes.as_ref(),
                     ))
                     .into_any_element(),
+                None if let Some(summary) = &section.forwarded_from => fold_section(
+                    theme,
+                    FoldLabel::Forwarded(present::display_safe(summary).into()),
+                    folds,
+                    (columns.prose, columns.pane_right),
+                    reveal,
+                    || {
+                        div()
+                            .text_color(rgb(theme.dimmed))
+                            .child(
+                                crate::render::blocks_column_with_headings(
+                                    blocks,
+                                    &quiet,
+                                    folds.image_consent,
+                                    &body.gallery,
+                                    layout.with_links(folds.live && folds.open),
+                                    (8., None, probes.as_ref()),
+                                    &top_level_markers,
+                                )
+                                .line_height(line),
+                            )
+                            .into_any_element()
+                    },
+                    cx,
+                ),
                 // A short signature shown in place ("Sent from my iPhone")
                 // is the dimmed colour, as history is.
                 None => div()
@@ -15740,9 +15823,8 @@ fn html_sections(
                     let history = mail_body::history_palette(theme);
                     fold_section(
                         theme,
-                        FoldLabel {
+                        FoldLabel::History {
                             kind,
-                            lines: body.fold_lines.get(at).copied().unwrap_or(0),
                             show_key: Some(at) == first_fold,
                             rtl,
                         },
@@ -15978,35 +16060,36 @@ fn joined_fold(above: fell_render::Fold, next: fell_render::Fold) -> fell_render
 }
 
 /// What a folded line says.
-struct FoldLabel {
-    kind: fell_render::Fold,
-    lines: usize,
-    show_key: bool,
-    /// The history is written right to left: the rule is on the right and
-    /// the line is set flush right, as the text it stands for.
-    rtl: bool,
+enum FoldLabel {
+    History {
+        kind: fell_render::Fold,
+        show_key: bool,
+        /// Place the rule and the label on the history's leading edge.
+        rtl: bool,
+    },
+    Forwarded(SharedString),
 }
 
 impl FoldLabel {
-    /// `··· Quoted text · 12 lines`, and ` · q` on the first fold of the
+    /// `Quoted text`, and ` · q` on the first fold of the
     /// reader's message.
-    fn text(&self) -> String {
-        let name = match self.kind {
+    fn text(&self) -> SharedString {
+        let (kind, show_key) = match self {
+            Self::Forwarded(text) => return text.clone(),
+            Self::History { kind, show_key, .. } => (*kind, *show_key),
+        };
+        let name = match kind {
             fell_render::Fold::Quote => "Quoted text",
             fell_render::Fold::Signature => "Signature",
-            fell_render::Fold::SignatureAndQuote => "Signature and quoted text",
-            fell_render::Fold::QuoteAndSignature => "Quoted text and signature",
+            fell_render::Fold::SignatureAndQuote | fell_render::Fold::QuoteAndSignature => {
+                "Signature and quoted text"
+            }
         };
-        let mut text = format!("\u{b7}\u{b7}\u{b7} {name}");
-        match self.lines {
-            0 => {}
-            1 => text.push_str(" \u{b7} 1 line"),
-            lines => text.push_str(&format!(" \u{b7} {lines} lines")),
-        }
-        if self.show_key {
+        let mut text = name.to_owned();
+        if show_key {
             text.push_str(" \u{b7} q");
         }
-        text
+        text.into()
     }
 }
 
@@ -16054,20 +16137,24 @@ fn folded_line(
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
     let index = folds.index;
-    let rule = if label.show_key {
-        motion::mix(theme.border, theme.accent, folds.focused)
-    } else {
-        theme.border
+    let line = match label {
+        FoldLabel::Forwarded(_) => div(),
+        FoldLabel::History { rtl, show_key, .. } => {
+            let rule = if *show_key {
+                motion::mix(theme.border, theme.accent, folds.focused)
+            } else {
+                theme.border
+            };
+            history_rule(div(), *rtl, rule).when(*rtl, |line| {
+                line.max_w(px(reading_measure(theme.ui_px))).justify_end()
+            })
+        }
     };
     let accent = theme.accent;
-    history_rule(div(), label.rtl, rule)
-        .h(px(FOLD_ROW_PX - FOLD_GAP_PX))
+    line.h(px(FOLD_ROW_PX - FOLD_GAP_PX))
         .flex()
         .items_center()
         .truncate()
-        .when(label.rtl, |line| {
-            line.max_w(px(reading_measure(theme.ui_px))).justify_end()
-        })
         .text_color(rgb(theme.dimmed))
         .child(label.text())
         .when(folds.live, |line| {

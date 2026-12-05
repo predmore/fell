@@ -947,8 +947,11 @@ fn folded_match(message: &ConvMessage, preview: &SearchPreview) -> bool {
     match &message.rich {
         Rich::Html(html) => {
             for section in &html.folded.sections {
+                if let Some(summary) = &section.forwarded_from {
+                    include(false, summary);
+                }
                 include(
-                    section.fold.is_some(),
+                    section.fold.is_some() || section.forwarded_from.is_some(),
                     &fell_render::StyledDocument::blocks_text(html.folded.blocks(section)),
                 );
             }
@@ -961,7 +964,13 @@ fn folded_match(message: &ConvMessage, preview: &SearchPreview) -> bool {
             };
             for block in &body.blocks {
                 match block {
-                    BodyBlock::Text(text) => include(false, text),
+                    BodyBlock::Text(text) | BodyBlock::Quoted(text) | BodyBlock::Quiet(text) => {
+                        include(false, text)
+                    }
+                    BodyBlock::Forward { summary, header } => {
+                        include(false, summary);
+                        include(true, header);
+                    }
                     BodyBlock::List(blocks) => {
                         include(false, &fell_render::StyledDocument::blocks_text(blocks))
                     }

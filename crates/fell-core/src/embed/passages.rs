@@ -1,11 +1,18 @@
 use fell_render::{
-    PlainHistory, is_forward_line, is_phone_signature, is_quote_line, is_quoted_from_line,
-    is_signature_rule, plain_history,
+    PlainHistory, authored_plain_paragraphs, is_forward_line, is_phone_signature, is_quote_line,
+    is_quoted_from_line, is_signature_rule, plain_history,
 };
 
 /// Keep inline answers between `>` quotes. A marked Outlook history block
 /// runs to the end, while explicitly forwarded messages keep their content.
 pub(super) fn authored_text(subject: &str, body: &str) -> String {
+    // The new forward and the reply history below it can share the same
+    // message. Use the reader's boundary before removing index-only noise.
+    let forward = body
+        .lines()
+        .any(is_forward_line)
+        .then(|| authored_plain_paragraphs(body, subject).join("\n\n"));
+    let body = forward.as_deref().unwrap_or(body);
     let (body, mut forward) = match plain_history(body, subject) {
         PlainHistory::Reply { start } | PlainHistory::QuotedForward { start } => {
             let head = &body[..start];
@@ -137,6 +144,17 @@ mod tests {
         assert_eq!(authored_text("Re: FW: Invoice", body).trim(), "Approved.");
         let forward = body.replace("Approved.", "Begin forwarded message:");
         assert!(authored_text("Invoice", &forward).contains("Here's the invoice."));
+    }
+
+    #[test]
+    fn a_forward_in_a_reply_only_indexes_the_new_forward() {
+        let body = "Here is the new quote.\n\n---------- Forwarded message ---------\n\
+                    From: Jo <jo@example.test>\nDate: Thursday\nSubject: Invoice\n\n\
+                    The new price is €20.\n\nOn Wednesday, Jo wrote:\n> The old price was €40.";
+        let text = authored_text("Re: Invoice", body);
+        assert!(text.contains("The new price is €20."));
+        assert!(!text.contains("On Wednesday, Jo wrote:"));
+        assert!(!text.contains("The old price was €40."));
     }
 
     #[test]

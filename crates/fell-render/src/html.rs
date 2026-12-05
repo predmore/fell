@@ -1110,21 +1110,68 @@ pub(crate) fn is_image_row(inlines: &[Inline]) -> bool {
     walk(inlines, &mut images) && images > 0
 }
 
+/// Only repeated quote/answer pairs establish an inline reply. HTML mail
+/// can put the answer on the next line or in a separate paragraph.
+fn inline_reply_questions(blocks: &[Block]) -> Vec<(usize, usize)> {
+    let mut questions = Vec::new();
+    let mut previous_quote = None;
+    for (block_at, block) in blocks.iter().enumerate() {
+        let Block::Paragraph { inlines } = block else {
+            if !block_is_empty(block) {
+                previous_quote = None;
+            }
+            continue;
+        };
+        let mut remaining = inlines.as_slice();
+        for (line_at, line) in inlines
+            .split_inclusive(|inline| matches!(inline, Inline::LineBreak))
+            .enumerate()
+        {
+            if quote_mark(line).is_some() {
+                previous_quote = Some((block_at, line_at));
+            } else if !line.iter().all(inline_is_blank)
+                && let Some(question) = previous_quote.take()
+            {
+                // Read the whole unquoted run for disclaimers that wrap.
+                let reply_len = remaining
+                    .split_inclusive(|inline| matches!(inline, Inline::LineBreak))
+                    .take_while(|line| quote_mark(line).is_none())
+                    .map(<[_]>::len)
+                    .sum();
+                if crate::history::is_inline_reply(&remaining[..reply_len]) {
+                    questions.push(question);
+                }
+            }
+            remaining = &remaining[line.len()..];
+        }
+    }
+    if questions.len() < 2 {
+        questions.clear();
+    }
+    questions
+}
+
 /// Lines quoted with `>` in mail written as lines and `<br>`s, as plain
 /// text clients and some webmail reply: a run of them is a quote, and
 /// `>>` a quote inside it. One `>` line on its own is the sender's text
-/// unless an `… wrote:` line introduces it.
+/// unless a client attribution introduces it.
 /// `nested`: inside a quote this pass made, where one `>` line is a
 /// quote too.
 /// `mark_single_line`: context extraction removes single quoted lines
 /// and has no use for nested quote levels.
 fn quote_lines(blocks: Vec<Block>, nested: bool, mark_single_line: bool) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::with_capacity(blocks.len());
+    let questions = if nested || mark_single_line {
+        Vec::new()
+    } else {
+        inline_reply_questions(&blocks)
+    };
+    let mut questions = questions.into_iter().peekable();
     // The last block out is a quote this pass made, which the next
     // paragraph's quoted lines continue.
     let mut open_quote = false;
     let mut after_attribution = false;
-    for block in blocks {
+    for (block_at, block) in blocks.into_iter().enumerate() {
         let Block::Paragraph { inlines } = block else {
             open_quote = false;
             after_attribution = false;
@@ -1134,30 +1181,43 @@ fn quote_lines(blocks: Vec<Block>, nested: bool, mark_single_line: bool) -> Vec<
         let lines: Vec<&[Inline]> = inlines
             .split(|inline| matches!(inline, Inline::LineBreak))
             .collect();
-        let marked: Vec<bool> = lines
+        let markers: Vec<bool> = lines
             .iter()
             .map(|line| quote_mark(line).is_some())
             .collect();
-        let count = marked.iter().filter(|marked| **marked).count();
-        let introduced = |at: usize| {
-            let before = if at == 0 {
-                after_attribution
-            } else {
-                inlines_plain(lines[at - 1]).trim_end().ends_with("wrote:")
-            };
-            before || open_quote || nested
+        let ends_with_attribution = |at: usize| {
+            let last = inlines_plain(lines[at]);
+            crate::history::is_attribution_line(&last)
+                || (at > 0
+                    && crate::history::is_attribution_line(&format!(
+                        "{} {}",
+                        inlines_plain(lines[at - 1]),
+                        last
+                    )))
         };
-        if count == 0
-            || (count == 1
-                && !mark_single_line
-                && !marked
-                    .iter()
-                    .enumerate()
-                    .any(|(at, m)| *m && introduced(at)))
-        {
-            after_attribution = inlines_plain(lines[lines.len() - 1])
-                .trim_end()
-                .ends_with("wrote:");
+        let marked = if mark_single_line || nested {
+            markers
+        } else {
+            markers
+                .iter()
+                .enumerate()
+                .map(|(at, marker)| {
+                    if !marker {
+                        return false;
+                    }
+                    let introduced = if at == 0 {
+                        after_attribution || open_quote
+                    } else {
+                        markers[at - 1] || ends_with_attribution(at - 1)
+                    };
+                    let next_quote = markers.get(at + 1) == Some(&true);
+                    let answered = questions.next_if_eq(&(block_at, at)).is_some();
+                    introduced || next_quote || answered
+                })
+                .collect()
+        };
+        if !marked.iter().any(|marked| *marked) {
+            after_attribution = ends_with_attribution(lines.len() - 1);
             open_quote = false;
             out.push(Block::Paragraph { inlines });
             continue;
@@ -1195,7 +1255,7 @@ fn quote_lines(blocks: Vec<Block>, nested: bool, mark_single_line: bool) -> Vec<
                 open_quote = false;
             }
         }
-        after_attribution = false;
+        after_attribution = !marked[marked.len() - 1] && ends_with_attribution(lines.len() - 1);
     }
     out
 }
