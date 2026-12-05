@@ -2713,11 +2713,10 @@ struct AgentMarkTooltip {
 }
 
 impl AgentMarkTooltip {
-    fn new(inbox: WeakEntity<Inbox>, cx: &mut Context<Self>) -> Self {
+    fn new(inbox: WeakEntity<Inbox>, cx: &App) -> Self {
         let fade = inbox.upgrade().and_then(|inbox| {
-            cx.observe(&inbox, |_, _, cx| cx.notify()).detach();
-            let motion = &inbox.read(cx).motion;
-            motion.motion.start(motion::FADE, Instant::now())
+            let motion = inbox.read(cx).motion.motion;
+            motion.start(motion::FADE, Instant::now())
         });
         Self { inbox, fade }
     }
@@ -2725,6 +2724,7 @@ impl AgentMarkTooltip {
 
 impl Render for AgentMarkTooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Inbox updates redraw this window, and GPUI renders the tooltip on each draw.
         let Some(inbox) = self.inbox.upgrade() else {
             return div();
         };
@@ -3894,6 +3894,21 @@ fn streamed_len(item: Option<&Item>) -> usize {
 mod tests {
     use super::*;
     use fell_agent::{McpSource, McpTool};
+
+    #[test]
+    fn agent_mark_tooltip_does_not_rebroadcast_inbox_notifications() {
+        use futures::FutureExt;
+
+        let (mut app, window) = crate::view::tests::pending_inbox();
+        let inbox = window.root(&mut app).unwrap();
+        let tooltip = app.new(|cx| AgentMarkTooltip::new(inbox.downgrade(), cx));
+        let mut inbox_notifications = gpui::observe(&inbox, &mut app);
+        let mut tooltip_notifications = gpui::observe(&tooltip, &mut app);
+
+        inbox.update(&mut app, |_, cx| cx.notify());
+        assert_eq!(inbox_notifications.next().now_or_never(), Some(Some(())));
+        assert!(tooltip_notifications.next().now_or_never().is_none());
+    }
 
     #[test]
     fn abandoning_an_unsent_ask_keeps_the_draft_and_reports_the_reason() {
