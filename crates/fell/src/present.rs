@@ -468,7 +468,7 @@ pub fn landing(switched: bool, holds_viewport: bool, same_thread: bool) -> Landi
 }
 
 pub const CARD_QUERY_PX: f32 = 44.0;
-pub const CARD_ROW_INSET_PX: f32 = 4.0;
+pub const CARD_ROW_INSET_PX: f32 = crate::ui_scale::space::XS;
 pub const CARD_CHROME_PX: f32 = 2.0 + CARD_QUERY_PX + 2.0 * CARD_ROW_INSET_PX;
 
 /// How tall a palette or folder-picker card is drawn to hold `rows_px`

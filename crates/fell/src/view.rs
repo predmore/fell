@@ -8059,7 +8059,7 @@ impl Render for Inbox {
             layer.swap(&mut self.session);
         }
         let viewport_height = f32::from(window.viewport_size().height);
-        let settings_room = viewport_height - CARD_TOP_PX - 16.;
+        let settings_room = viewport_height - CARD_TOP_PX - space::LG;
         if self.session.overlay == Overlay::Settings
             && self.session.settings_nav.page == crate::model::settings::Page::Index
         {
@@ -8085,12 +8085,12 @@ impl Render for Inbox {
                 .and_then(|id| self.session.threads.iter().position(|row| &row.id == id));
             let top = row.map_or(CARD_TOP_PX, |index| {
                 let row_top = 44.0 + self.list_offset() + index as f32 * row_px;
-                let below = row_top + row_px + 8.0;
+                let below = row_top + row_px + space::SM;
                 let height = snooze::card_height(true);
                 if below + height <= viewport_height {
                     below.max(CARD_TOP_PX)
-                } else if row_top - height - 8.0 >= 0.0 {
-                    row_top - height - 8.0
+                } else if row_top - height - space::SM >= 0.0 {
+                    row_top - height - space::SM
                 } else {
                     CARD_TOP_PX
                 }
@@ -17312,7 +17312,7 @@ fn card_fit(
     theme: &Theme,
     window: &Window,
 ) -> Option<f32> {
-    let room = f32::from(window.viewport_size().height) - CARD_TOP_PX - space::LG;
+    let room = f32::from(window.viewport_size().height) - CARD_TOP_PX - 16.0;
     match session.visible_overlay() {
         Overlay::Palette => {
             let rows_px = session.palette().into_iter().map(|item| match item.action {

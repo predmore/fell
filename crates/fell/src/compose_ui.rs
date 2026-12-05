@@ -3838,7 +3838,7 @@ impl ComposeView {
         // A context row's subject gives way, with an ellipsis, so who and
         // when stay on one line at any width.
         // Leave a margin since the shaped width runs under the painted width.
-        let row_px = f32::from(layout.value_width(window.viewport_size().width)) - 24.;
+        let row_px = f32::from(layout.value_width(window.viewport_size().width)) - space::XL;
         let none = HashSet::new();
         let to_label = motion::mix(colors.muted, colors.error, to_error);
         for (index, (field, label, value, addresses, redirects, opacity)) in [
@@ -3993,7 +3993,8 @@ impl ComposeView {
                 // The row, less the fields' padding, the bar's own padding
                 // and rule, and a margin for the shaped width running
                 // under the painted.
-                let room = f32::from(window.viewport_size().width) - 32.0 - 8.0 - 2.0 - 6.0;
+                let room =
+                    f32::from(window.viewport_size().width) - 2. * FIELDS_PADDING - 8.0 - 2.0 - 6.0;
                 let measure = |text: &str| text_px(window, text, self.ui_px, family);
                 Some(hunk_banner(snap, self.focused_hunk, colors, room, &measure))
             } else if snap.send_requested_by.is_some() {
