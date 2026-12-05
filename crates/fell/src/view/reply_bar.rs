@@ -32,9 +32,8 @@ const KEY_GAP_PX: f32 = 5.;
 /// What the bar shows this frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct ReplyBar {
-    /// The message a click or `r` answers. `None` while the reader is
-    /// still catching up with the selection or shows a stale search
-    /// preview: the field stays, empty, so nothing shifts.
+    /// The message named in the field, including while its label fades.
+    /// A stale or loading preview reserves space with an empty field.
     target: Option<ReplyTarget>,
     on_fold: bool,
     field_fade: Option<(f32, motion::Transition)>,
@@ -97,19 +96,19 @@ impl Inbox {
             && target.is_none()
             && self.session.messages.get(cursor).is_some();
         let now = self.frame_now;
-        let field_fade = self
+        let previous = self
             .painted_reply_bar
             .as_ref()
-            .filter(|_| self.motion.motion.enabled())
-            .and_then(|previous| {
-                if previous.on_fold == on_fold {
-                    return previous.field_fade.filter(|(_, fade)| fade.running(now));
-                }
-                self.motion
-                    .motion
-                    .start(motion::FADE, now)
-                    .map(|fade| (previous.field_opacity(now), fade))
-            });
+            .filter(|_| self.motion.motion.enabled());
+        let field_fade = previous.and_then(|previous| {
+            if previous.on_fold == on_fold {
+                return previous.field_fade.filter(|(_, fade)| fade.running(now));
+            }
+            self.motion
+                .motion
+                .start(motion::FADE, now)
+                .map(|fade| (previous.field_opacity(now), fade))
+        });
         let keys_active = target.is_some()
             && self.session.overlay == Overlay::None
             && self.session.chord.is_empty()
@@ -123,13 +122,24 @@ impl Inbox {
             && first_binding(&self.session, Action::Reply).is_some_and(|binding| {
                 matches!(binding.keys.as_slice(), [key] if self.session.note_takes_key(*key, true))
             });
-        Some(ReplyBar {
+        let mut bar = ReplyBar {
             target,
             on_fold,
             field_fade,
             keys_active,
             reply_key_claimed,
-        })
+        };
+        if on_fold
+            && field_fade.is_some()
+            && let Some(previous) = previous
+            && let Some(target) = &previous.target
+            && current == Some(&target.thread)
+        {
+            bar.target = Some(target.clone());
+            bar.keys_active = previous.keys_active;
+            bar.reply_key_claimed = previous.reply_key_claimed;
+        }
+        Some(bar)
     }
 
     /// The message `r` would answer: after the reader scrolls by itself,
@@ -272,7 +282,7 @@ pub(super) fn render(
     };
 
     let target = bar.target.as_ref();
-    let clickable = live.0 && target.is_some();
+    let clickable = live.0 && !bar.on_fold && target.is_some();
     let segment = |name: &'static str,
                    action: Action,
                    key: Option<String>,
@@ -393,7 +403,7 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::super::tests::pending_inbox;
-    use super::{Action, ReplyBar, ReplyTarget, first_key, label};
+    use super::{Action, ReplyBar, ReplyTarget, first_key, label, motion};
     use crate::keymap::KeyId;
     use crate::model::search::Search;
     use crate::present::Pane;
@@ -474,6 +484,55 @@ mod tests {
                 let bar = inbox.reply_bar_frame(true).unwrap();
                 assert!(bar.target.is_some());
                 assert!(bar.keys_active);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn the_label_and_keys_fade_with_the_field_on_a_fold_row() {
+        let (mut app, inbox) = pending_inbox();
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let messages = (0..6)
+                    .map(|index| {
+                        let mut message = inbox.session.messages[0].clone();
+                        message.id = format!("<message-{index}@example.test>");
+                        message.unread = false;
+                        message.expanded = index == 5;
+                        message
+                    })
+                    .collect();
+                inbox.session.set_messages(messages);
+                inbox.session.pane = Pane::Conversation;
+                inbox.session.message_cursor = 0;
+                inbox.motion.motion = motion::Motion::new(true);
+                let initial = inbox.reply_bar_frame(true).unwrap();
+                assert!(initial.target.is_some());
+                assert!(initial.keys_active);
+                inbox.painted_reply_bar = Some(initial.clone());
+
+                inbox.session.message_cursor = 1;
+                assert!(inbox.session.reply_target_at(1).is_none());
+                let start = inbox.frame_now;
+                inbox.painted_reply_bar = inbox.reply_bar_frame(true);
+                inbox.frame_now = start + motion::FADE / 2;
+                let fading = inbox.reply_bar_frame(true).unwrap();
+                assert!(fading.on_fold);
+                assert_eq!(fading.target, initial.target);
+                assert!(fading.keys_active);
+                let opacity = fading.field_opacity(inbox.frame_now);
+                assert!(opacity > 0. && opacity < 1.);
+
+                inbox.frame_now = start + motion::FADE;
+                let hidden = inbox.reply_bar_frame(true).unwrap();
+                assert!(hidden.target.is_none());
+                assert_eq!(hidden.field_opacity(inbox.frame_now), 0.);
+
+                inbox.painted_reply_bar = Some(initial);
+                inbox.motion.motion = motion::Motion::new(false);
+                let instant = inbox.reply_bar_frame(true).unwrap();
+                assert!(instant.target.is_none());
+                assert_eq!(instant.field_opacity(inbox.frame_now), 0.);
             })
             .unwrap();
     }
