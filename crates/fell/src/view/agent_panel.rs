@@ -15,9 +15,10 @@ use fell_core::AgentGrant;
 use fell_core::notes::display_safe;
 use futures::StreamExt;
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, MouseButton, ParentElement, StatefulInteractiveElement,
-    Styled, Window, div, list, prelude::FluentBuilder, px, rgb,
+    AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, ParentElement, Render,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, div, list, prelude::FluentBuilder, px,
+    rgb,
 };
 
 use crate::agent_config::{self, Choice, Problem};
@@ -27,7 +28,7 @@ use crate::agent_panel::{
     self, ACCESS_ROWS, CardOutcome, Chip, Context as PanelContext, Cursor, Effect, Follow,
     HostState, Item, Key, Mode, Notice, Outcome, Session,
 };
-use crate::keymap::KeyId;
+use crate::keymap::{self, Action, KeyId};
 use crate::model::agents::Control;
 use crate::motion::{self, Glide, Transition};
 use crate::render::{ReaderSelection, SelectionScope, VisualStart};
@@ -44,6 +45,7 @@ mod mode_picker;
 const HEADER_PX: f32 = 68.;
 const PAD_PX: f32 = 14.;
 const ITEM_GAP_PX: f32 = 10.;
+pub(super) const MARK_WIDTH: f32 = 40.;
 const ASK_ACCOUNT_CHANGED: &str = "Ask was not sent because the account changed";
 const ASK_NEEDS_HARNESS: &str = "Choose a harness and enable Ask in AI settings";
 const ASK_SESSION_CHANGED: &str = "Ask was not sent because the agent session changed";
@@ -2631,36 +2633,29 @@ impl Inbox {
     /// The agent mark at the right end of the top line.
     pub(super) fn agent_mark(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let panel = &self.session.agent_panel;
-        let waiting = panel.waiting();
-        let running = panel.sessions.iter().any(Session::running);
-        let stopped = !panel.open
-            && panel.sessions.iter().any(|session| {
-                matches!(
-                    session.state,
-                    HostState::Stopped { .. } | HostState::NotStarted
-                )
-            });
-        let (glyph, color) = if stopped {
-            ("⊘", theme.error)
-        } else if running || waiting {
-            ("◆", theme.accent)
-        } else {
-            ("◇", theme.dimmed)
+        let (status, waiting) = AgentMark::status(panel);
+        let (glyph, color) = match status {
+            AgentMark::Stopped => ("⊘", theme.error),
+            AgentMark::Waiting | AgentMark::Running => ("◆", theme.accent),
+            AgentMark::Idle => ("◇", theme.dimmed),
         };
+        let inbox = cx.weak_entity();
         div()
             .id("agent-mark")
             .flex_none()
             .h(px(44.))
+            .w(px(MARK_WIDTH))
             .bg(rgb(theme.surface))
             .border_b(px(1.))
             .border_color(rgb(theme.border))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(3.))
-            .px(px(8.))
+            .justify_center()
+            .gap(px(4.))
             .cursor_pointer()
             .text_color(rgb(color))
+            .tooltip(move |_, cx| cx.new(|cx| AgentMarkTooltip::new(inbox.clone(), cx)).into())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|inbox, _, _, cx| {
@@ -2673,7 +2668,7 @@ impl Inbox {
             // The dot's slot is always there, so the top line never shifts.
             .child(
                 div()
-                    .size(px(5.))
+                    .size(px(4.))
                     .rounded_full()
                     .when(waiting, |dot| dot.bg(rgb(theme.accent))),
             )
@@ -2685,6 +2680,97 @@ impl Inbox {
         if let Some(max) = agent_layout::panel_drag_max(&self.agent_input(width, list_width)) {
             self.agent.width = Some((width - x).clamp(agent_layout::PANEL_MIN_PX, max).round());
         }
+    }
+}
+
+enum AgentMark {
+    Idle,
+    Running,
+    Waiting,
+    Stopped,
+}
+
+impl AgentMark {
+    fn status(panel: &agent_panel::Panel) -> (Self, bool) {
+        let waiting = panel.waiting();
+        let stopped = !panel.open
+            && panel.sessions.iter().any(|session| {
+                matches!(
+                    session.state,
+                    HostState::Stopped { .. } | HostState::NotStarted
+                )
+            });
+        let status = if stopped {
+            Self::Stopped
+        } else if waiting {
+            Self::Waiting
+        } else if panel.sessions.iter().any(Session::running) {
+            Self::Running
+        } else {
+            Self::Idle
+        };
+        (status, waiting)
+    }
+}
+
+struct AgentMarkTooltip {
+    inbox: WeakEntity<Inbox>,
+    fade: Option<Transition>,
+}
+
+impl AgentMarkTooltip {
+    fn new(inbox: WeakEntity<Inbox>, cx: &App) -> Self {
+        let fade = inbox.upgrade().and_then(|inbox| {
+            let motion = inbox.read(cx).motion.motion;
+            motion.start(motion::FADE, Instant::now())
+        });
+        Self { inbox, fade }
+    }
+}
+
+impl Render for AgentMarkTooltip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Inbox updates redraw this window, and GPUI renders the tooltip on each draw.
+        let Some(inbox) = self.inbox.upgrade() else {
+            return div();
+        };
+        let inbox = inbox.read(cx);
+        let theme = &inbox.theme;
+        let (status, _) = AgentMark::status(&inbox.session.agent_panel);
+        let text = match status {
+            AgentMark::Idle => {
+                let binding = keymap::binding_text(&inbox.session.keymap, Action::AgentPanel);
+                if binding.is_empty() {
+                    "Agent panel".into()
+                } else {
+                    format!("Agent panel · {binding}")
+                }
+            }
+            AgentMark::Running => "Agent running".into(),
+            AgentMark::Waiting => "Agent waiting for you".into(),
+            AgentMark::Stopped => "Agent stopped".into(),
+        };
+        let now = Instant::now();
+        let opacity = self
+            .fade
+            .filter(|fade| inbox.motion.motion.enabled() && fade.running(now));
+        if opacity.is_some() {
+            window.request_animation_frame();
+        }
+        div().pt(px(16.)).child(
+            div()
+                .px(px(8.))
+                .py(px(4.))
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme.border))
+                .bg(rgb(theme.surface))
+                .text_color(rgb(theme.foreground))
+                .font_family_opt(theme.ui_family.clone())
+                .text_size(px(theme.ui_px))
+                .opacity(motion::progress(opacity.as_ref(), now))
+                .child(text),
+        )
     }
 }
 
@@ -3848,6 +3934,21 @@ fn streamed_len(item: Option<&Item>) -> usize {
 mod tests {
     use super::*;
     use fell_agent::{McpSource, McpTool};
+
+    #[test]
+    fn agent_mark_tooltip_does_not_rebroadcast_inbox_notifications() {
+        use futures::FutureExt;
+
+        let (mut app, window) = crate::view::tests::pending_inbox();
+        let inbox = window.root(&mut app).unwrap();
+        let tooltip = app.new(|cx| AgentMarkTooltip::new(inbox.downgrade(), cx));
+        let mut inbox_notifications = gpui::observe(&inbox, &mut app);
+        let mut tooltip_notifications = gpui::observe(&tooltip, &mut app);
+
+        inbox.update(&mut app, |_, cx| cx.notify());
+        assert_eq!(inbox_notifications.next().now_or_never(), Some(Some(())));
+        assert!(tooltip_notifications.next().now_or_never().is_none());
+    }
 
     #[test]
     fn abandoning_an_unsent_ask_keeps_the_draft_and_reports_the_reason() {

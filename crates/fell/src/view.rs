@@ -7370,6 +7370,13 @@ impl Render for Inbox {
             })
             .flatten();
         let banner = self.motion.list_banner(banner, now);
+        let search_banner = self
+            .session
+            .search
+            .as_ref()
+            .filter(|_| self.session.threads.is_empty())
+            .and_then(search::empty_banner);
+        let banner = banner.or(self.motion.search_banner(search_banner, now));
         let (folder_leaving, folder_arriving) = self.motion.folder_list_opacities(now);
         if folder_leaving == 0.0 {
             self.folder_leaving_rows = None;
@@ -9052,6 +9059,10 @@ fn shell(
                         && !conv.picker_holds_reader
                         && (departing.is_none() || empty_list_pane == 1.0),
                     |row| {
+                        // The new preview joins its rows once the empty folder leaves.
+                        if motion.leaving_empty_folder(now) {
+                            return row.child(div().flex_1().min_w_0().bg(rgb(theme.background)));
+                        }
                         if let Some((revision, preview)) = cached_preview {
                             let pane = div()
                                 .id(("cached-search-conversation", revision))
@@ -9411,7 +9422,6 @@ fn useful_header_email(email: &str, fitted: &str) -> bool {
 struct HeaderAccount {
     name: Option<SharedString>,
     email: Option<SharedString>,
-    quiet: bool,
 }
 
 impl HeaderAccount {
@@ -9423,17 +9433,14 @@ impl HeaderAccount {
         fit_email: &impl Fn(&str, f32) -> Option<gpui::ShapedLine>,
     ) -> Self {
         let (name, email) = account_header(account.0, account.1);
-        let full = fit(name, room, FontWeight::SEMIBOLD).filter(|line| line.text == name);
-        let quiet = full.is_none();
-        let name = full.or_else(|| fit(name, room, FontWeight::NORMAL));
-        let email = name
+        let fitted_name = fit(name, room, FontWeight::NORMAL).filter(|line| line.text != "…");
+        let email = fitted_name
             .as_ref()
-            .filter(|_| !quiet)
+            .filter(|line| line.text == name)
             .and_then(|line| fit_email(email?, room - f32::from(line.width).ceil() - gap));
         Self {
-            name: name.map(|line| line.text),
+            name: fitted_name.map(|line| line.text),
             email: email.map(|line| line.text),
-            quiet,
         }
     }
 
@@ -9443,12 +9450,11 @@ impl HeaderAccount {
             .flex()
             .items_baseline()
             .gap(px(gap))
+            .text_color(rgb(theme.dimmed))
             .children(self.name.map(|name| {
                 div()
                     .flex_none()
                     .whitespace_nowrap()
-                    .when(self.quiet, |label| label.text_color(rgb(theme.dimmed)))
-                    .when(!self.quiet, |label| label.font_weight(FontWeight::SEMIBOLD))
                     .opacity(name_opacity)
                     .child(name)
             }))
@@ -9456,11 +9462,20 @@ impl HeaderAccount {
                 div()
                     .flex_none()
                     .whitespace_nowrap()
-                    .text_color(rgb(theme.dimmed))
                     .opacity(email_opacity)
                     .child(email)
             }))
     }
+}
+
+fn visible_header_unread(
+    session: &Session,
+    (folder, label): (&str, Option<&str>),
+    unread: Option<usize>,
+) -> Option<usize> {
+    let drafts = label.is_none() && session.roles.is(FolderRole::Drafts, folder);
+    let inbox = label.is_none() && session.roles.is(FolderRole::Inbox, folder);
+    unread.filter(|&unread| !drafts && (inbox || unread > 0))
 }
 
 fn header(
@@ -9472,14 +9487,15 @@ fn header(
     (width, window): (f32, &Window),
     account_frame: AccountHeaderFrame<'_>,
 ) -> gpui::Div {
-    const PAD: f32 = 16.;
+    const LEFT_PAD: f32 = LIST_BORDER_PX + THREAD_ROW_LEFT_PAD;
+    const RIGHT_PAD: f32 = 8.;
     const FOLDER_GAP: f32 = 24.;
-    const COUNT_GAP: f32 = 14.;
-    const ACCOUNT_MIN: f32 = 88.;
+    const COUNT_GAP: f32 = 12.;
+    const DETAIL_GAP: f32 = 8.;
     const DETAIL_MIN_WIDTH: f32 = 420.;
 
     let style = conversation_line_style(window, theme, px(theme.ui_px));
-    let room = (width - 2. * PAD - FOLDER_GAP).max(0.);
+    let room = (width - LEFT_PAD - RIGHT_PAD - agent_panel::MARK_WIDTH).max(0.);
     let fit = |text: &str, room: f32, weight| {
         clip_shaped(window, &style, text, room.floor(), weight, None)
             .filter(|line| f32::from(line.width).ceil() <= room)
@@ -9508,26 +9524,25 @@ fn header(
     let folder_group = |(folder, label): (&str, Option<&str>),
                         unread: Option<usize>,
                         count_fade: Option<(Option<usize>, f32)>| {
-        let drafts = label.is_none() && session.roles.is(FolderRole::Drafts, folder);
         let (old, shown) = count_fade.unwrap_or((None, 1.));
+        let unread = visible_header_unread(session, (folder, label), unread);
+        let old = visible_header_unread(session, (folder, label), old);
         let inbox = label.is_none() && session.roles.is(FolderRole::Inbox, folder);
         let measure = |unread| count_width(&count_text(unread));
         let count_room = (if inbox {
             inbox_count_room(count_width)
         } else {
-            measure(888)
-                .max(unread.map_or(0., measure))
-                .max(old.map_or(0., measure))
+            unread.map_or(0., measure).max(old.map_or(0., measure))
         })
-        .min(room);
-        let count_space = if drafts {
-            0.
+        .min((room - COUNT_GAP).max(0.));
+        let count_space = if count_room > 0. {
+            COUNT_GAP + count_room
         } else {
-            (COUNT_GAP + count_room).min(room)
+            0.
         };
-        let name_room = (room - ACCOUNT_MIN - count_space).max(0.);
+        let name_room = room - count_space;
         let title = if session.all_inboxes {
-            String::new()
+            all_inboxes::TITLE.to_owned()
         } else {
             label.map_or_else(
                 || {
@@ -9553,10 +9568,16 @@ fn header(
         let detail = label
             .map(|_| "Label".into())
             .or_else(|| session.folder_detail(folder))
-            .and_then(|text| fit(&text, name_room - name_width - 6., FontWeight::NORMAL));
+            .and_then(|text| {
+                fit(
+                    &text,
+                    name_room - name_width - DETAIL_GAP,
+                    FontWeight::NORMAL,
+                )
+            });
         let detail_space = detail
             .as_ref()
-            .map_or(0., |line| 6. + f32::from(line.width).ceil());
+            .map_or(0., |line| DETAIL_GAP + f32::from(line.width).ceil());
         let group = div()
             .flex_none()
             .flex()
@@ -9567,7 +9588,7 @@ fn header(
                     .flex_none()
                     .flex()
                     .items_baseline()
-                    .gap(px(6.))
+                    .gap(px(DETAIL_GAP))
                     .w(px(name_width + detail_space))
                     .overflow_hidden()
                     .children(name.map(|line| {
@@ -9596,21 +9617,17 @@ fn header(
                             .child(line.text)
                     })),
             )
-            .when(!drafts, |row| {
+            .when(count_room > 0., |row| {
                 row.child(
                     div()
                         .flex_none()
                         .relative()
                         .flex()
-                        .when(!inbox, |count| count.justify_end())
                         .w(px(count_room))
                         .children(unread.map(|unread| count(unread, count_room).opacity(shown)))
                         .children(old.map(|old| {
                             count(old, count_room)
-                                .absolute()
-                                .when(inbox, |count| count.left_0())
-                                .when(!inbox, |count| count.right_0())
-                                .top_0()
+                                .when(unread.is_some(), |count| count.absolute().left_0().top_0())
                                 .opacity(1. - shown)
                         })),
                 )
@@ -9630,29 +9647,28 @@ fn header(
         .as_ref()
         .map_or((0., label_header_opacity), |fade| fade.label_opacities(now));
     let fit_account = |account, folder_width| {
-        HeaderAccount::fit(
-            account,
-            room - folder_width,
-            COUNT_GAP,
-            &fit,
-            &|address, room| {
-                if session.all_inboxes {
-                    // The reader account is a composed name and address label.
-                    fit(address, room, FontWeight::NORMAL)
-                        .filter(|line| useful_header_email(address, &line.text))
-                } else if width >= DETAIL_MIN_WIDTH {
+        let room = room - folder_width - FOLDER_GAP;
+        if session.all_inboxes {
+            // All inboxes shows the selected thread's account as one line.
+            let (owner, _) = account;
+            HeaderAccount {
+                name: None,
+                email: fit(owner, room, FontWeight::NORMAL)
+                    .filter(|line| useful_header_email(owner, &line.text))
+                    .map(|line| line.text),
+            }
+        } else {
+            HeaderAccount::fit(account, room, COUNT_GAP, &fit, &|address, room| {
+                if width >= DETAIL_MIN_WIDTH {
                     clip_address(window, &style, address, room.floor(), theme.dimmed, 3)
                 } else {
                     None
                 }
-            },
-        )
+            })
+        }
     };
     let account_text = if session.all_inboxes {
-        (
-            all_inboxes::TITLE,
-            account_frame.owner.as_deref().unwrap_or_default(),
-        )
+        (account_frame.owner.as_deref().unwrap_or_default(), "")
     } else {
         (
             session.account_name.as_str(),
@@ -9660,11 +9676,10 @@ fn header(
         )
     };
     let account = fit_account(account_text, current_width);
-    // Each account fit shares its half of the fade with its folder. This
-    // keeps both fits at their own widths and the right edge anchored.
+    // Each account fit draws with its folder, keeping the right edge anchored.
     let (account, account_opacities) = if let Some(fade) = fade {
         let old = fit_account(account_text, old_width);
-        let name_changes = old.name != account.name || old.quiet != account.quiet;
+        let name_changes = old.name != account.name;
         let email_changes = name_changes || old.email != account.email;
         let (leaving, opacities) = fade.account_frame([name_changes, email_changes], now);
         (if leaving { old } else { account }, opacities)
@@ -9682,50 +9697,41 @@ fn header(
         ),
         _ => (account_opacities, None),
     };
-    let folder_slot = |group: gpui::Div, width: f32| {
-        div()
-            .flex_none()
-            .w(px(width))
-            .overflow_hidden()
-            .flex()
-            .justify_end()
-            .child(group)
-    };
-
+    let has_account = account.name.is_some() || account.email.is_some();
     div()
         .h(px(44.))
-        .px(px(PAD))
+        .pl(px(LEFT_PAD))
+        .pr(px(RIGHT_PAD))
         .flex()
         .items_center()
-        .gap(px(FOLDER_GAP))
+        .when(has_account, |row| row.gap(px(FOLDER_GAP)))
         .border_b(px(1.))
         .border_color(rgb(theme.border))
         .bg(rgb(theme.surface))
         .child(
             div()
-                .relative()
                 .flex_1()
                 .min_w_0()
+                .relative()
+                .overflow_hidden()
                 .flex()
-                .child(account.render(theme, COUNT_GAP, account_opacities))
-                .children(leaving_account.map(|old| old.absolute().left_0().top_0())),
+                .child(current.opacity(incoming))
+                .children(
+                    leaving.map(|(old, _)| old.absolute().left_0().top_0().opacity(outgoing)),
+                ),
         )
         .child(
             div()
                 .flex_none()
-                .w(px(current_width.max(old_width)))
                 .relative()
-                .overflow_hidden()
                 .flex()
-                .justify_end()
-                .child(folder_slot(current, current_width).opacity(incoming))
-                .children(leaving.map(|(old, width)| {
-                    folder_slot(old, width)
-                        .absolute()
-                        .right_0()
-                        .top_0()
-                        .opacity(outgoing)
-                })),
+                .h_full()
+                .items_center()
+                .child(account.render(theme, COUNT_GAP, account_opacities))
+                .children(
+                    leaving_account
+                        .map(|old| old.absolute().right_0().top_0().bottom_0().items_center()),
+                ),
         )
 }
 
@@ -9764,9 +9770,16 @@ fn thread_list(
     };
     if let Some(search) = &session.search {
         let count = session.threads.len();
-        pane = pane.child(search::feedback(theme, search, count, cx));
+        pane = pane
+            .relative()
+            .child(search::feedback(theme, search, count, cx));
         return if count == 0 {
-            pane.child(search::empty(search))
+            pane.children(content.banner.map(|(banner, opacity)| {
+                empty_state(theme, banner, None)
+                    .absolute()
+                    .inset_0()
+                    .opacity(opacity)
+            }))
         } else if let Some((revision, cached)) = content.cached_results {
             pane.child(
                 div()
@@ -9782,7 +9795,7 @@ fn thread_list(
         };
     }
     let leaving_banner = content.leaving_banner.map(|(banner, opacity)| {
-        empty_state(theme, banner)
+        empty_state(theme, banner, None)
             .absolute()
             .inset_0()
             .opacity(opacity)
@@ -9834,9 +9847,7 @@ fn thread_list(
                     banner.hint.clear();
                     settings::legacy_account_actions(theme, focus, cx)
                 });
-                empty_state(theme, banner)
-                    .children(actions)
-                    .opacity(opacity)
+                empty_state(theme, banner, actions).opacity(opacity)
             }))
             .children(leaving_banner)
             .children(leaving_rows)
@@ -12067,19 +12078,39 @@ fn bar_px(window: &Window, text: &str, size: f32, family: Option<&String>) -> f3
     f32::from(line.width)
 }
 
-fn empty_state(theme: &Theme, banner: Banner) -> gpui::Div {
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(6.))
-        .px(px(24.))
-        .child(div().text_color(rgb(theme.foreground)).child(banner.title))
-        .when(!banner.hint.is_empty(), |pane| {
-            pane.child(div().text_color(rgb(theme.dimmed)).child(banner.hint))
-        })
+fn empty_state(theme: &Theme, banner: Banner, actions: Option<gpui::Div>) -> gpui::Div {
+    div().flex_1().relative().child(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            // Center the group at 38% of the list's content area.
+            .h(gpui::relative(0.76))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(4.))
+            .px(px(24.))
+            .text_center()
+            .child(
+                div()
+                    .max_w_full()
+                    .text_color(rgb(theme.foreground))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(banner.title),
+            )
+            .when(!banner.hint.is_empty(), |group| {
+                group.child(
+                    div()
+                        .max_w_full()
+                        .text_color(rgb(theme.dimmed))
+                        .child(banner.hint),
+                )
+            })
+            .children(actions),
+    )
 }
 
 const SPLITTER_PX: f32 = 7.;
@@ -13491,11 +13522,12 @@ fn conversation(
     };
     // Below the scrolling messages, so it stays in view and a press on it
     // leaves the reader's selection for the reply to quote.
+    let bar_alpha = if shown.is_empty() { 0. } else { arrival };
     let reply_bar = leaving
         .map_or(frame.reply_bar.as_ref(), |(reader, _)| {
             reader.reply_bar.as_ref()
         })
-        .map(|bar| reply_bar::render(theme, session, columns, bar, arrival, live, window, cx));
+        .map(|bar| reply_bar::render(theme, session, columns, bar, bar_alpha, live, window, cx));
     div()
         .id("conversation")
         .relative()
@@ -20400,7 +20432,7 @@ mod tests {
     }
 
     #[test]
-    fn header_email_keeps_a_readable_address_prefix() {
+    fn all_inboxes_header_owner_keeps_a_readable_prefix() {
         let email = "robin@demo.test";
         for stub in ["…", "ro…", "robin…"] {
             assert!(!useful_header_email(email, stub));
@@ -20417,6 +20449,33 @@ mod tests {
         let unicode = "ééééééééééééé@demo.test";
         assert!(!useful_header_email(unicode, "éééééé…"));
         assert!(useful_header_email("rōbin@demo.test", "rōbin@…"));
+
+        let owner = "Robin Ellis · robin@demo.test";
+        assert!(useful_header_email(owner, "Robin Ellis ·…"));
+        assert!(!useful_header_email(owner, "Robin Ellis…"));
+    }
+
+    #[test]
+    fn header_unread_shows_zero_only_in_inbox() {
+        use crate::{keymap::Keymap, model::Session};
+
+        let mut s = Session::new(
+            "Robin",
+            "robin@demo.test",
+            SyncKind::LocalOffline,
+            Keymap::default(),
+        );
+        let count = |s: &Session, scope, unread| super::visible_header_unread(s, scope, unread);
+        assert_eq!(count(&s, ("INBOX", None), None), None);
+        assert_eq!(count(&s, ("INBOX", None), Some(0)), Some(0));
+        assert_eq!(count(&s, ("Sent", None), Some(0)), None);
+        assert_eq!(count(&s, (fell_core::store::SNOOZED, None), Some(0)), None);
+        assert_eq!(count(&s, ("INBOX", Some("work")), Some(0)), None);
+        assert_eq!(count(&s, ("INBOX", Some("work")), Some(2)), Some(2));
+        assert_eq!(count(&s, ("Sent", None), Some(1)), Some(1));
+        assert_eq!(count(&s, ("Drafts", None), Some(2)), None);
+        s.all_inboxes = true;
+        assert_eq!(count(&s, ("INBOX", None), Some(0)), Some(0));
     }
 
     #[test]
@@ -24825,9 +24884,10 @@ mod tests {
                                 INBOX_LABEL_X.with_borrow(|positions| {
                                     assert_eq!(positions.len(), 10);
                                     for width in positions.as_chunks::<5>().0 {
-                                        assert!(width[0].0 > px(0.));
                                         assert!(
-                                            width.iter().all(|(x, text)| *x == width[0].0
+                                            width.iter().all(|(x, text)| *x
+                                                == px(super::LIST_BORDER_PX
+                                                    + super::THREAD_ROW_LEFT_PAD)
                                                 && text.as_ref() == "Inbox"),
                                             "{width:?}"
                                         );

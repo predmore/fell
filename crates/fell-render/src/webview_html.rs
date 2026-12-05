@@ -70,12 +70,11 @@ fn web_page(content: &str, scheme: &str, body_css: &str, link_css: &str) -> Stri
   body {{ overflow-wrap: anywhere; {body_css} }}
   {link_css}
   span[data-fell-image-tile], img[src=""] {{
-    background-color: rgba(128, 128, 128, 0.12);
     box-sizing: border-box;
     border: 0 !important;
     border-radius: 4px;
     outline: 0 !important;
-    color: color-mix(in srgb, currentColor 65%, gray) !important;
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 22%, transparent);
   }}
   span[data-fell-image-tile] {{
     display: inline-block;
@@ -90,11 +89,13 @@ fn web_page(content: &str, scheme: &str, body_css: &str, link_css: &str) -> Stri
   span[data-fell-image-tile]:not([width])[height] {{ width: auto; }}
   span[data-fell-image-tile]::before {{
     position: absolute;
-    inset: 0;
-    padding: 4px 6px;
+    inset-inline: 8px;
+    top: 50%;
+    transform: translateY(-50%);
     font: 12px/16px system-ui, sans-serif;
     filter: grayscale(1);
-    text-align: start;
+    opacity: 0.8;
+    text-align: center;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -456,6 +457,7 @@ impl WebMail {
                      :where(span[data-fell-reader-image]) {{ --fell-reader-image-align: top; }}
                      span[data-fell-image-tile][data-fell-reader-image-line] {{
                          background: transparent;
+                         box-shadow: none;
                          aspect-ratio: auto;
                          width: fit-content;
                          height: {line_height};
@@ -465,8 +467,9 @@ impl WebMail {
                          content: attr(aria-label);
                          position: static;
                          display: block;
-                         padding: 0;
+                         transform: none;
                          filter: none;
+                         text-align: start;
                          font: inherit;
                          font-size: 0.875rem;
                          line-height: {line_height};

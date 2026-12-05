@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::scroll_anchor::NativeElementProbes;
 use fell_render::{Align, Block, ImageSource, Inline, ListItem, ListLabelStyle, StyledDocument};
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, FontStyle, FontWeight, GlobalElementId,
+    AnyElement, App, Bounds, Div, Element, ElementId, FontStyle, FontWeight, GlobalElementId,
     HighlightStyle, InspectorElementId, IntoElement, LayoutId, Pixels, RenderImage, SharedString,
     TextAlign, UnderlineStyle, Window, div, img, prelude::*, px,
 };
@@ -3744,6 +3744,19 @@ fn blocked_text(alts: &[&str]) -> String {
 }
 
 const REMOTE_CAPTION_HEIGHT: u32 = 20;
+const REMOTE_CAPTION_INSET: f32 = 8.;
+
+fn image_caption_overlay(caption: Div, centered: bool) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .when(centered, |overlay| overlay.justify_center())
+        .child(caption.w_full().when(centered, |caption| {
+            caption
+                .line_height(px(REMOTE_CAPTION_HEIGHT as f32))
+                .text_center()
+        }))
+}
 
 fn summarizes_sized_image(width: u32, height: u32) -> bool {
     (3..=32).contains(&width) && (3..=32).contains(&height)
@@ -4490,12 +4503,12 @@ fn remote_image_el(
     } else {
         caption_alpha
     };
+    // Keep the caption's alignment fixed through the reveal. An unsized image
+    // starts as a line of prose and fades out in place as the picture grows.
+    let centered = reserved.is_some();
+    let caption_inset = if centered { REMOTE_CAPTION_INSET } else { 0. };
     let mut caption = (drawn_height >= REMOTE_CAPTION_HEIGHT as f32 && placeholder_alpha > 0.)
-        .then(|| {
-            caption()
-                .px(px(if reserved.is_some() { 6. } else { 0. }))
-                .opacity(placeholder_alpha)
-        });
+        .then(|| caption().px(px(caption_inset)).opacity(placeholder_alpha));
     let mut tile = div()
         .relative()
         .overflow_hidden()
@@ -4513,12 +4526,17 @@ fn remote_image_el(
                     .absolute()
                     .inset_0()
                     .rounded_sm()
-                    .bg(paint(crate::theme::mix(fill, palette.dimmed, 0.07)))
+                    .border_1()
+                    .border_color(paint(palette.border))
                     .opacity(placeholder_alpha),
             )
         });
     if !layout.in_table_cell {
-        tile = tile.children(caption.take());
+        tile = tile.children(caption.take().map(|caption| {
+            image_caption_overlay(caption, centered)
+                .absolute()
+                .inset_0()
+        }));
     }
     if let Some(picture) = picture {
         let probe = state
@@ -4550,11 +4568,7 @@ fn remote_image_el(
             }));
     }
     tile.style().align_self = Some(gpui::AlignItems::FlexStart);
-    let tile = describe(
-        tile,
-        if reserved.is_some() { 6. } else { 0. },
-        REMOTE_CAPTION_HEIGHT as f32,
-    );
+    let tile = describe(tile, caption_inset, REMOTE_CAPTION_HEIGHT as f32);
     if layout.in_table_cell {
         // Use the width allocated by the table. A very short figure keeps
         // its declared rectangle and omits a caption that would be cut off.
@@ -4576,7 +4590,9 @@ fn remote_image_el(
                         if bounds.size.height < px(REMOTE_CAPTION_HEIGHT as f32) {
                             return None;
                         }
-                        let mut caption = caption.into_any_element();
+                        let mut caption = image_caption_overlay(caption, centered)
+                            .size_full()
+                            .into_any_element();
                         caption.prepaint_as_root(
                             bounds.origin,
                             bounds.size.map(gpui::AvailableSpace::Definite),
@@ -5873,19 +5889,19 @@ mod decode_tests {
     }
 
     #[test]
-    fn short_declared_remote_images_keep_their_exact_height_through_consent() {
+    fn declared_remote_images_keep_their_exact_box_through_consent() {
         use std::cell::Cell;
 
-        struct ShortImage {
+        struct Figure {
             size: (u32, u32),
-            heights: Rc<Cell<[Pixels; 3]>>,
+            boxes: Rc<Cell<[gpui::Size<Pixels>; 3]>>,
             pictures: RemotePictures,
         }
 
-        impl gpui::Render for ShortImage {
+        impl gpui::Render for Figure {
             fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
                 let (width, height) = self.size;
-                let heights = self.heights.clone();
+                let boxes = self.boxes.clone();
                 div()
                     .w(px(700.))
                     .flex()
@@ -5915,12 +5931,12 @@ mod decode_tests {
                         }),
                     )
                     .on_children_prepainted(move |bounds, _, _| {
-                        heights.set(std::array::from_fn(|index| bounds[index].size.height));
+                        boxes.set(std::array::from_fn(|index| bounds[index].size));
                     })
             }
         }
 
-        for (width, height) in [(600, 12), (1, 1)] {
+        for (width, height) in [(240, 120), (160, 40), (600, 12), (1, 1)] {
             let mut app = gpui::TestAppContext::single();
             let mut pictures = RemotePictures::default();
             Arc::make_mut(&mut pictures.decoded).insert(
@@ -5932,14 +5948,17 @@ mod decode_tests {
                     opaque_source: None,
                 },
             );
-            let heights = Rc::new(Cell::new([px(0.); 3]));
-            let (_, cx) = app.add_window_view(|_, _| ShortImage {
+            let boxes = Rc::new(Cell::new([gpui::Size::default(); 3]));
+            let (_, cx) = app.add_window_view(|_, _| Figure {
                 size: (width, height),
-                heights: heights.clone(),
+                boxes: boxes.clone(),
                 pictures,
             });
             cx.run_until_parked();
-            assert_eq!(heights.get(), [px(height as f32); 3]);
+            assert_eq!(
+                boxes.get(),
+                [gpui::size(px(width as f32), px(height as f32)); 3]
+            );
         }
     }
 
