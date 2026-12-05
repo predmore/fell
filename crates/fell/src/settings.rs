@@ -138,7 +138,10 @@ impl Preference {
                 .font_size
                 .map_or_else(|| "System".into(), |px| format!("{px} px")),
             Self::Density => values.density.label().into(),
-            Self::PaneSplit => format!("{}%", (values.pane_split + 5) / 10),
+            Self::PaneSplit => values.pane_split.map_or_else(
+                || "Automatic".into(),
+                |split| format!("{}%", (split + 5) / 10),
+            ),
             Self::AgentPanelWidth => values
                 .agent_panel_width
                 .map_or_else(|| "Automatic".into(), |width| format!("{width} px")),
@@ -192,7 +195,10 @@ impl Preference {
                 px => Value::from(px as i64),
             },
             Self::Density => values.density.cycle(backwards).as_str().into(),
-            Self::PaneSplit => split_value(step_split(values.pane_split, backwards)),
+            Self::PaneSplit => split_value(step_split(
+                values.pane_split.unwrap_or(DEFAULT_SPLIT_THOUSANDTHS),
+                backwards,
+            )),
             Self::AgentPanelWidth => match step(
                 &[0, 340, 400, 460, 520, 560],
                 values.agent_panel_width.map_or(0, u64::from),
@@ -254,9 +260,11 @@ impl Preference {
             Self::Density => values.density = Density::parse(item.as_str()?)?,
             Self::PaneSplit => {
                 let split = item.as_float()?;
-                values.pane_split = SPLIT_RANGE
-                    .contains(&split)
-                    .then(|| (split * 1000.0).round() as u16)?;
+                values.pane_split = Some(
+                    SPLIT_RANGE
+                        .contains(&split)
+                        .then(|| (split * 1000.0).round() as u16)?,
+                );
             }
             Self::AgentPanelWidth => {
                 values.agent_panel_width = if item.as_str() == Some("auto") {
@@ -293,10 +301,12 @@ impl Preference {
 /// The list's share of the window beside the conversation, as the divider
 /// allows it to be dragged.
 const SPLIT_RANGE: std::ops::RangeInclusive<f64> = 0.22..=0.52;
+pub(crate) const MIN_SPLIT: f32 = *SPLIT_RANGE.start() as f32;
+pub(crate) const MAX_SPLIT: f32 = *SPLIT_RANGE.end() as f32;
 /// [`SPLIT_RANGE`] in thousandths, the unit [`Values::pane_split`] keeps.
 pub const SPLIT_THOUSANDTHS: std::ops::RangeInclusive<u16> = 220..=520;
 /// Default list share for profiles without a saved split.
-pub(crate) const DEFAULT_SPLIT_THOUSANDTHS: u16 = 420;
+const DEFAULT_SPLIT_THOUSANDTHS: u16 = 420;
 /// `h` and `l` move the divider in steps of 2 % of the window.
 const SPLIT_STEP: u16 = 20;
 
@@ -313,6 +323,17 @@ fn step_split(current: u16, backwards: bool) -> u16 {
 
 fn split_value(thousandths: u16) -> Value {
     Value::from(f64::from(thousandths) / 1000.0)
+}
+
+pub(crate) fn automatic_list_width(width: f32) -> f32 {
+    (width * (f32::from(DEFAULT_SPLIT_THOUSANDTHS) / 1000.0)).clamp(340.0, 600.0)
+}
+
+pub(crate) fn automatic_split_step(share: f32, backwards: bool) -> Option<u16> {
+    if share < MIN_SPLIT {
+        return (!backwards).then_some(*SPLIT_THOUSANDTHS.start());
+    }
+    Some(step_split(split_thousandths(share), backwards))
 }
 
 /// A dragged split in thousandths, within the divider's range.
@@ -374,9 +395,9 @@ pub struct Values {
     pub theme: ColorScheme,
     pub font_size: Option<u64>,
     pub density: Density,
-    /// The list's share of the window in thousandths, within
-    /// [`SPLIT_THOUSANDTHS`]. ui.toml's dragged value is the default.
-    pub pane_split: u16,
+    /// A saved list share in thousandths, within [`SPLIT_THOUSANDTHS`].
+    /// A legacy value from ui.toml also counts as saved.
+    pub pane_split: Option<u16>,
     pub agent_panel_width: Option<u16>,
     /// None follows GTK, even if a legacy environment override is set.
     pub reduce_motion: Option<bool>,
@@ -392,7 +413,7 @@ impl Default for Values {
             theme: ColorScheme::System,
             font_size: None,
             density: Density::default(),
-            pane_split: DEFAULT_SPLIT_THOUSANDTHS,
+            pane_split: None,
             agent_panel_width: None,
             reduce_motion: Motion::environment_preference(),
             read_dwell_ms: 0,
@@ -511,6 +532,9 @@ fn parse_document(text: &str) -> io::Result<DocumentMut> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edit {
     Cycle(Preference, bool),
+    /// The step to take if the split is still automatic, and the direction
+    /// to step if a manual value was saved in the meantime.
+    CyclePaneSplit(Option<u16>, bool),
     Notifications(NotificationMode),
     /// The divider was dragged to this split, in thousandths.
     PaneSplit(u16),
@@ -525,6 +549,17 @@ pub fn save(path: &Path, defaults: Values, edit: Edit) -> io::Result<Snapshot> {
             preference,
             preference.advance(Snapshot::parse(&document, defaults).values, backwards),
         ),
+        Edit::CyclePaneSplit(automatic, backwards) => {
+            let snapshot = Snapshot::parse(&document, defaults);
+            let step = snapshot
+                .values
+                .pane_split
+                .map_or(automatic, |split| Some(step_split(split, backwards)));
+            let Some(split) = step else {
+                return Ok(snapshot);
+            };
+            (Preference::PaneSplit, split_value(split))
+        }
         Edit::Notifications(mode) => (Preference::Notifications, Value::from(mode.as_str())),
         Edit::PaneSplit(split) => (
             Preference::PaneSplit,
@@ -633,7 +668,47 @@ mod tests {
         save(&path, defaults, Edit::AgentPanelWidth(487)).unwrap();
         let settings = Snapshot::read(Some(&path), defaults);
         assert_eq!(settings.values.agent_panel_width, Some(487));
-        assert_eq!(settings.values.pane_split, 430);
+        assert_eq!(settings.values.pane_split, Some(430));
+    }
+
+    #[test]
+    fn the_first_split_edit_steps_from_the_automatic_share() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        let defaults = Values::default();
+        save(&path, defaults, Edit::Cycle(Preference::Density, false)).unwrap();
+        let initial = Snapshot::read(Some(&path), defaults);
+        assert_eq!(initial.values.pane_split, None);
+        assert_eq!(Preference::PaneSplit.display(initial.values), "Automatic");
+
+        let automatic = automatic_split_step(automatic_list_width(1920.0) / 1920.0, true);
+        let saved = save(&path, defaults, Edit::CyclePaneSplit(automatic, true)).unwrap();
+        assert_eq!(saved.values.pane_split, Some(300));
+        assert_eq!(Preference::PaneSplit.display(saved.values), "30%");
+
+        let wider = save(&path, defaults, Edit::CyclePaneSplit(Some(420), false)).unwrap();
+        assert_eq!(wider.values.pane_split, Some(320));
+        assert_eq!(Snapshot::read(Some(&path), defaults), wider);
+    }
+
+    #[test]
+    fn an_automatic_split_below_the_manual_floor_can_only_grow() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        let defaults = Values::default();
+        let share = automatic_list_width(3440.0) / 3440.0;
+        let step = |backwards| {
+            save(
+                &path,
+                defaults,
+                Edit::CyclePaneSplit(automatic_split_step(share, backwards), backwards),
+            )
+            .unwrap()
+            .values
+            .pane_split
+        };
+        assert_eq!(step(true), None);
+        assert_eq!(step(false), Some(220));
     }
 
     #[test]
@@ -642,11 +717,11 @@ mod tests {
         let path = temp.path().join("settings.toml");
         // The split dragged into ui.toml is the default until settings.toml has one.
         let legacy = Values {
-            pane_split: split_thousandths(0.4123),
+            pane_split: Some(split_thousandths(0.4123)),
             ..Values::default()
         };
         let start = Snapshot::read(Some(&path), legacy);
-        assert_eq!(start.values.pane_split, 412);
+        assert_eq!(start.values.pane_split, Some(412));
         assert_eq!(start.values.density, Density::Comfortable);
         assert_eq!(Preference::PaneSplit.display(start.values), "41%");
         assert_eq!(Preference::Density.display(start.values), "Comfortable");
@@ -657,26 +732,26 @@ mod tests {
                 .values
         };
         // A dragged value steps to the next whole 2 % either way.
-        assert_eq!(cycle(Preference::PaneSplit, false).pane_split, 420);
+        assert_eq!(cycle(Preference::PaneSplit, false).pane_split, Some(420));
         assert!(
             fs::read_to_string(&path)
                 .unwrap()
                 .contains("pane_split = 0.42")
         );
-        assert_eq!(cycle(Preference::PaneSplit, true).pane_split, 400);
+        assert_eq!(cycle(Preference::PaneSplit, true).pane_split, Some(400));
         // Steps stop at the divider's ends instead of wrapping.
         save(&path, legacy, Edit::PaneSplit(517)).unwrap();
-        assert_eq!(cycle(Preference::PaneSplit, false).pane_split, 520);
-        assert_eq!(cycle(Preference::PaneSplit, false).pane_split, 520);
+        assert_eq!(cycle(Preference::PaneSplit, false).pane_split, Some(520));
+        assert_eq!(cycle(Preference::PaneSplit, false).pane_split, Some(520));
         save(&path, legacy, Edit::PaneSplit(223)).unwrap();
-        assert_eq!(cycle(Preference::PaneSplit, true).pane_split, 220);
-        assert_eq!(cycle(Preference::PaneSplit, true).pane_split, 220);
+        assert_eq!(cycle(Preference::PaneSplit, true).pane_split, Some(220));
+        assert_eq!(cycle(Preference::PaneSplit, true).pane_split, Some(220));
         assert_eq!(
             save(&path, legacy, Edit::PaneSplit(900))
                 .unwrap()
                 .values
                 .pane_split,
-            520
+            Some(520)
         );
 
         assert_eq!(cycle(Preference::Density, false).density, Density::Spacious);
@@ -684,7 +759,7 @@ mod tests {
         assert_eq!(cycle(Preference::Density, true).density, Density::Spacious);
         let saved = Snapshot::read(Some(&path), legacy);
         assert_eq!(saved.values.density, Density::Spacious);
-        assert_eq!(saved.values.pane_split, 520);
+        assert_eq!(saved.values.pane_split, Some(520));
         assert!(saved.notice().is_none());
 
         fs::write(&path, "density = 'dense'\npane_split = 0.9\n").unwrap();

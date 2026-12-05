@@ -953,16 +953,19 @@ impl Inbox {
                 self.set_rows(rows);
             }
         }
-        let split = f32::from(values.pane_split) / 1000.0;
-        let target = self.split_shift.map_or(self.split, |(_, to, _)| to);
-        if self.split_saves == 0 && !self.dragged && (target - split).abs() >= 0.0005 {
+        let split = values.pane_split.map(|share| f32::from(share) / 1000.0);
+        let matches = match (self.split, split) {
+            (Some(current), Some(next)) => (current - next).abs() < 0.0005,
+            (current, next) => current == next,
+        };
+        if self.split_saves == 0 && !self.dragged && !matches {
             changed = true;
+            let width = self.window_width.max(1.0);
+            let from = self.list_width(width) / width;
             self.split_shift = motion
                 .start(motion::SLIDE, now)
-                .map(|transition| (self.split, split, transition));
-            if self.split_shift.is_none() {
-                self.split = split;
-            }
+                .map(|transition| (from, transition));
+            self.split = split;
         }
         let agent_width = values.agent_panel_width.map(f32::from);
         if self.agent.width_saves == 0 && !self.agent.dragging && self.agent.width != agent_width {
@@ -974,7 +977,10 @@ impl Inbox {
 
     /// Remember where the divider was dropped, as the Settings value too.
     pub(super) fn save_dragged_split(&mut self, cx: &mut Context<Self>) {
-        let edit = Edit::PaneSplit(settings::split_thousandths(self.split));
+        let Some(split) = self.split else {
+            return;
+        };
+        let edit = Edit::PaneSplit(settings::split_thousandths(split));
         if let Some(edits) = &self.settings_view.edits
             && edits
                 .unbounded_send(ConfigRequest::Preference(edit))
@@ -1014,6 +1020,19 @@ impl Inbox {
     ) {
         match request {
             Request::Save(edit) => {
+                let edit = match edit {
+                    Edit::Cycle(settings::Preference::PaneSplit, backwards) => {
+                        // Below the split-view threshold there is no divider
+                        // to step from. Start at the first split width.
+                        let width = self.window_width.max(crate::present::NARROW_WIDTH);
+                        let share = super::list_width(width, None) / width;
+                        Edit::CyclePaneSplit(
+                            settings::automatic_split_step(share, backwards),
+                            backwards,
+                        )
+                    }
+                    edit => edit,
+                };
                 if let Some(edits) = &self.settings_view.edits
                     && edits
                         .unbounded_send(ConfigRequest::Preference(edit))
@@ -3040,7 +3059,7 @@ fn value_column_width(
         Theme => &["Follow desktop", "Dark", "Light"],
         FontSize => &["System", "18 px"],
         Density => &["Compact", "Comfortable", "Spacious"],
-        PaneSplit => &["52%"],
+        PaneSplit => &["Automatic", "52%"],
         AgentPanelWidth => &["Automatic", "560 px"],
         ReduceMotion => &["Follow desktop", "On", "Off"],
         ReadDwell => &["Immediately", "10000 ms"],

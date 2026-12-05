@@ -65,7 +65,7 @@ struct PreviewKey {
     subject: String,
     theme: Theme,
     offset: gpui::Pixels,
-    split: f32,
+    split: Option<f32>,
     syncing: bool,
 }
 
@@ -137,7 +137,7 @@ impl Render for CachedPreview {
         self.0
             .update(cx, |inbox, cx| {
                 let width = f32::from(window.viewport_size().width);
-                let width = width - list_width(width, inbox.split) - SPLITTER_PX;
+                let width = width - inbox.list_width(width) - SPLITTER_PX;
                 let frame = Self::frame(inbox);
                 conversation(
                     &inbox.theme,
@@ -2778,7 +2778,7 @@ fn tab_before_the_store_is_ready_accepts_the_first_correspondent_reply() {
     let view = app.new(|cx| {
         let startup = crate::mailbox::Startup {
             keymap: Default::default(),
-            split: 0.42,
+            split: Some(0.42),
             read_dwell_ms: 0,
             error: None,
             account_missing: true,

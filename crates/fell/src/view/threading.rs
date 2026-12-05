@@ -479,7 +479,7 @@ mod tests {
                     Inbox::with_startup(
                         mailbox::Startup {
                             keymap: Default::default(),
-                            split: 0.42,
+                            split: Some(0.42),
                             read_dwell_ms: 0,
                             error: None,
                             account_missing: true,

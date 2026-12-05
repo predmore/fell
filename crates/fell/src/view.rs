@@ -1083,10 +1083,11 @@ struct Inbox {
     search_preview: gpui::Entity<search::CachedPreview>,
     search_rows: gpui::Entity<search::CachedRows>,
     conversation_revision: u64,
-    /// The list's share of the window, as drawn this frame.
-    split: f32,
-    /// The divider moving to a split that changed in Settings.
-    split_shift: Option<(f32, f32, Transition)>,
+    /// A saved or dragged list share. None sizes the list to the window.
+    split: Option<f32>,
+    /// The divider moving from its last drawn share to `split`.
+    split_shift: Option<(f32, Transition)>,
+    window_width: f32,
     /// Dragged splits sent to settings.toml and not yet read back.
     split_saves: usize,
     /// The divider is pressed.
@@ -1255,7 +1256,7 @@ impl Inbox {
         let legacy = crate::settings::Values {
             which_key_ms: startup.keymap.which_key_ms,
             read_dwell_ms: startup.read_dwell_ms,
-            pane_split: crate::settings::split_thousandths(startup.split),
+            pane_split: startup.split.map(crate::settings::split_thousandths),
             notifications: config
                 .as_ref()
                 .map_or_else(Default::default, |config| config.notifications),
@@ -1396,8 +1397,9 @@ impl Inbox {
             search_preview: cx.new(|_| search::CachedPreview::new(reader.clone())),
             search_rows: cx.new(|_| search::CachedRows(reader)),
             conversation_revision: 0,
-            split: f32::from(values.pane_split) / 1000.0,
+            split: values.pane_split.map(|share| f32::from(share) / 1000.0),
             split_shift: None,
+            window_width: window_size().0,
             split_saves: 0,
             dragging: false,
             dragged: false,
@@ -1514,6 +1516,7 @@ impl Inbox {
         self.reveal = previous.reveal;
         self.split = previous.split;
         self.split_shift = previous.split_shift;
+        self.window_width = previous.window_width;
         self.rows = previous.rows;
         self.density_shift = previous.density_shift;
         self.frames.clone_from(&previous.frames);
@@ -2776,7 +2779,7 @@ impl Inbox {
     fn warm_layer(
         &mut self,
         width: f32,
-        (show_list, show_conv): (bool, bool),
+        (show_list, show_conv, list_width): (bool, bool, f32),
         animating: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2793,7 +2796,7 @@ impl Inbox {
         let now = self.frame_now;
         let idle = self.warm_idle_since.elapsed();
         let conv_width = if show_list && show_conv {
-            width - list_width(width, self.split) - SPLITTER_PX
+            width - list_width - SPLITTER_PX
         } else {
             width
         };
@@ -2836,7 +2839,7 @@ impl Inbox {
                 }
                 let part = if let Some(row) = warm.rows.get(warm.rows_drawn).cloned() {
                     let list_width = if show_list && show_conv {
-                        list_width(width, self.split)
+                        list_width
                     } else {
                         width
                     };
@@ -3372,21 +3375,24 @@ impl Inbox {
             };
             self.set_rows(rows);
         }
-        if let Some((from, to, transition)) = self.split_shift {
-            self.split = if transition.running(now) {
-                motion::lerp(from, to, transition.progress(now))
-            } else {
-                self.split_shift = None;
-                to
-            };
+        if let Some((_, transition)) = self.split_shift
+            && !transition.running(now)
+        {
+            self.split_shift = None;
         }
     }
 
     fn settle_layout_shifts(&mut self) {
         self.settle_density();
-        if let Some((_, to, _)) = self.split_shift.take() {
-            self.split = to;
-        }
+        self.split_shift = None;
+    }
+
+    fn list_width(&self, width: f32) -> f32 {
+        let target = list_width(width, self.split);
+        self.split_shift.map_or(target, |(from, transition)| {
+            let from = list_width(width, Some(from));
+            motion::lerp(from, target, transition.progress(self.frame_now))
+        })
     }
 
     fn settle_density(&mut self) {
@@ -7213,16 +7219,13 @@ impl Render for Inbox {
         self.reader_selection.frame_started();
         self.agent.selection.frame_started();
         let window_width = f32::from(window.viewport_size().width);
+        self.window_width = window_width;
         // The agent panel takes its slot first; the mail panes lay out in
         // what's left, as in a narrower window.
         self.observe_agent_panel(now, cx);
-        let agent_arrangement =
-            self.agent_arrangement(window_width, list_width(window_width, self.split));
-        self.sync_agent_pair(
-            agent_arrangement,
-            list_width(window_width, self.split) + SPLITTER_PX,
-            now,
-        );
+        let window_list_width = self.list_width(window_width);
+        let agent_arrangement = self.agent_arrangement(window_width, window_list_width);
+        self.sync_agent_pair(agent_arrangement, window_list_width + SPLITTER_PX, now);
         let mail_shift = self.agent_mail_shift(now);
         let panel_dx = self.agent_panel_dx(now);
         self.motion.observe_focus(&self.session, now);
@@ -7316,9 +7319,9 @@ impl Render for Inbox {
         self.session.attachment_retry_notice = self.focused_attachment_retry_notice();
         // Beside the panel, the list keeps the width it has without it.
         let list_width = if matches!(agent_arrangement, agent_layout::Arrangement::Three { .. }) {
-            list_width(window_width, self.split).min((width - 400.0).max(280.0))
+            window_list_width.min((width - 400.0).max(280.0))
         } else {
-            list_width(width, self.split)
+            self.list_width(width)
         };
         let split_width = if panes.1 && width >= present::NARROW_WIDTH {
             list_width + SPLITTER_PX
@@ -8207,7 +8210,13 @@ impl Render for Inbox {
                 },
             )
         });
-        let warm = self.warm_layer(width, panes, animating || opening_pending, window, cx);
+        let warm = self.warm_layer(
+            width,
+            (panes.0, panes.1, list_width),
+            animating || opening_pending,
+            window,
+            cx,
+        );
         let subject = self.shown_subject();
         let cached_preview =
             self.search_preview_for(panes, animating || refreshing_body, &subject, &conv.web);
@@ -8879,7 +8888,7 @@ fn shell(
             }
             if inbox.agent.dragging {
                 let width = f32::from(window.viewport_size().width).max(1.0);
-                let list = self::list_width(width, inbox.split);
+                let list = inbox.list_width(width);
                 inbox.drag_agent_divider(f32::from(event.position.x), width, list);
                 cx.notify();
                 return;
@@ -8889,9 +8898,12 @@ fn shell(
             }
             let width = f32::from(window.viewport_size().width).max(1.0);
             let x = f32::from(event.position.x);
+            let Some(split) = dragged_list_split(width, x, inbox.split.is_none()) else {
+                return;
+            };
             inbox.split_shift = None;
             inbox.dragged = true;
-            inbox.split = (x / width).clamp(0.22, 0.52);
+            inbox.split = Some(split);
             cx.notify();
         }))
         // The left button's release ends a divider drag: in the capture
@@ -10617,8 +10629,25 @@ fn leaving_list_rows(
 }
 
 /// The list's width beside the conversation in a window `width` wide.
-fn list_width(width: f32, split: f32) -> f32 {
-    (width * split).clamp(280.0, (width - 400.0).max(280.0))
+fn list_width(width: f32, split: Option<f32>) -> f32 {
+    split
+        .map_or_else(
+            || crate::settings::automatic_list_width(width),
+            |split| width * split,
+        )
+        .clamp(280.0, (width - 400.0).max(280.0))
+}
+
+fn dragged_list_split(width: f32, x: f32, automatic: bool) -> Option<f32> {
+    use crate::settings::{MAX_SPLIT, MIN_SPLIT};
+
+    let share = x / width;
+    // On ultrawide windows the automatic divider can start below the
+    // manual range. Leave it there until the pointer reaches that range.
+    if automatic && share < MIN_SPLIT && list_width(width, None) < width * MIN_SPLIT {
+        return None;
+    }
+    Some(share.clamp(MIN_SPLIT, MAX_SPLIT))
 }
 
 /// One layer of a row slot while the list animates: a row `height` tall
@@ -19228,6 +19257,36 @@ mod tests {
     }
 
     #[test]
+    fn the_automatic_list_width_is_bounded() {
+        for (width, expected) in [
+            (800.0, 340.0),
+            (1280.0, 537.6),
+            (1440.0, 600.0),
+            (1920.0, 600.0),
+            (2560.0, 600.0),
+        ] {
+            assert!((super::list_width(width, None) - expected).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn saved_list_widths_only_use_the_existing_pane_limits() {
+        assert_eq!(super::list_width(1920.0, Some(0.42)), 1920.0 * 0.42);
+        assert_eq!(super::list_width(1280.0, Some(0.22)), 1280.0 * 0.22);
+        assert_eq!(super::list_width(880.0, Some(0.22)), 280.0);
+    }
+
+    #[test]
+    fn an_ultrawide_automatic_split_waits_for_a_valid_drag() {
+        assert_eq!(super::dragged_list_split(3440.0, 601.0, true), None);
+        assert_eq!(super::dragged_list_split(3440.0, 601.0, false), Some(0.22));
+        assert_eq!(
+            super::dragged_list_split(3440.0, 800.0, true),
+            Some(800.0 / 3440.0)
+        );
+    }
+
+    #[test]
     fn density_changes_keep_the_selected_row_where_it_was_drawn() {
         use crate::density::Density;
         use gpui::VisualTestContext;
@@ -19259,13 +19318,13 @@ mod tests {
         for density in [Density::Compact, Density::Spacious, Density::Comfortable] {
             inbox
                 .update(&mut app, |inbox, _, _| {
-                    let start = inbox.motion.clock.now();
                     let values = crate::settings::Values {
                         density,
                         ..inbox.settings_view.values()
                     };
                     assert!(inbox.apply_layout(values, motion::Motion::new(true)));
-                    let (from, to, _) = inbox.density_shift.unwrap();
+                    let (from, to, transition) = inbox.density_shift.unwrap();
+                    let start = transition.end() - motion::SLIDE;
                     assert_eq!(to, density.rows());
                     assert_eq!(inbox.rows, from);
                     for ms in [0, 16, 33, 50, 66, 83, 100, 130] {
@@ -20879,7 +20938,7 @@ mod tests {
             super::Inbox::with_store(
                 crate::mailbox::Startup {
                     keymap: Default::default(),
-                    split: 0.4,
+                    split: Some(0.4),
                     read_dwell_ms: 0,
                     error: None,
                     account_missing: true,
@@ -25536,7 +25595,7 @@ mod tests {
                 let split = if width < crate::present::NARROW_WIDTH {
                     0.0
                 } else {
-                    super::list_width(width, ratio) + super::SPLITTER_PX
+                    super::list_width(width, Some(ratio)) + super::SPLITTER_PX
                 };
                 let limit = ReaderColumns::reading_slide_limit(width, split, scale, ui_px);
                 let card_edges = [false, true].map(|reading| {
