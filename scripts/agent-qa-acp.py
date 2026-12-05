@@ -26,6 +26,8 @@ class Transcript:
         self.remaining = 64 * 1024
         self.start = time.monotonic()
         self.requests = {}
+        self.fell_reads = set()
+        self.fell_read_names = set()
         self.lock = threading.Lock()
 
     def record(self, **fields):
@@ -59,6 +61,15 @@ class Transcript:
             if method in METHODS:
                 if from_fell:
                     self.requests[message["id"]] = method
+                    if method == "session/new":
+                        self.fell_read_names = {
+                            f"mcp__{server['name']}__{tool}"
+                            for server in message["params"]["mcpServers"]
+                            if re.fullmatch(r"fell_[0-9a-f]{16}", server["name"])
+                            for tool in ("search", "read_thread", "get_thread_context")
+                        }
+                    elif method == "session/prompt":
+                        self.fell_reads.clear()
                 self.record(event=method, direction="fell" if from_fell else "agent")
             if method == "session/update" and not from_fell:
                 self.update(message.get("params", {}).get("update", {}))
@@ -87,7 +98,11 @@ class Transcript:
                     self.remaining -= len(chunk)
                 self.record(event=kind)
         else:
-            self.record(event=kind, kind=update.get("kind"), status=update.get("status"))
+            tool_id = update["toolCallId"]
+            if update.get("name") in self.fell_read_names:
+                self.fell_reads.add(tool_id)
+            self.record(event=kind, kind=update.get("kind"), status=update.get("status"),
+                        fell_read=tool_id in self.fell_reads)
 
 
 def pump(source, target, transcript, from_fell):

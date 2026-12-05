@@ -95,6 +95,7 @@ def set_up_harness(profile, name, adapter, log, grok_home):
         if grok_home is None:
             grok_home = profile / "grok-home"
             grok_home.mkdir()
+        launcher.append(f"export HOME={shlex.quote(str(profile))}")
         launcher.append(f"export GROK_HOME={shlex.quote(str(grok_home))}")
     launcher.append(f'exec {shlex.join(map(str, command))} "$@"')
     wrapper.write_text("\n".join(launcher) + "\n", encoding="utf-8")
@@ -112,23 +113,33 @@ def collect(log, timeout, *, startup=False):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if log.exists():
-            records = log.read_text(encoding="utf-8").splitlines()
-            for line in reversed(records):
+            records = []
+            for line in log.read_text(encoding="utf-8").splitlines():
                 try:
-                    item = json.loads(line)
+                    records.append(json.loads(line))
                 except ValueError:
                     continue  # A write may still be finishing.
+            for index, item in reversed(list(enumerate(records))):
                 event = item["event"]
                 if startup and event == "session/new/result" and item["ok"]:
                     return "ready"
                 if event == "session/prompt/result" and item["ok"]:
                     response = log.with_suffix(".jsonl.txt")
                     reply = response.read_text(encoding="utf-8").lower() if response.exists() else ""
-                    queried = any('"event": "tool_call"' in record for record in records)
+                    queried = False
+                    for prior in reversed(records[:index]):
+                        if prior["connection"] != item["connection"]:
+                            continue
+                        if prior["event"] == "session/prompt":
+                            break
+                        if prior.get("fell_read") and prior.get("status") == "completed":
+                            queried = True
+                            break
                     expected = ["mill lane", "80", "projector"]
-                    return "complete" if queried and all(fact in reply for fact in expected) else (
-                        "completed without expected mail evidence"
-                    )
+                    if (item["stop_reason"] == "end_turn" and queried
+                            and all(fact in reply for fact in expected)):
+                        return "complete"
+                    return "completed without expected mail evidence"
                 if event == "agent_exit":
                     return f"adapter exited ({item['status']})"
                 if event.endswith("/result") and not item["ok"]:
@@ -317,7 +328,9 @@ def scenario(args, evidence, binary, profile, process, log, env):
         status = collect(log, min(args.timeout, 20), startup=True)
         # A missing panel or startup error must never route typed text to
         # inbox keyboard shortcuts or the compose editor.
-        if status == "ready":
+        if status == "ready" and args.harness == "grok":
+            status = "ACP session ready; Grok mail prompt skipped (see #917)"
+        elif status == "ready":
             key_input(process.pid, "-k", "Escape", "-s", "150", "-k", "i", "-s", "150",
                       "-d", "8", SMOKE)
             key_input(process.pid, "-k", "Return")
@@ -383,6 +396,10 @@ def main():
         raise SystemExit("--sink requires --manual so the tester can inspect and send the draft.")
     if args.reader_ai and not args.manual:
         raise SystemExit("--reader-ai requires --manual.")
+    if args.harness == "grok" and args.manual and not args.grok_home:
+        raise SystemExit("Grok manual QA requires --grok-home in an isolated demo-only VM.")
+    if args.grok_home and not args.manual:
+        raise SystemExit("--grok-home requires --manual in an isolated demo-only VM.")
     if os.uname().sysname == "Darwin":
         if not evidence.is_relative_to("/Users") and not evidence.is_relative_to("/Volumes"):
             raise SystemExit("On macOS, keep evidence under /Users or /Volumes.")
