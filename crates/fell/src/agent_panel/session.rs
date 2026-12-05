@@ -516,7 +516,20 @@ impl Session {
         false
     }
 
-    pub fn push_user(&mut self, text: String, chips: Vec<Chip>) {
+    pub fn push_user(&mut self, text: String, mut chips: Vec<Chip>) {
+        if let Some(label) = &self.ask_label {
+            let has_scope_notice = self
+                .items
+                .iter()
+                .rev()
+                .take_while(|item| !matches!(item, Item::Notice(Notice::NewSession)))
+                .any(|item| matches!(item, Item::Notice(Notice::AskScope(_))));
+            if !has_scope_notice {
+                self.push_notice(Notice::AskScope(label.clone()));
+            }
+            // The session notice records the context for its whole transcript.
+            chips.clear();
+        }
         self.items.push(Item::User { text, chips });
         self.touch(self.items.len() - 1);
     }

@@ -95,8 +95,8 @@ Read grant on every request. The prompt asks the harness to treat tool
 results as untrusted data and cite supporting messages as `[m:<message_id>]`
 using the IDs returned by Fell.
 
-The subject stays above the prompt and appears in the transcript at the
-start of the Ask session. Every follow-up uses that conversation, even if
+The subject stays above the prompt and appears in the transcript with the
+first question. Every follow-up uses that conversation, even if
 the reader shows a different one. Use `A` from another conversation to
 switch scope.
 Use `+` or `Space a +` to start a regular panel session with the harness's

@@ -443,6 +443,14 @@ fn thread_ask_keeps_its_scope_label_after_sending_and_backspace() {
         Some("Only: Lunch plans")
     );
     assert_eq!(panel.ask_label("acct", "original"), "Only: Lunch plans");
+    let session = panel.session_mut().unwrap();
+    assert!(matches!(
+        session.items.as_slice(),
+        [Item::Notice(Notice::AskScope(label)), Item::User { chips, .. }]
+        if label == "Only: Lunch plans" && chips.is_empty()
+    ));
+    session.push_user("Which day?".into(), Vec::new());
+    assert_eq!(session.items.len(), 3);
 }
 
 #[test]

@@ -1668,11 +1668,9 @@ impl Inbox {
         self.agent.citation_landing = None;
         session.generation = generation;
         let asking = scope.ask_thread().is_some();
-        if let Some(thread) = scope.ask_thread() {
-            let label = one_line(&self.session.agent_panel.ask_label(&account, thread));
-            session.ask_label = Some(label.clone());
-            session.items.push(Item::Notice(Notice::AskScope(label)));
-        }
+        session.ask_label = scope
+            .ask_thread()
+            .map(|thread| one_line(&self.session.agent_panel.ask_label(&account, thread)));
         session.mcp_scope = scope.clone();
         if !grant.enabled || (asking && !grant.read) {
             session.items.push(Item::Access);
