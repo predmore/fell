@@ -4,7 +4,9 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -22,6 +24,33 @@ ANSWER = '{"street": "Mill Lane", "capacity": 80, "projector": "yes"}'
 
 
 class SmokeTest(unittest.TestCase):
+    def test_grok_rejects_manual_mode_before_vm_launch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "evidence"
+            args = ["agent-qa.py", "grok", "--manual", "--output", str(output)]
+            with (patch.object(sys, "argv", args), patch.object(qa.os, "execvpe") as launch,
+                  self.assertRaisesRegex(SystemExit, "Grok QA is limited to ACP startup")):
+                qa.main()
+            launch.assert_not_called()
+            self.assertFalse(output.exists())
+
+    def test_grok_startup_has_no_mail_grant_or_prompt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary)
+            log = profile / "acp.jsonl"
+            log.touch()
+            args = SimpleNamespace(harness="grok", manual=False, reader_ai=False, timeout=5)
+            with (patch.object(qa, "wait_for_window"), patch.object(qa, "wait_for_demo_store"),
+                  patch.object(qa, "called") as called, patch.object(qa, "key_input"),
+                  patch.object(qa, "collect", return_value="ready"),
+                  patch.object(qa, "sway", return_value="[]"),
+                  patch.object(qa, "submit_smoke") as submit):
+                result = qa.scenario(args, profile, profile / "fell", profile,
+                                     SimpleNamespace(pid=1), log, {})
+            self.assertIn("Grok mail prompt skipped", result)
+            called.assert_not_called()
+            submit.assert_not_called()
+
     def test_venue_facts_with_and_without_trailing_text(self):
         self.assertTrue(qa.correct_venue_answer(ANSWER))
         self.assertTrue(qa.correct_venue_answer(

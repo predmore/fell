@@ -47,8 +47,6 @@ def parse():
                         help="new evidence directory outside the checkout")
     parser.add_argument("--adapter", type=Path,
                         help="absolute Linux path to the harness executable")
-    parser.add_argument("--grok-home", type=Path,
-                        help="isolated Linux Grok configuration directory for signed-in QA")
     parser.add_argument("--binary", type=Path,
                         help="existing Linux Fell executable with fell-mcp beside it")
     parser.add_argument("--machine", default=os.environ.get("FELL_DEV_MACHINE", "fell"),
@@ -88,7 +86,7 @@ def key_input(pid, *keys):
     called(FELL_DEV, "keys", *keys)
 
 
-def set_up_harness(profile, name, adapter, log, grok_home, *, smoke):
+def set_up_harness(profile, name, adapter, log, *, smoke):
     program, extra_args = HARNESSES[name]
     wrapper = profile / program
     command = [SCRIPTS / "agent-qa-acp.py", log]
@@ -99,9 +97,8 @@ def set_up_harness(profile, name, adapter, log, grok_home, *, smoke):
     if name == "grok":
         home = profile / "grok-user"
         home.mkdir()
-        if grok_home is None:
-            grok_home = profile / "grok-home"
-            grok_home.mkdir()
+        grok_home = profile / "grok-home"
+        grok_home.mkdir()
         launcher.append(f"export HOME={shlex.quote(str(home))}")
         launcher.append(f"export GROK_HOME={shlex.quote(str(grok_home))}")
     launcher.append(f'exec {shlex.join(map(str, command))} "$@"')
@@ -322,7 +319,7 @@ def live(args, evidence, adapter, binary):
                 tempfile.TemporaryDirectory(prefix="agent-qa-", dir=profiles)
             )
             profile = Path(directory)
-            set_up_harness(profile, args.harness, adapter, log, args.grok_home,
+            set_up_harness(profile, args.harness, adapter, log,
                            smoke=not args.manual and args.harness != "grok")
             env = {**os.environ, "PATH": f"{profile}:{os.environ['PATH']}"}
             env.update({
@@ -377,7 +374,7 @@ def scenario(args, evidence, binary, profile, process, log, env):
         (evidence / "settings.txt").write_text(
             "Enabled Ask and Summary in this run's demo database.\n", encoding="utf-8"
         )
-    if not args.manual:
+    if not args.manual and args.harness != "grok":
         called(binary.with_name("fell-mcp"), "grant", args.harness, "--read",
                "--account", "local", "--store", store, env=env)
     # The first key chord can land during the initial inbox focus change.
@@ -470,10 +467,8 @@ def main():
         raise SystemExit("--sink requires --manual so the tester can inspect and send the draft.")
     if args.reader_ai and not args.manual:
         raise SystemExit("--reader-ai requires --manual.")
-    if args.harness == "grok" and args.manual and not args.grok_home:
-        raise SystemExit("Grok manual QA requires --grok-home in an isolated demo-only VM.")
-    if args.grok_home and not args.manual:
-        raise SystemExit("--grok-home requires --manual in an isolated demo-only VM.")
+    if args.harness == "grok" and args.manual:
+        raise SystemExit("Grok QA is limited to ACP startup while #917 is open.")
     if os.uname().sysname == "Darwin":
         if not evidence.is_relative_to("/Users") and not evidence.is_relative_to("/Volumes"):
             raise SystemExit("On macOS, keep evidence under /Users or /Volumes.")
@@ -483,11 +478,6 @@ def main():
                            *sys.argv[1:], "--output", str(evidence)], host_env)
 
     os.umask(0o077)
-    if args.grok_home:
-        args.grok_home = args.grok_home.resolve()
-        if (args.harness != "grok" or not args.grok_home.is_dir()
-                or args.grok_home == (Path.home() / ".grok").resolve()):
-            raise SystemExit("--grok-home requires a separate Grok configuration directory.")
     command = args.adapter or shutil.which(HARNESSES[args.harness][0])
     if not command or not Path(command).is_absolute() or not os.access(command, os.X_OK):
         raise SystemExit("Install the Linux adapter or supply its absolute path with --adapter.")

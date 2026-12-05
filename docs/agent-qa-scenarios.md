@@ -30,7 +30,7 @@ Give each invocation a new directory under an existing parent directory. On macO
 
 The quick check gives the adapter Read access to the demo account, opens the panel, and asks where Priya booked the launch. It checks for a completed Fell read and the final JSON answer with Mill Lane, capacity 80, and a projector. If the adapter requires a permission decision or omits the Fell tool identifier, use manual mode to verify that call in the panel. Allow only the specific Fell call once. End the run if the harness requires sign-in and record the stage where it stopped.
 
-Grok Build 1.0.104 executed native filesystem tools during a demo query without sending ACP permission requests. The quick check stops at ACP startup for Grok. The runner assigns Grok a throwaway home. Use signed-in `--manual --grok-home` only in a disposable VM containing synthetic files and mail. Stop the turn if it uses native tools. [Issue #917](https://github.com/predmore/fell/issues/917), [Grok settings reference](https://docs.grok.com/build/settings/reference#paths-and-auth)
+Grok Build 1.0.104 executed native filesystem tools during a demo query without sending ACP permission requests. The runner limits Grok to ACP startup with an empty home and no mail grants. [Issue #917](https://github.com/predmore/fell/issues/917)
 
 ## Check citations and read-only triage
 
