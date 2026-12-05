@@ -509,8 +509,8 @@ mod tests {
         let _ = hub.take_closed();
         let counting = backend.clone();
         let (outcome, copy) =
-            crate::compose_ui::transmit_from_hub(&hub, &sent, prepared, |account| {
-                asked.lock().unwrap().push(account.clone());
+            crate::compose_ui::transmit_from_hub(&hub, &sent, prepared, |draft| {
+                asked.lock().unwrap().push(draft.account_id.clone());
                 Ok(Box::new(counting))
             });
         assert!(outcome.is_ok());
@@ -573,8 +573,8 @@ mod tests {
             .with_session(id, crate::compose_ui::prepare_from_editor)
             .unwrap()?;
         let counting = backend.clone();
-        crate::compose_ui::transmit_from_hub(hub, id, prepared, move |account| {
-            asked.lock().unwrap().push(account.clone());
+        crate::compose_ui::transmit_from_hub(hub, id, prepared, move |draft| {
+            asked.lock().unwrap().push(draft.account_id.clone());
             Ok(Box::new(counting))
         })
         .0

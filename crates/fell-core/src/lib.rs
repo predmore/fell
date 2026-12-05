@@ -54,7 +54,7 @@ pub use agent::{
 pub use backend::{
     BridgeBackend, DEMO_MAILBOX_ADDRESS, FetchedBody, FixtureBackend, FolderRemoval, ImapBackend,
     KnownCopies, MailBackend, MailboxDelta, ProtonApiBackend, RemovalKind, Settle, SyncCursor,
-    SyncProgress, backend_for, is_demo_account,
+    SyncProgress, backend_for, backend_for_send, is_demo_account,
 };
 pub use embed::{
     BodyEmbedder, EMBEDDING_DIMS, EMBEDDING_MODEL, EMBEDDING_VERSION, EmbedderId, Embedding,
