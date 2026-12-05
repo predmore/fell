@@ -1686,11 +1686,16 @@ fn first_line(body: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn realistic_replies_land_in_header_linked_threads() {
+    fn seeded_fixtures() -> (Store, Account, SyncReport) {
         let store = Store::open_in_memory().unwrap();
         let account = fixture_account();
-        seed_if_empty(&store, &account).unwrap();
+        let report = seed_if_empty(&store, &account).unwrap();
+        (store, account, report)
+    }
+
+    #[test]
+    fn realistic_replies_land_in_header_linked_threads() {
+        let (store, account, _) = seeded_fixtures();
 
         for (rows, first_unread, recipient_count) in [(OFFSITE, 10, 5), (PICKUP, 4, 1)] {
             let root = ThreadId::from_message_id(&MessageId::new(rows[0].id));
@@ -1738,9 +1743,7 @@ mod tests {
 
     #[test]
     fn fixtures_land_in_the_store_and_span_folders() {
-        let store = Store::open_in_memory().unwrap();
-        let account = fixture_account();
-        let report = seed_if_empty(&store, &account).unwrap();
+        let (store, account, report) = seeded_fixtures();
         assert!(report.new_messages.is_some_and(|count| count > 10));
         let inbox = store.folder_threads(&account.id, "INBOX").unwrap();
         assert!(inbox.len() >= 10);
@@ -1774,9 +1777,7 @@ mod tests {
     #[test]
     fn the_html_fixtures_are_stored_and_fold_as_their_clients_write_them() {
         use fell_render::Fold;
-        let store = Store::open_in_memory().unwrap();
-        let account = fixture_account();
-        seed_if_empty(&store, &account).unwrap();
+        let (store, account, _) = seeded_fixtures();
         let body = |id: &str| {
             let job =
                 crate::mail_body::read_job(&store, &account.id, id, &[]).expect("stored HTML");
