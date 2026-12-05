@@ -1343,11 +1343,16 @@ mod tests {
     }
 
     #[test]
-    fn reader_links_meet_contrast_on_resting_and_focused_cards() {
+    fn reader_links_and_image_captions_meet_contrast_on_resting_and_focused_cards() {
         for theme in every_test_theme() {
             let normal = crate::mail_body::palette(&theme);
             let history = crate::mail_body::history_palette(&theme);
             for fill in [theme.background, theme.surface] {
+                assert!(
+                    contrast(note_text(theme.dimmed, fill), fill) >= NOTE_TEXT_CONTRAST,
+                    "{}",
+                    theme.name
+                );
                 for accent in [normal.accent, history.accent] {
                     assert!(
                         contrast(accent, fill) >= LINK_TEXT_CONTRAST,
