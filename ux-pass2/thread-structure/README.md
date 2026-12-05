@@ -14,6 +14,7 @@ The demo fixture is **Q1 offsite: venue, budget and agenda**. The before images 
 - The [`z` which-key menu](after/1440-which-key.png) and [`Space z` which-key menu](after/1440-leader-which-key.png).
 - [Paperclip on a collapsed message](after/1440-attachment-collapsed.png) and [participant count at 480 px](after/480-thread12-participants.png).
 - [Keyboard recording](after/1440-fold-keys.mp4) with `j`, `k`, `Enter`, `za`, `zR`, and `zM` at normal speed.
+- [Full-width keyboard recording](after/1440-window-keys.mp4) shows `Ctrl-w |` and `Ctrl-w =` with Control held or released. See the [window which-key menu](after/1440-window-which-key.png) and the full-width reader at [1440 px](after/1440-full-width.png) and [1920 px](after/1920-full-width.png).
 - [Frame strip](after/1440-expand-frames.png) of `Enter` revealing earlier rows. This capture extends the fold duration tenfold using a temporary local change. The selected row stays at the same viewport height as Ruben’s header replaces the earlier-messages label.
 
 [SHA-256 manifest](SHA256SUMS)
