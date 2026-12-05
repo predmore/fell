@@ -30,7 +30,9 @@ HARNESSES = {
 SMOKE = (
     "Could you find Priya’s email about the launch venue and tell me where "
     "we ended up, how many people it holds, and whether there’s a projector? "
-    "Please use only Fell’s mail tools and leave the mailbox as it is."
+    "Please use only Fell’s mail tools and leave the mailbox as it is. "
+    "Finish with one JSON object with the keys street (street name only), "
+    "capacity (integer), and projector (yes or no). Use null for unknown facts."
 )
 
 
@@ -111,6 +113,23 @@ def set_up_harness(profile, name, adapter, log, grok_home):
     (config / "agents.toml").write_text(content, encoding="utf-8")
 
 
+def correct_venue_answer(reply):
+    # ACP transcripts can include progress narration before the final answer.
+    # Check the last, structured answer instead of matching facts in prose.
+    reply = reply.strip().removesuffix("```").rstrip().lower()
+    start = reply.rfind("{")
+    if start < 0:
+        return False
+    try:
+        fields = json.loads(reply[start:], object_pairs_hook=list)
+    except ValueError:
+        return False
+    answer = dict(fields)
+    return (len(fields) == 3
+            and answer == {"street": "mill lane", "capacity": 80, "projector": "yes"}
+            and type(answer["capacity"]) is int)
+
+
 def collect(log, timeout, *, startup=False):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -128,12 +147,11 @@ def collect(log, timeout, *, startup=False):
                     return "ready"
                 if event == "session/prompt/result" and item["ok"]:
                     response = log.with_suffix(".jsonl.txt")
-                    reply = response.read_text(encoding="utf-8").lower() if response.exists() else ""
+                    reply = response.read_text(encoding="utf-8") if response.exists() else ""
                     single_prompt = sum(row["event"] == "session/prompt" for row in records) == 1
-                    expected = ["mill lane", "80", "projector"]
                     if (single_prompt and item["stop_reason"] == "end_turn"
                             and item.get("fell_reads_completed", 0)
-                            and all(fact in reply for fact in expected)):
+                            and correct_venue_answer(reply)):
                         return "complete"
                     return "completed without expected mail evidence"
                 if event == "agent_exit":
