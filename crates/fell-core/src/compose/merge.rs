@@ -133,8 +133,19 @@ pub(super) fn project_agent_edits(before: &str, observed: &str, after: &str) -> 
     if observed == before {
         return after.to_owned();
     }
-    let map = equal_line_map(before, observed, before.split_inclusive('\n').count());
     let mut lines = split_keep(observed);
+    // Use the same alignment as the overlap check. A diff in the reverse
+    // direction can pick a different match when lines repeat.
+    let mut map = vec![None; before.split_inclusive('\n').count()];
+    for (observed_line, current_line) in equal_line_map(observed, before, lines.len())
+        .into_iter()
+        .take(lines.len())
+        .enumerate()
+    {
+        if let Some(current_line) = current_line {
+            map[current_line] = Some(observed_line);
+        }
+    }
     for edit in line_edits(before, after).into_iter().rev() {
         let start = edit.base_start;
         let end = edit.base_end;

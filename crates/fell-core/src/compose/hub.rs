@@ -1949,6 +1949,32 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_agent_batch_follows_its_edit_across_a_moved_blank_line() {
+        let (_temp, hub) = hub_with_d1();
+        grant_d1(&hub);
+        let set_body = |body: &str| {
+            hub.with_session("d1", |session| session.set_body_from_user(body.into()));
+        };
+        set_body("Thanks for the notes.\n\n");
+        let read = call_d1(&hub, json!({"op": "get_draft"}));
+        set_body("\nThanks for the notes.\n");
+
+        let edited = call_d1(
+            &hub,
+            json!({
+                "op": "edit_draft",
+                "base_revision": read["revision"],
+                "edits": [
+                    {"old": "Thanks for the notes.", "new": "Thank you for the notes."},
+                    {"old": "Thank you for the notes.", "new": "Thank you for the notes, Ada."}
+                ],
+            }),
+        );
+        assert_eq!(edited["ok"], true, "{edited}");
+        assert_eq!(edited["body"], "\nThank you for the notes, Ada.\n");
+    }
+
+    #[test]
     fn request_send_and_edit_never_transmit() {
         let (_temp, hub) = hub_with_d1();
         grant_d1(&hub);
