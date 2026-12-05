@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Pixels, Size};
 
+use crate::agent_layout::Focus;
 use crate::keymap::KeyId;
 use crate::model::{Banner, FolderIntent, Overlay, PickerChoice, Session, Toast};
 use crate::motion::{self, Ghost, Glide, ListShift, Motion, OpacityFade, Transition};
@@ -30,6 +31,7 @@ const STATUS_SWAP_OUT: Duration = Duration::from_millis(60);
 pub struct ThreadGhost {
     pub row: ThreadRow,
     pub selected: bool,
+    pub primary: bool,
 }
 
 /// The folder label and count leaving the header as a pair.
@@ -325,8 +327,9 @@ pub struct InboxMotion {
     reading_slide: Option<motion::ReadingSlide>,
     reading_list_fade: Option<(f32, Transition)>,
     reading_reflow: Option<(motion::ReadingReflow, Transition)>,
-    /// The conversation's focus edge changing colour.
-    focus: Option<Transition>,
+    focused_pane: Option<Focus>,
+    /// The previous strengths of the list, reader and agent cues.
+    focus: Option<([f32; 3], Transition)>,
     /// The row the selection just left, its highlight fading out.
     selection_out: Option<(String, Transition)>,
     last_selected: Option<String>,
@@ -480,6 +483,7 @@ impl InboxMotion {
             reading_slide: None,
             reading_list_fade: None,
             reading_reflow: None,
+            focused_pane: Some(Focus::List),
             focus: None,
             selection_out: None,
             last_selected: None,
@@ -519,8 +523,27 @@ impl InboxMotion {
     /// `panes`: which panes this frame shows (list, conversation).
     #[cfg(test)]
     pub fn observe(&mut self, session: &Session, panes: (bool, bool), now: Instant) {
+        self.observe_focus(session, now);
         self.observe_layout(session, panes, now);
         self.observe_notice(session.status_notice(), !session.chord.is_empty(), now);
+    }
+
+    pub fn observe_focus(&mut self, session: &Session, now: Instant) {
+        let search_focused = session.search.as_ref().is_some_and(|search| search.editing);
+        let focused_pane = (!search_focused).then(|| session.pane_focus());
+        if focused_pane != self.focused_pane {
+            self.focus = self.motion.start(motion::FADE, now).map(|fade| {
+                (
+                    [
+                        self.pane_focus(Focus::List, now),
+                        self.pane_focus(Focus::Conversation, now),
+                        self.pane_focus(Focus::Agent, now),
+                    ],
+                    fade,
+                )
+            });
+            self.focused_pane = focused_pane;
+        }
     }
 
     pub fn observe_layout(&mut self, session: &Session, panes: (bool, bool), now: Instant) {
@@ -645,9 +668,6 @@ impl InboxMotion {
                     _ => None,
                 };
                 self.pane_out = leaving.and_then(|pane| start(motion::FADE).map(|t| (pane, t)));
-            }
-            if layout.0 != self.last_layout.0 {
-                self.focus = start(motion::QUICK);
             }
             self.last_layout = layout;
         }
@@ -962,7 +982,7 @@ impl InboxMotion {
         self.overlay = self.overlay.filter(|fade| fade.running(now));
         running |= self.overlay.is_some();
         running |= keep_with(&mut self.overlay_out, now);
-        running |= keep(&mut self.focus, now);
+        running |= keep_with(&mut self.focus, now);
         running |= keep(&mut self.arrival, now);
         self.bodies.retain(|_, body| {
             body.fade.running(now) || body.height.is_some_and(|(_, growth)| growth.running(now))
@@ -1788,15 +1808,17 @@ impl InboxMotion {
         }
     }
 
-    /// How far the conversation is towards "focused": its edge and the
-    /// message card under the cursor follow this.
-    pub fn focus_edge(&self, pane: Pane, now: Instant) -> f32 {
-        let p = motion::progress(self.focus.as_ref(), now);
-        if pane == Pane::Conversation {
-            p
-        } else {
-            1.0 - p
-        }
+    /// How strongly a pane draws its focus cue this frame.
+    pub fn pane_focus(&self, pane: Focus, now: Instant) -> f32 {
+        let target = f32::from(self.focused_pane == Some(pane));
+        self.focus.map_or(target, |(from, fade)| {
+            let index = match pane {
+                Focus::List => 0,
+                Focus::Conversation => 1,
+                Focus::Agent => 2,
+            };
+            motion::lerp(from[index], target, fade.progress(now))
+        })
     }
 }
 
@@ -3166,6 +3188,46 @@ mod tests {
     }
 
     #[test]
+    fn pane_focus_fades_from_the_current_state_and_settles_on_a_key() {
+        let mut motion = InboxMotion::new(Motion::new(true));
+        let mut session = session();
+        let now = Instant::now();
+        session.pane = Pane::Conversation;
+        motion.observe(&session, (true, true), now);
+        assert_eq!(motion.pane_focus(Focus::List, now), 1.0);
+        assert_eq!(motion.pane_focus(Focus::Conversation, now), 0.0);
+        let mid = now + motion::FADE / 2;
+        let list = motion.pane_focus(Focus::List, mid);
+        assert!(list > 0.0 && list < 1.0);
+        assert!(motion.tick(mid));
+        assert_eq!(motion.pane_focus(Focus::List, now + motion::FADE), 0.0);
+
+        session.agent_focused = true;
+        motion.observe(&session, (true, true), mid);
+        assert_eq!(motion.pane_focus(Focus::List, mid), list);
+        motion.settle(mid);
+        assert_eq!(motion.pane_focus(Focus::List, mid), 0.0);
+        assert_eq!(motion.pane_focus(Focus::Conversation, mid), 0.0);
+        assert_eq!(motion.pane_focus(Focus::Agent, mid), 1.0);
+    }
+
+    #[test]
+    fn reduced_motion_uses_quiet_selection_until_search_results_have_focus() {
+        let mut motion = InboxMotion::new(Motion::new(false));
+        let mut session = session();
+        let now = Instant::now();
+        session.search = Some(crate::model::search::Search::default());
+        session.search.as_mut().unwrap().editing = true;
+        motion.observe(&session, (true, true), now);
+        assert_eq!(motion.pane_focus(Focus::List, now), 0.0);
+
+        session.search.as_mut().unwrap().editing = false;
+        motion.observe(&session, (true, true), now);
+        assert_eq!(motion.pane_focus(Focus::List, now), 1.0);
+        assert_eq!(motion.pane_focus(Focus::Conversation, now), 0.0);
+    }
+
+    #[test]
     fn reduced_motion_draws_end_states() {
         let mut motion = InboxMotion::new(Motion::new(false));
         let mut session = session();
@@ -3179,7 +3241,7 @@ mod tests {
         assert_eq!(status.notice.unwrap().1, 1.0);
         assert_eq!(status.hints, 0.0);
         assert_eq!(motion.pane_entry(Pane::Conversation, now).opacity, 1.0);
-        assert_eq!(motion.focus_edge(Pane::Conversation, now), 1.0);
+        assert_eq!(motion.pane_focus(Focus::Conversation, now), 1.0);
         session.overlay = Overlay::None;
         session.clear_toast();
         motion.observe(&session, (false, true), now);

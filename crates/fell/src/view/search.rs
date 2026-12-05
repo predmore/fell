@@ -1679,8 +1679,21 @@ pub(super) fn rows(
             } else {
                 width
             };
+            let focus = inbox
+                .motion
+                .pane_focus(agent_layout::Focus::List, inbox.frame_now);
             range
-                .map(|index| row(&theme, inbox, index, &highlighted, width, window, cx))
+                .map(|index| {
+                    row(
+                        &theme,
+                        inbox,
+                        index,
+                        (&highlighted, focus),
+                        width,
+                        window,
+                        cx,
+                    )
+                })
                 .collect()
         })
     })
@@ -1860,7 +1873,7 @@ fn row(
     theme: &Theme,
     inbox: &Inbox,
     index: usize,
-    highlighted: &HashSet<String>,
+    (highlighted, focus): (&HashSet<String>, f32),
     list_width: f32,
     window: &Window,
     cx: &mut Context<Inbox>,
@@ -1871,21 +1884,19 @@ fn row(
     let generation = search.accepted_generation();
     let selected = highlighted.contains(&row.id);
     let id = row.id.clone();
-    let dim = if selected {
-        theme.on_selection_dim
+    let ink_focus = if selected && inbox.session.cursor_id.as_ref() == Some(&id) {
+        focus
     } else {
-        theme.dimmed
+        0.
     };
+    let dim = motion::mix(theme.dimmed, theme.on_selection_dim, ink_focus);
     let background = if selected {
-        theme.selection
+        list_selection_fill(theme, ink_focus)
     } else {
         theme.background
     };
-    let foreground = if selected {
-        theme.on_selection
-    } else {
-        theme.foreground
-    };
+    let foreground = motion::mix(theme.foreground, theme.on_selection, ink_focus);
+    let accent = motion::mix(theme.accent, theme.on_selection_accent, ink_focus);
     let opacity = motion::lerp(
         motion::ARRIVE_FROM,
         1.,
@@ -1958,11 +1969,10 @@ fn row(
     let excerpt = match &hit.preview {
         Some(preview) if !preview.highlights.is_empty() => {
             let (text, highlights) = visible_excerpt(preview);
-            let (text_color, fill) = if selected {
-                theme.selected_search_match
-            } else {
-                theme.search_match
-            };
+            let (match_text, fill) = theme.search_match;
+            let (selected_text, selected_fill) = theme.selected_search_match;
+            let text_color = motion::mix(match_text, selected_text, ink_focus);
+            let fill = motion::mix(fill, selected_fill, ink_focus);
             let highlight = HighlightStyle {
                 color: Some(rgb(text_color).into()),
                 font_weight: Some(FontWeight::SEMIBOLD),
@@ -2032,6 +2042,9 @@ fn row(
                     .bg(rgb(theme.accent)),
             )
         })
+        .when(inbox.session.picked.contains_key(&row.id), |row| {
+            row.child(picked_mark(accent, (inbox.rows.height * 0.75 - 4.).round()))
+        })
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |inbox, _, window, cx| {
@@ -2083,7 +2096,11 @@ fn row(
                     }),
                 ))
                 .when(unread_note, |line| {
-                    line.child(super::agent_notes::marker(theme, selected))
+                    line.child(super::agent_notes::marker(motion::mix(
+                        theme.accent,
+                        theme.on_selection,
+                        ink_focus,
+                    )))
                 }),
         )
         .child(

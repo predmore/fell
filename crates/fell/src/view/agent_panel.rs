@@ -2138,7 +2138,12 @@ impl Inbox {
         let focused = self.session.agent_focused;
         let panel = &self.session.agent_panel;
         let arrived = panel.arming_since();
-        let cursor = if focused { panel.cursor } else { None };
+        let cursor = PanelCursor {
+            at: panel.cursor,
+            focus: self
+                .motion
+                .pane_focus(agent_layout::Focus::Agent, self.frame_now),
+        };
         let content = (width - 2. * PAD_PX - SPLITTER_PX).max(120.);
         let measure = crate::render::reading_measure(theme.ui_px).min(content);
         let header = self.panel_header(theme, width, window, cx);
@@ -2162,6 +2167,7 @@ impl Inbox {
                     .iter()
                     .rposition(|item| matches!(item, Item::Notice(Notice::NewSession)))
                     .map_or(0, |index| index + 1);
+                let arrived = arrived.filter(|_| focused);
                 let inbox = entity.downgrade();
                 self.agent.list.set_scroll_handler(move |event, _, cx| {
                     let _ = inbox.update(cx, |inbox, _| {
@@ -2840,9 +2846,27 @@ fn context_refs(account: &str, chip: &Chip) -> Vec<ContextRef> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PanelCursor {
+    at: Option<Cursor>,
+    focus: f32,
+}
+
+impl PanelCursor {
+    fn row(
+        self,
+        row: gpui::Stateful<gpui::Div>,
+        theme: &Theme,
+        text: u32,
+    ) -> gpui::Stateful<gpui::Div> {
+        row.bg(rgb(super::list_selection_fill(theme, self.focus)))
+            .text_color(rgb(motion::mix(text, theme.on_selection, self.focus)))
+    }
+}
+
 /// The cursor's mark: a 2 px accent bar in the gutter left of the item, so
 /// every item, the header and the prompt share one left edge.
-fn with_cursor_bar(theme: &Theme, on: bool, element: gpui::Div) -> gpui::Div {
+fn with_cursor_bar(theme: &Theme, on: bool, focus: f32, element: gpui::Div) -> gpui::Div {
     div()
         .relative()
         .w_full()
@@ -2855,7 +2879,10 @@ fn with_cursor_bar(theme: &Theme, on: bool, element: gpui::Div) -> gpui::Div {
                 .bottom(px(2.))
                 .w(px(2.))
                 .rounded(px(1.))
-                .when(on, |bar| bar.bg(rgb(theme.accent))),
+                .when(on, |bar| {
+                    let quiet = theme.label_outline(theme.background);
+                    bar.bg(rgb(motion::mix(quiet, theme.accent, focus)))
+                }),
         )
         .child(element)
 }
@@ -2865,7 +2892,7 @@ fn render_item(
     theme: &Theme,
     items: &[Rc<Item>],
     ix: usize,
-    cursor: Option<Cursor>,
+    cursor: PanelCursor,
     arrived: Option<Instant>,
     measure: f32,
     (label, server): (&str, &str),
@@ -2885,7 +2912,7 @@ fn render_item(
     };
     // A waiting permission card shows focus with its own ring; one marker
     // per state, so no cursor bar beside it too.
-    let on = matches!(cursor, Some(Cursor::Item(at)) if at == ix)
+    let on = matches!(cursor.at, Some(Cursor::Item(at)) if at == ix)
         && !matches!(item, Item::Permission(card) if card.waiting());
     let body = match item {
         Item::User { text, chips } => div()
@@ -3005,7 +3032,7 @@ fn render_item(
         Item::Notice(notice) => notice_line(theme, notice, label),
         Item::Access => access_rows(theme, Some(ix), cursor, grant, label, entity),
     };
-    let body = with_cursor_bar(theme, on, body).into_any_element();
+    let body = with_cursor_bar(theme, on, cursor.focus, body).into_any_element();
     let body = if matches!(item, Item::Agent { .. }) {
         crate::render::selection_group(reply_group(ix), body).into_any_element()
     } else {
@@ -3133,7 +3160,7 @@ fn permission_card(
     theme: &Theme,
     card: &agent_panel::session::PermissionCard,
     ix: usize,
-    cursor: Option<Cursor>,
+    cursor: PanelCursor,
     arrived: Option<Instant>,
     entity: &Entity<Inbox>,
     rest: &Rest,
@@ -3185,8 +3212,8 @@ fn permission_card(
     // colour as text is held to AA on the theme's background; the card's
     // edge keeps the theme's own warning colour.
     let tone = crate::theme::ensure_all(theme.draft_pending_mark, &[theme.background], 4.5);
-    let on_header = matches!(cursor, Some(Cursor::Item(item)) if item == ix);
-    let row_on = |row: usize| matches!(cursor, Some(Cursor::Choice { item, row: on }) if item == ix && on == row);
+    let on_header = matches!(cursor.at, Some(Cursor::Item(item)) if item == ix);
+    let row_on = |row: usize| matches!(cursor.at, Some(Cursor::Choice { item, row: on }) if item == ix && on == row);
     let here = on_header || (0..card.options.len()).any(row_on);
     let armed = arming(rest, &rest_key, here, arrived);
     // Focus is a separate accent ring around the card.
@@ -3264,8 +3291,11 @@ fn permission_card(
                         .rounded(px(3.))
                         .cursor_pointer()
                         .when(row_on(row), |row| {
-                            row.bg(rgb(theme.selection))
-                                .text_color(rgb(theme.on_selection))
+                            cursor.row(
+                                row,
+                                theme,
+                                motion::mix(theme.dimmed, theme.foreground, armed),
+                            )
                         })
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();
@@ -3300,7 +3330,11 @@ fn permission_card(
         .p(px(2.))
         .rounded(px(6.))
         .border_1()
-        .border_color(rgb(if here { theme.accent } else { theme.background }))
+        .border_color(rgb(if here {
+            motion::mix(theme.background, theme.accent, cursor.focus)
+        } else {
+            theme.background
+        }))
         .child(body)
 }
 
@@ -3383,12 +3417,12 @@ fn notice_line(theme: &Theme, notice: &Notice, label: &str) -> gpui::Div {
 fn access_rows(
     theme: &Theme,
     item: Option<usize>,
-    cursor: Option<Cursor>,
+    cursor: PanelCursor,
     grant: AgentGrant,
     label: &str,
     entity: &Entity<Inbox>,
 ) -> gpui::Div {
-    let here = |row: usize| matches!(cursor, Some(Cursor::Access { item: at, row: on }) if at == item && on == row);
+    let here = |row: usize| matches!(cursor.at, Some(Cursor::Access { item: at, row: on }) if at == item && on == row);
     div()
         .flex()
         .flex_col()
@@ -3427,10 +3461,7 @@ fn access_rows(
                         .py(px(3.))
                         .rounded(px(3.))
                         .cursor_pointer()
-                        .when(here(row), |row| {
-                            row.bg(rgb(theme.selection))
-                                .text_color(rgb(theme.on_selection))
-                        })
+                        .when(here(row), |row| cursor.row(row, theme, theme.foreground))
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();
                             entity.update(cx, |inbox, cx| {
@@ -3468,7 +3499,7 @@ fn access_rows(
 fn harness_list(
     theme: &Theme,
     choices: &[Choice],
-    cursor: Option<Cursor>,
+    cursor: PanelCursor,
     entity: &Entity<Inbox>,
 ) -> gpui::Div {
     let rows = choices
@@ -3483,7 +3514,7 @@ fn harness_list(
         .gap(px(2.))
         .child(div().pb(px(8.)).child("Choose your agent harness"))
         .children(rows.enumerate().map(|(row, (label, installed))| {
-            let on = cursor == Some(Cursor::Harness(row));
+            let on = cursor.at == Some(Cursor::Harness(row));
             let custom = row == choices.len();
             let entity = entity.clone();
             div()
@@ -3495,11 +3526,15 @@ fn harness_list(
                 .py(px(3.))
                 .rounded(px(3.))
                 .cursor_pointer()
+                .when(!installed, |row| row.text_color(rgb(theme.dimmed)))
                 .when(on, |row| {
-                    row.bg(rgb(theme.selection))
-                        .text_color(rgb(theme.on_selection))
+                    let text = if installed {
+                        theme.foreground
+                    } else {
+                        theme.dimmed
+                    };
+                    cursor.row(row, theme, text)
                 })
-                .when(!installed && !on, |row| row.text_color(rgb(theme.dimmed)))
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     entity.update(cx, |inbox, cx| {
                         let effect = if custom {
@@ -3523,7 +3558,7 @@ fn harness_list(
 fn state_card(
     theme: &Theme,
     session: &Session,
-    cursor: Option<Cursor>,
+    cursor: PanelCursor,
     stderr_open: bool,
     host: Option<&AcpHost>,
     below_transcript: bool,
@@ -3563,7 +3598,7 @@ fn state_card(
             Some(stderr.clone()),
         ),
     };
-    let on = cursor == Some(Cursor::State);
+    let on = cursor.at == Some(Cursor::State);
     // The install command always shows, on its own line; a stderr tail
     // only once asked for.
     let always = matches!(session.state, HostState::NotInstalled { .. });
@@ -3584,6 +3619,7 @@ fn state_card(
             .child(with_cursor_bar(
                 theme,
                 on,
+                cursor.focus,
                 div()
                     .flex()
                     .flex_col()
@@ -3640,13 +3676,13 @@ fn prompt_area(
     panel: &agent_panel::Panel,
     session: &Session,
     chip: Option<String>,
-    cursor: Option<Cursor>,
+    cursor: PanelCursor,
     focused: bool,
     entity: &Entity<Inbox>,
     focus: &gpui::FocusHandle,
     content: f32,
 ) -> AnyElement {
-    let on = focused && cursor == Some(Cursor::Prompt);
+    let on = focused && cursor.at == Some(Cursor::Prompt);
     let text = panel.prompt.text().to_owned();
     let caret = panel.prompt.caret().min(text.len());
     let insert = panel.prompt.mode == Mode::Insert;
@@ -3808,7 +3844,11 @@ fn prompt_area(
                 .py(px(6.))
                 .rounded(px(4.))
                 .border_1()
-                .border_color(rgb(if on { theme.accent } else { theme.input_border }))
+                .border_color(rgb(if cursor.at == Some(Cursor::Prompt) {
+                    motion::mix(theme.input_border, theme.accent, cursor.focus)
+                } else {
+                    theme.input_border
+                }))
                 .cursor_text()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     click.update(cx, |inbox, cx| {
