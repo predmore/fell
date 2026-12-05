@@ -13539,18 +13539,18 @@ fn conversation(
             ))
         });
         if let Some(message) = shown.get(index) {
-            let cursor = if let Some(fold) =
+            let (outgoing_cursor, cursor) = if let Some(fold) =
                 folds.filter(|fold| fold.anchor.is_some() && fold.old_cursor != mark_cursor)
             {
                 // zM can hide the selected message. Keep its cue on the
                 // departing card while the fold row takes over the cue.
-                if index == fold.old_cursor {
-                    focus * (1. - fold.progress)
-                } else {
-                    f32::from(mark_cursor == index) * focus * fold.progress
-                }
+                (
+                    f32::from(index == fold.old_cursor) * focus * (1. - fold.progress),
+                    f32::from(index == mark_cursor) * focus * fold.progress,
+                )
             } else {
-                f32::from(mark_cursor == index) * focus
+                let cursor = f32::from(mark_cursor == index) * focus;
+                (cursor, cursor)
             };
             // Retain link focus when regrouping shifts the card's position.
             let id = ElementId::from((ElementId::from("message"), message.id.clone()));
@@ -13587,7 +13587,7 @@ fn conversation(
                                 (old_id, index),
                                 message,
                                 old,
-                                cursor,
+                                outgoing_cursor,
                                 separator,
                                 Live(false),
                             )

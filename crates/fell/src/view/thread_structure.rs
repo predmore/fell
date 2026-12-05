@@ -65,10 +65,10 @@ impl FoldMotion {
             })
             .collect();
 
-        let captured = ScrollAnchor::capture_message(scroll, old_cursor, start)
+        let captured = ScrollAnchor::capture_message_at(scroll, old_cursor, start, painted_offset)
             .map(|anchor| (anchor, cursor))
             .or_else(|| {
-                let anchor = ScrollAnchor::capture(scroll, start)?;
+                let anchor = ScrollAnchor::capture_at(scroll, start, painted_offset)?;
                 (anchor.index < rows.len()).then_some((anchor, visible_slot(rows, anchor.index)))
             });
         let (anchor, starting_y) = match captured {
