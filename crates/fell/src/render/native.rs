@@ -352,10 +352,8 @@ pub(crate) struct BlockColumn<'a> {
 #[derive(Clone, Copy, PartialEq)]
 struct ReaderTable {
     measure: f32,
-    reading_wide: f32,
     table_measure: f32,
     progress: f32,
-    center_wide: bool,
     fill: u32,
     card_right: f32,
     pane_right: f32,
@@ -380,7 +378,7 @@ impl BlockColumn<'_> {
     pub fn reading(
         (wide, wide_inset): (f32, f32),
         (prose, prose_inset, measure): (f32, f32, f32),
-        (reading_wide, progress): (f32, f32),
+        progress: f32,
         (card_right, pane_right): (f32, f32),
         fill: u32,
     ) -> Self {
@@ -390,10 +388,8 @@ impl BlockColumn<'_> {
             wide_inset,
             reader: Some(ReaderTable {
                 measure,
-                reading_wide,
                 table_measure: wide.min(measure),
                 progress,
-                center_wide: false,
                 fill,
                 card_right,
                 pane_right,
@@ -405,13 +401,6 @@ impl BlockColumn<'_> {
             in_table_cell: false,
             select: TextCtx::default(),
         }
-    }
-
-    pub(crate) fn center_wide(mut self) -> Self {
-        if let Some(reader) = &mut self.reader {
-            reader.center_wide = true;
-        }
-        self
     }
 
     fn without_images(self) -> BlockColumn<'static> {
@@ -492,12 +481,7 @@ impl BlockColumn<'_> {
     }
 
     fn wide_block_inset(self, width: f32, reader: ReaderTable) -> f32 {
-        let center = if reader.center_wide {
-            (self.width - width).max(0.0) * 0.5
-        } else {
-            0.0
-        };
-        fit_wide_inset(self.wide_inset + center, width, reader.pane_right)
+        fit_wide_inset(self.wide_inset, width, reader.pane_right)
     }
 
     /// Indent the prose under the rule. Wide children stay in their column.
@@ -543,19 +527,9 @@ impl BlockColumn<'_> {
         // at which a table is allowed to extend outside the card.
         let fits_near_prose = prose_grid && width - reader.measure <= TABLE_CELL_PAD_PX;
         if width > reader.measure && !fits_near_prose && table_columns_fit(widths, width) {
-            let inset = if reader.center_wide {
-                self.wide_block_inset(width, reader)
-            } else {
-                let reading_width = intrinsic.min(reader.reading_wide);
-                fit_wide_inset(
-                    self.wide_inset + (reader.reading_wide - reading_width) * 0.5 * reader.progress,
-                    width,
-                    reader.pane_right,
-                )
-            };
             TableLayout {
                 width,
-                inset,
+                inset: self.wide_block_inset(width, reader),
                 right: reader.pane_right,
                 grid: true,
             }
@@ -576,8 +550,7 @@ impl BlockColumn<'_> {
     }
 }
 
-// The pane edges move independently of the centered wide column. Keep a
-// block's full width inside the pane when its centered origin would clip it.
+// Keep a wide block inside the pane during reading-mode reflow.
 fn fit_wide_inset(inset: f32, width: f32, right: f32) -> f32 {
     inset.min((right - width).max(0.0))
 }
@@ -4614,7 +4587,7 @@ fn remote_image_el(
     }
     match layout.reader {
         Some(reader) => crate::view::disclosure::clip_column(
-            if wide && reader.center_wide {
+            if wide {
                 layout.wide_block_inset(drawn_width, reader)
             } else {
                 inset
@@ -5509,23 +5482,20 @@ mod decode_tests {
     }
 
     #[test]
-    fn a_wide_grid_and_image_center_in_the_split_reader() {
+    fn a_wide_grid_and_image_start_at_the_reader_inset() {
         use super::BlockColumn;
 
-        let layout =
-            BlockColumn::reading((800., 0.), (600., 100., 600.), (1040., 0.), (700., 800.), 0)
-                .center_wide();
+        let layout = BlockColumn::reading((800., 12.), (600., 12., 600.), 0., (812., 812.), 0);
         let table = layout.table(700., &[]);
-        assert_eq!((table.inset, table.width), (50., 700.));
-        assert_eq!(layout.wide_block_inset(700., layout.reader.unwrap()), 50.);
+        assert_eq!((table.inset, table.width), (12., 700.));
+        assert_eq!(layout.wide_block_inset(700., layout.reader.unwrap()), 12.);
     }
 
     #[test]
     fn a_nearly_fitting_grid_stays_inside_the_reader_card() {
         use super::BlockColumn;
 
-        let layout =
-            BlockColumn::reading((745., 0.), (600., 0., 600.), (745., 0.), (600., 745.), 0);
+        let layout = BlockColumn::reading((745., 0.), (600., 0., 600.), 0., (600., 745.), 0);
         let columns = [
             ColumnWidth {
                 min: 86.,
@@ -5559,8 +5529,7 @@ mod decode_tests {
     fn a_near_fit_table_keeps_a_quotes_indent_and_card_edge() {
         use super::BlockColumn;
 
-        let layout =
-            BlockColumn::reading((745., 0.), (600., 0., 600.), (745., 0.), (600., 745.), 0);
+        let layout = BlockColumn::reading((745., 0.), (600., 0., 600.), 0., (600., 745.), 0);
         let columns = [ColumnWidth {
             min: 120.,
             basis: 148.,
@@ -5681,14 +5650,8 @@ mod decode_tests {
             basis: 285.,
         }; 2];
         let layout = |width| {
-            BlockColumn::reading(
-                (904., 0.),
-                (width, 60., 600.),
-                (904., 1.),
-                (width + 60., 904.),
-                0,
-            )
-            .indented(12., false)
+            BlockColumn::reading((904., 0.), (width, 60., 600.), 1., (width + 60., 904.), 0)
+                .indented(12., false)
         };
         let resting = layout(600.).table(590., &widths);
         let fading = layout(551.);
@@ -5728,13 +5691,7 @@ mod decode_tests {
     fn a_quote_indents_prose_and_small_tables_without_moving_wide_children() {
         use super::BlockColumn;
 
-        let layout = BlockColumn::reading(
-            (1040., 182.),
-            (600., 402., 600.),
-            (1040., 1.),
-            (1002., 1400.),
-            0,
-        );
+        let layout = BlockColumn::reading((1040., 182.), (600., 402., 600.), 1., (1002., 1400.), 0);
         let (quote, rule) = layout.history(12., 2., false);
         assert_eq!(rule, Some(402.));
         assert_eq!(quote.prose, Some((588., 414.)));
@@ -5749,7 +5706,7 @@ mod decode_tests {
         assert_eq!(placement(quote, 170.), (170., 414.));
         assert_eq!(placement(quote, 600.), (588., 414.));
         assert_eq!(placement(quote, 900.), placement(layout, 900.));
-        assert_eq!(placement(quote, 900.), (900., 252.));
+        assert_eq!(placement(quote, 900.), (900., 182.));
         assert_eq!(placement(quote, 1400.), (1040., 182.));
         let (rtl_quote, rtl_rule) = layout.history(12., 2., true);
         assert_eq!(rtl_rule, Some(1000.));
@@ -5767,8 +5724,7 @@ mod decode_tests {
         );
         let shared = widest_top_level_marker(&doc.blocks, |label| label.len() as f32 * 9.);
         assert_eq!(shared, 27.);
-        let column =
-            BlockColumn::reading((740., 0.), (600., 70., 600.), (740., 1.), (670., 740.), 0);
+        let column = BlockColumn::reading((740., 0.), (600., 70., 600.), 1., (670., 740.), 0);
         for local in [18., 27.] {
             let indent = column.list_marker_width(local, shared) + LIST_MARKER_GAP_PX;
             assert_eq!(column.indented(indent, false).prose, Some((567., 103.)));
@@ -5785,8 +5741,7 @@ mod decode_tests {
         use super::{BlockColumn, ColumnWidth, LIST_MARKER_GAP_PX, LIST_MIN_MARKER_PX};
         let indent = LIST_MIN_MARKER_PX + LIST_MARKER_GAP_PX;
 
-        let layout =
-            BlockColumn::reading((740., 0.), (600., 70., 600.), (740., 1.), (670., 740.), 0);
+        let layout = BlockColumn::reading((740., 0.), (600., 70., 600.), 1., (670., 740.), 0);
         let item = layout.indented(indent, false);
         assert_eq!(item.prose, Some((600. - indent, 70. + indent)));
         assert_eq!((item.width, item.wide_inset), (740., 0.));
@@ -5805,13 +5760,8 @@ mod decode_tests {
         use super::{BlockColumn, ColumnWidth, TableLayout};
 
         for inset in [0., 42.] {
-            let layout = BlockColumn::reading(
-                (702., 0.),
-                (600., inset, 600.),
-                (702., 1.),
-                (inset + 600., 702.),
-                0,
-            );
+            let layout =
+                BlockColumn::reading((702., 0.), (600., inset, 600.), 1., (inset + 600., 702.), 0);
             let columns = [ColumnWidth {
                 min: 108.,
                 max: 188.,

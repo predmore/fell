@@ -232,7 +232,7 @@ impl gpui::Render for Reader {
             let layout = super::super::BlockColumn::reading(
                 (width, 0.),
                 (width, 0., width),
-                (width, 0.),
+                0.,
                 (width, width),
                 self.table_fill.unwrap_or(palette.background),
             );

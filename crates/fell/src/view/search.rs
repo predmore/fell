@@ -65,7 +65,8 @@ struct PreviewKey {
     subject: String,
     theme: Theme,
     offset: gpui::Pixels,
-    split: Option<f32>,
+    columns: ReaderColumns,
+    subject_rule: f32,
     syncing: bool,
 }
 
@@ -123,6 +124,12 @@ impl CachedPreview {
             anchor: inbox.hold_landing(),
             frames: inbox.frames.clone(),
             syncing: inbox.pending_bodies.downloading(&inbox.session.sync),
+            subject_rule: inbox
+                .search_view
+                .preview_key
+                .as_ref()
+                .map_or(0., |key| key.subject_rule),
+            subject_rule_scroll: Some(inbox.motion.subject_rule_scroll()),
             // The outer pane owns the shield when the preview is stale.
             preview_current: true,
             match_line: inbox.search_view.match_frame.clone(),
@@ -136,8 +143,14 @@ impl Render for CachedPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.0
             .update(cx, |inbox, cx| {
-                let width = f32::from(window.viewport_size().width);
-                let width = width - inbox.list_width(width) - SPLITTER_PX;
+                let Some(columns) = inbox
+                    .search_view
+                    .preview_key
+                    .as_ref()
+                    .map(|key| key.columns)
+                else {
+                    return div().into_any_element();
+                };
                 let frame = Self::frame(inbox);
                 conversation(
                     &inbox.theme,
@@ -146,7 +159,7 @@ impl Render for CachedPreview {
                     &inbox.motion,
                     inbox.frame_now,
                     Some(inbox.conv_scroll.clone()),
-                    ReaderColumns::split(width, inbox.theme.ui_px),
+                    columns,
                     Live(false),
                     &frame,
                     window,
@@ -299,6 +312,7 @@ impl Inbox {
         panes: (bool, bool),
         animating: bool,
         subject: &str,
+        (columns, subject_rule): (ReaderColumns, f32),
         web: &HashMap<String, super::web_mail::Frame>,
     ) -> Option<(u64, gpui::AnyView)> {
         if panes != (true, true)
@@ -316,7 +330,8 @@ impl Inbox {
             subject: subject.to_owned(),
             theme: self.theme.clone(),
             offset: self.conv_scroll.offset().y,
-            split: self.split,
+            columns,
+            subject_rule,
             syncing: self.pending_bodies.downloading(&self.session.sync),
         };
         let html_changed = self.search_view.preview_html.len() != web.len()
@@ -2420,7 +2435,13 @@ mod tests {
             assert!(!inbox.search_match_frame(now + motion::FADE, true).animating);
             assert!(
                 inbox
-                    .search_preview_for((true, true), false, "Subject", &HashMap::new())
+                    .search_preview_for(
+                        (true, true),
+                        false,
+                        "Subject",
+                        (ReaderColumns::split(800., 15.), 0.),
+                        &HashMap::new()
+                    )
                     .is_some()
             );
 
@@ -2434,6 +2455,63 @@ mod tests {
             assert_eq!(frame.height, 1.);
             assert!(frame.outgoing.is_none());
         });
+    }
+
+    #[test]
+    fn the_subject_rule_fade_keeps_the_search_preview_cached() {
+        let (mut app, handle) = super::super::tests::pending_inbox();
+        app.simulate_window_resize(handle.into(), size(px(1440.), px(900.)));
+        handle
+            .update(&mut app, |inbox, _, cx| {
+                inbox.motion.motion = motion::Motion::new(false);
+                inbox.first_preview = FirstPreview::Off;
+                inbox.settle_pending_bodies();
+                inbox.session.pane = Pane::List;
+                let thread = inbox.session.threads[0].id.clone();
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                let message = inbox.session.messages.last_mut().unwrap();
+                message.expanded = true;
+                message.rich = Rich::Plain;
+                message.body.blocks = vec![BodyBlock::Text("Reader text".into()); 80];
+                let message = MessageId::new(&message.id);
+                let search = inbox.session.search.insert(Search::default());
+                search.editing = true;
+                search.hits.insert(
+                    thread,
+                    crate::model::search::Hit {
+                        message,
+                        related: false,
+                        preview: None,
+                        folder: None,
+                    },
+                );
+                inbox.settle_motion();
+                cx.notify();
+            })
+            .unwrap();
+        let window: gpui::AnyWindowHandle = handle.into();
+        window
+            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        handle
+            .update(&mut app, |inbox, _, cx| {
+                assert!(inbox.search_view.preview_key.is_some());
+                inbox.motion.motion = motion::Motion::new(true);
+                inbox.release_landing();
+                inbox.conv_scroll.set_offset(point(px(0.), px(-40.)));
+                inbox.motion.subject_rule_scroll().set(true);
+                cx.notify();
+            })
+            .unwrap();
+        window
+            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        handle
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.motion.subject_rule(true, inbox.frame_now).1);
+                assert!(inbox.search_view.preview_key.is_some());
+            })
+            .unwrap();
     }
 
     #[test]
@@ -2467,7 +2545,13 @@ mod tests {
                 cx,
             );
             let (revision, _) = inbox
-                .search_preview_for((true, true), false, "Subject", &web)
+                .search_preview_for(
+                    (true, true),
+                    false,
+                    "Subject",
+                    (ReaderColumns::split(800., 15.), 0.),
+                    &web,
+                )
                 .unwrap();
             let frame = CachedPreview::frame(inbox);
             assert!(matches!(
@@ -2478,10 +2562,44 @@ mod tests {
 
             web.get_mut(&id).unwrap().prompt = None;
             let (updated, _) = inbox
-                .search_preview_for((true, true), false, "Subject", &web)
+                .search_preview_for(
+                    (true, true),
+                    false,
+                    "Subject",
+                    (ReaderColumns::split(800., 15.), 0.),
+                    &web,
+                )
                 .unwrap();
             assert_ne!(revision, updated);
             assert!(CachedPreview::frame(inbox).web[&id].prompt.is_none());
+        });
+    }
+
+    #[test]
+    fn cached_search_preview_reflows_when_the_agent_panel_changes_the_reader_width() {
+        super::super::tests::with_pending_inbox(|inbox, _| {
+            inbox.settle_pending_bodies();
+            inbox.session.pane = Pane::List;
+            inbox.session.search.insert(Search::default()).editing = true;
+            let web = HashMap::new();
+            let mut revision = None;
+            let split = list_width(1920., None) + SPLITTER_PX;
+            for (mail_width, frame_width) in [(1920., 1080.), (1440., 775.), (1920., 1080.)] {
+                let columns = ReaderColumns::new(mail_width, split, false, 0., 1., 15., None);
+                let preview = |inbox: &mut Inbox| {
+                    inbox
+                        .search_preview_for((true, true), false, "Subject", (columns, 0.), &web)
+                        .unwrap()
+                        .0
+                };
+                let updated = preview(inbox);
+                assert_ne!(revision, Some(updated));
+                assert_eq!(preview(inbox), updated);
+                let cached = inbox.search_view.preview_key.as_ref().unwrap().columns;
+                assert_eq!(cached.card.width, frame_width);
+                assert_eq!(cached.prose.width, cached.card.width.min(600.));
+                revision = Some(updated);
+            }
         });
     }
 

@@ -53,7 +53,7 @@ const READING_HANDOFF: Duration = Duration::from_millis(60);
 const READING_SLIDE: Duration = Duration::from_millis(96);
 const READING_SHRINK: Duration = Duration::from_millis(76);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct ReadingReflow {
     /// Opacity of the split and reading layouts, respectively.
     pub alpha: [f32; 2],
@@ -153,15 +153,16 @@ impl ReadingSlide {
             if self.to == 1.0 {
                 let handoff = transition.started + READING_HANDOFF;
                 if lerp(self.from, 1.0, transition.progress(handoff)) < reading_limit {
-                    // Larger UI fonts can need the whole pane by the handoff.
-                    // Shorten the ease-out so the reading layer still fits.
+                    // Shorten the ease-out so the reading layer starts at
+                    // the window inset.
                     let fraction = (reading_limit - self.from) / (1.0 - self.from);
                     transition.duration = READING_HANDOFF.div_f32(1.0 - (1.0 - fraction).cbrt());
                 }
             }
             return lerp(self.from, self.to, transition.progress(now));
         }
-        // Start revealing the list in the space around the wide layout.
+        // Start revealing the list in the spare space that the outgoing
+        // reading layer can give up while it still fits.
         // Release the rest of the pane when the split layout takes over.
         let handoff = self.transition.started + READING_HANDOFF;
         let from = self.from.max(reading_limit);

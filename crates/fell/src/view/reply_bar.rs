@@ -187,7 +187,7 @@ pub(super) fn render(
     let text_px = theme.ui_px - 1.;
     let style = conversation_line_style(window, theme, px(text_px));
     let measure = |text: &str, weight| line_px_with_style(window, &style, text, weight).ceil();
-    let width = columns.card.width + 2. * MESSAGE_PAD_PX;
+    let width = columns.card.width;
     let room = width - 2. * FIELD_PAD_PX;
 
     let key = |action| {
@@ -323,7 +323,9 @@ pub(super) fn render(
         .flex_none()
         .pt(px(6.))
         .pb(px(space::MD))
-        .pl(px(CONVERSATION_PAD_PX + columns.card.inset))
+        .pl(px(CONVERSATION_PAD_PX
+            + MESSAGE_PAD_PX
+            + columns.card.inset))
         .child(
             div()
                 .w(px(width))

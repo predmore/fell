@@ -155,6 +155,7 @@ impl Reader {
                 })
                 .await;
             let image = webview::render(webview::WebRequest {
+                viewport_width: None,
                 html,
                 width,
                 background,

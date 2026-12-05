@@ -8,7 +8,9 @@
 //! positions from before the change.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{Pixels, Size};
@@ -288,11 +290,14 @@ pub struct InboxMotion {
     pub list_glide: Option<Glide>,
     /// The conversation gliding to a page or a message.
     pub conv_glide: Option<Glide>,
+    subject_rule_scroll: Rc<Cell<bool>>,
+    subject_rule: (bool, Option<(f32, Transition)>),
     last_worker_outage: Option<Worker>,
     sync_in: Option<Transition>,
     /// Sync and notices share a cell in a narrow status bar.
     pub narrow_status: bool,
-    pub reading_slide_limit: f32,
+    pub reading_entry_limit: f32,
+    pub reading_fit_limit: f32,
     toast_in: Option<Transition>,
     /// The notice that is leaving and its fade.
     toast_out: Option<((Toast, f32), Transition)>,
@@ -454,10 +459,13 @@ impl InboxMotion {
             list: None,
             list_glide: None,
             conv_glide: None,
+            subject_rule_scroll: Rc::default(),
+            subject_rule: (false, None),
             last_worker_outage: None,
             sync_in: None,
             narrow_status: false,
-            reading_slide_limit: 0.0,
+            reading_entry_limit: 0.0,
+            reading_fit_limit: 0.0,
             toast_in: None,
             toast_out: None,
             last_toast: None,
@@ -771,18 +779,24 @@ impl InboxMotion {
     }
 
     pub fn reading_progress(&self, now: Instant) -> f32 {
-        let target = if self.reading_target() { 1.0 } else { 0.0 };
-        let progress = self.reading_slide.as_ref().map_or(target, |slide| {
-            slide.progress(now, self.reading_slide_limit)
-        });
+        let reading = self.reading_target();
+        let limit = if reading {
+            self.reading_entry_limit
+        } else {
+            self.reading_fit_limit
+        };
+        let progress = self
+            .reading_slide
+            .as_ref()
+            .map_or(f32::from(reading), |slide| slide.progress(now, limit));
         // A resize can narrow the pane while a reversed slide is still
         // showing its wide layer. Fit that layer against the new edge.
-        if progress < self.reading_slide_limit
+        if progress < self.reading_fit_limit
             && self
                 .reading_reflow(now)
                 .is_some_and(|frame| frame.alpha[1] > 0.0)
         {
-            self.reading_slide_limit
+            self.reading_fit_limit
         } else {
             progress
         }
@@ -794,6 +808,34 @@ impl InboxMotion {
 
     pub fn reading_sliding(&self) -> bool {
         self.reading_slide.is_some() || self.reading_reflow.is_some()
+    }
+
+    pub fn subject_rule_scroll(&self) -> Rc<Cell<bool>> {
+        self.subject_rule_scroll.clone()
+    }
+
+    pub fn subject_rule(&mut self, reader_visible: bool, now: Instant) -> (f32, bool) {
+        let scrolled = reader_visible && self.subject_rule_scroll.get();
+        let (shown, fade) = &mut self.subject_rule;
+        let opacity = |shown, fade: Option<(f32, Transition)>| {
+            let target = f32::from(shown);
+            fade.map_or(target, |(from, fade)| {
+                motion::lerp(from, target, fade.progress(now))
+            })
+        };
+        if !self.motion.enabled() {
+            *fade = None;
+            *shown = scrolled;
+        } else if scrolled != *shown {
+            let from = opacity(*shown, *fade);
+            *fade = self
+                .motion
+                .start(motion::FADE, now)
+                .map(|fade| (from, fade));
+            *shown = scrolled;
+        }
+        *fade = fade.take().filter(|(_, fade)| fade.running(now));
+        (opacity(*shown, *fade), fade.is_some())
     }
 
     pub fn reading_reflow(&self, now: Instant) -> Option<motion::ReadingReflow> {
@@ -843,6 +885,8 @@ impl InboxMotion {
         fade: Duration,
     ) {
         session.set_messages(messages);
+        self.subject_rule_scroll = Rc::default();
+        self.subject_rule = (false, None);
         self.arrival = None;
         self.arrival_pending = Some(fade);
         self.arrival_held = false;
@@ -1956,6 +2000,52 @@ mod tests {
     }
 
     #[test]
+    fn the_subject_rule_fades_and_continues_from_its_current_opacity() {
+        let now = Instant::now();
+        let mut state = InboxMotion::new(Motion::new(true));
+        let scroll = state.subject_rule_scroll();
+        assert_eq!(state.subject_rule(true, now), (0., false));
+        scroll.set(true);
+        assert_eq!(state.subject_rule(true, now), (0., true));
+        let halfway = now + motion::FADE / 2;
+        let (alpha, _) = state.subject_rule(true, halfway);
+        assert!((0. ..1.).contains(&alpha));
+        scroll.set(false);
+        assert_eq!(state.subject_rule(true, halfway), (alpha, true));
+        assert_eq!(
+            state.subject_rule(true, halfway + motion::FADE),
+            (0., false)
+        );
+
+        let mut reduced = InboxMotion::new(Motion::new(false));
+        let scroll = reduced.subject_rule_scroll();
+        scroll.set(true);
+        assert_eq!(reduced.subject_rule(true, now), (1., false));
+        scroll.set(false);
+        assert_eq!(reduced.subject_rule(true, now), (0., false));
+    }
+
+    #[test]
+    fn a_new_subject_waits_for_its_own_scroll_measurement() {
+        let now = Instant::now();
+        let mut state = InboxMotion::new(Motion::new(true));
+        let previous_scroll = state.subject_rule_scroll();
+        previous_scroll.set(true);
+        assert_eq!(state.subject_rule(true, now), (0., true));
+        let opened = now + motion::FADE;
+        assert_eq!(state.subject_rule(true, opened), (1., false));
+
+        state.show_thread(&mut session(), Vec::new(), motion::QUICK);
+        previous_scroll.set(true);
+        assert_eq!(state.subject_rule(true, opened), (0., false));
+        let current_scroll = state.subject_rule_scroll();
+        current_scroll.set(false);
+        assert_eq!(state.subject_rule(true, opened + motion::FADE), (0., false));
+        current_scroll.set(true);
+        assert_eq!(state.subject_rule(true, opened + motion::FADE), (0., true));
+    }
+
+    #[test]
     fn narrow_sync_text_fades_out_before_the_first_notice_rises() {
         let now = Instant::now();
         let mut motions = InboxMotion::new(Motion::new(true));
@@ -3027,7 +3117,7 @@ mod tests {
         session.full_width = true;
         let now = Instant::now();
         let mut motion = InboxMotion::new(Motion::new(true));
-        motion.reading_slide_limit = 0.42;
+        motion.reading_fit_limit = 0.42;
         motion.observe(&session, (false, true), now);
 
         let closing = now + motion::READING_REFLOW;
@@ -3039,15 +3129,15 @@ mod tests {
         assert!(motion.reading_reflow(reversal).unwrap().alpha[1] > 0.0);
         assert!(motion.reading_progress(reversal) < 0.92);
 
-        motion.reading_slide_limit = 0.92;
+        motion.reading_fit_limit = 0.92;
         assert_eq!(motion.reading_progress(reversal), 0.92);
         assert_eq!(motion.reading_progress(later(reversal, 96)), 1.0);
 
-        motion.reading_slide_limit = 0.42;
+        motion.reading_fit_limit = 0.42;
         let closing = later(reversal, 10);
         session.full_width = false;
         motion.observe(&session, (true, true), closing);
-        motion.reading_slide_limit = 0.92;
+        motion.reading_fit_limit = 0.92;
         assert_eq!(motion.reading_progress(later(closing, 59)), 0.92);
         assert_eq!(motion.reading_progress(later(closing, 60)), 0.92);
     }
