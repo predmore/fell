@@ -1212,6 +1212,7 @@ impl DraftHub {
                     "transmitted": transmitted,
                     "opened": false,
                     "focused": false,
+                    "review_status": "requested",
                     "draft_id": snap.id,
                     "cwd": session.folder(),
                     "revision": snap.revision,
@@ -1255,6 +1256,9 @@ impl DraftHub {
             if let Some(object) = reply.as_object_mut() {
                 object.insert("opened".into(), json!(shown));
                 object.insert("focused".into(), json!(shown));
+                if shown {
+                    object.insert("review_status".into(), json!("opened"));
+                }
             }
         }
         reply.to_string()
@@ -1534,6 +1538,7 @@ pub fn request_send_without_editor() -> Value {
         "ok": false,
         "transmitted": false,
         "opened": false,
+        "review_status": "unavailable",
         "error": "compose editor is not running; nothing was sent",
     })
 }
@@ -1760,6 +1765,38 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_agent_read_allows_an_edit_after_undo() {
+        let (_temp, hub) = hub_with_d1();
+        grant_d1(&hub);
+        let read = || call_d1(&hub, json!({"op": "get_draft"}));
+        let edit = |revision: &Value, new: &str| {
+            call_d1(
+                &hub,
+                json!({
+                    "op": "edit_draft",
+                    "base_revision": revision,
+                    "edits": [{"old": "alpha", "new": new}],
+                }),
+            )
+        };
+
+        let initial = read();
+        let edited = edit(&initial["revision"], "beta");
+        assert_eq!(edited["ok"], true, "{edited}");
+        assert_eq!(hub.with_session("d1", |session| session.undo()), Some(true));
+
+        // This request still refers to the revision that had beta.
+        let stale = edit(&edited["revision"], "stale");
+        assert_eq!(stale["ok"], false, "{stale}");
+        let current = read();
+        assert!(current["draft_md"].as_str().unwrap().contains("alpha"));
+        let edited = edit(&current["revision"], "gamma");
+        assert_eq!(edited["ok"], true, "{edited}");
+        assert_eq!(edited["transmitted"], false);
+        assert!(edited["draft_md"].as_str().unwrap().contains("gamma"));
+    }
+
+    #[test]
     fn request_send_and_edit_never_transmit() {
         let (_temp, hub) = hub_with_d1();
         grant_d1(&hub);
@@ -1794,6 +1831,7 @@ mod tests {
         let requested: Value = serde_json::from_str(&requested).unwrap();
         assert_eq!(requested["transmitted"], false);
         assert_eq!(requested["opened"], false);
+        assert_eq!(requested["review_status"], "requested");
         hub.note_shown("d1");
         let shown = hub.handle_line(
             &json!({
@@ -1806,6 +1844,7 @@ mod tests {
         );
         let shown: Value = serde_json::from_str(&shown).unwrap();
         assert_eq!(shown["opened"], true);
+        assert_eq!(shown["review_status"], "opened");
         assert_eq!(shown["transmitted"], false);
         assert!(
             requested["note"]
@@ -1816,6 +1855,7 @@ mod tests {
         assert!(requested.get("remote_id").is_none());
         let offline = request_send_without_editor();
         assert_eq!(offline["transmitted"], false);
+        assert_eq!(offline["review_status"], "unavailable");
     }
 
     #[test]

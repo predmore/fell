@@ -2095,6 +2095,7 @@ mod tests {
         ));
         assert_eq!(requested["transmitted"], false);
         assert_eq!(requested["opened"], false);
+        assert_eq!(requested["review_status"], "unavailable");
         let limited = call(&mut session, "request_send", json!({ "draft_id": id }));
         assert!(tool_text(&limited).contains("too many mailbox changes"));
         let encoded = serde_json::to_string(&requested).unwrap();
