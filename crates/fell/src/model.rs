@@ -20,6 +20,7 @@ use fell_core::onboarding::connection_recovery;
 use fell_core::{
     AccountConfig, BackendKind, Error, FlagChange, FolderRole, FolderRoles, FolderSpan, ListKey,
     NotificationMode, SyncFailureKind, ThreadId, classify_sync_error,
+    store::{MUTED, SNOOZED},
 };
 
 use crate::attachments::{Request as AttachmentRequest, Target as AttachmentTarget};
@@ -4572,12 +4573,6 @@ impl Session {
                 hint: String::new(),
             });
         }
-        let title = || {
-            label
-                .map(str::to_owned)
-                .unwrap_or_else(|| self.folder_text(folder))
-        };
-        let retry = keymap::binding_text(&self.keymap, Action::SyncNow);
         Some(match &self.sync {
             SyncKind::FirstSync => Banner {
                 title: "No account is set up".into(),
@@ -4591,7 +4586,10 @@ impl Session {
                 hint: "? details".into(),
             },
             SyncKind::Connecting | SyncKind::Syncing { .. } => Banner {
-                title: format!("Syncing {}", title()),
+                title: format!(
+                    "Syncing {}",
+                    label.map_or_else(|| self.folder_text(folder), str::to_owned)
+                ),
                 hint: "Conversations appear as they arrive".into(),
             },
             SyncKind::Failed(failure) => {
@@ -4608,34 +4606,58 @@ impl Session {
                     SyncFailureKind::Tls => "Couldn't establish a secure connection",
                     SyncFailureKind::Other => "Sync failed",
                 };
-                let hint = failure
-                    .recovery
-                    .map_or_else(|| format!("? details · {retry} retry"), str::to_owned);
+                let hint = failure.recovery.map_or_else(
+                    || {
+                        let retry = keymap::binding_text(&self.keymap, Action::SyncNow);
+                        format!("? details · {retry} retry")
+                    },
+                    str::to_owned,
+                );
                 Banner {
                     title: title.into(),
                     hint,
                 }
             }
-            SyncKind::FixtureOffline | SyncKind::LocalOffline | SyncKind::Synced { .. }
-                if label.is_none() && self.roles.is(FolderRole::Drafts, folder) =>
-            {
-                Banner {
-                    title: "No drafts".into(),
-                    hint: String::new(),
+            SyncKind::FixtureOffline | SyncKind::LocalOffline | SyncKind::Synced { .. } => {
+                if self.more_before || self.more_after {
+                    return None;
                 }
+                self.empty_folder_banner(folder, label)
             }
-            SyncKind::FixtureOffline | SyncKind::LocalOffline | SyncKind::Synced { .. } => Banner {
-                title: format!("No conversations in {}", title()),
-                hint: String::new(),
-            },
         })
+    }
+
+    fn empty_folder_banner(&self, folder: &str, label: Option<&str>) -> Banner {
+        let (title, hint) = match (label, folder) {
+            (Some(label), _) => (format!("No conversations in {label}"), ""),
+            (None, SNOOZED) => (
+                "Nothing snoozed".into(),
+                "Snoozed conversations return to Inbox when they wake.",
+            ),
+            (None, MUTED) => (
+                "Nothing muted".into(),
+                "Muted conversations stay out of Inbox.",
+            ),
+            (None, folder) => match self.roles.role_of(folder) {
+                Some(FolderRole::Inbox) => ("Inbox is empty".into(), "New mail arrives here."),
+                Some(FolderRole::Drafts) => ("No drafts".into(), ""),
+                _ => (
+                    format!("No conversations in {}", self.folder_text(folder)),
+                    "",
+                ),
+            },
+        };
+        Banner {
+            title,
+            hint: hint.into(),
+        }
     }
 }
 
 pub(crate) fn virtual_folder_label(folder: &str) -> Option<&'static str> {
     match folder {
-        fell_core::store::SNOOZED => Some("Snoozed"),
-        fell_core::store::MUTED => Some("Muted"),
+        SNOOZED => Some("Snoozed"),
+        MUTED => Some("Muted"),
         _ => None,
     }
 }
@@ -7282,6 +7304,57 @@ mod tests {
             .list_banner(&session.folder, session.label_scope.as_deref())
             .unwrap();
         assert!(banner.hint.contains("fell account setup"));
+    }
+
+    #[test]
+    fn empty_list_copy_follows_the_folder_role_or_label() {
+        let mut session = session();
+        session.set_threads(Vec::new());
+        for (folder, label, title, hint) in [
+            ("INBOX", None, "Inbox is empty", "New mail arrives here."),
+            (
+                SNOOZED,
+                None,
+                "Nothing snoozed",
+                "Snoozed conversations return to Inbox when they wake.",
+            ),
+            (
+                MUTED,
+                None,
+                "Nothing muted",
+                "Muted conversations stay out of Inbox.",
+            ),
+            ("Drafts", None, "No drafts", ""),
+            ("Trash", None, "No conversations in Trash", ""),
+            ("Spam", None, "No conversations in Spam", ""),
+            ("Archive", None, "No conversations in Archive", ""),
+            ("Sent", None, "No conversations in Sent", ""),
+            ("All Mail", None, "No conversations in All Mail", ""),
+            ("Starred", None, "No conversations in Starred", ""),
+            ("Projects", None, "No conversations in Projects", ""),
+            ("Drafts", Some("Work"), "No conversations in Work", ""),
+        ] {
+            let banner = session.list_banner(folder, label).unwrap();
+            assert_eq!((banner.title.as_str(), banner.hint.as_str()), (title, hint));
+        }
+    }
+
+    #[test]
+    fn loading_and_partial_pages_do_not_claim_the_folder_is_empty() {
+        let mut session = session();
+        session.set_threads(Vec::new());
+        session.loading = true;
+        assert_eq!(
+            session.list_banner("INBOX", None).unwrap().title,
+            "Opening Inbox…"
+        );
+
+        session.loading = false;
+        session.more_after = true;
+        assert!(session.list_banner("INBOX", None).is_none());
+        session.more_after = false;
+        session.more_before = true;
+        assert!(session.list_banner("INBOX", None).is_none());
     }
 
     #[test]

@@ -89,7 +89,8 @@ Decided with Jon on 2026-11-16. This is the bar the UX judges score against (eve
 
 ## Feedback and states
 - Every action gives immediate visual feedback in the same frame; network work happens after.
-- Empty folder, first sync, offline and auth-failed states each have a clear one-line message; offline and auth-failed also name the fix.
+- Empty folders and searches show a clear heading, with a second line where it explains what belongs there or echoes the search query. The text is centered horizontally and sits a little above the middle of the list, including in narrow windows. It fades in as the empty list appears. The reader stays blank while the list is empty.
+- First sync, offline and auth-failed messages use the same layout. Offline and auth-failed messages also name the fix.
 - Errors appear in the status bar without blocking input. If Fell crashed, the next inbox launch shows “Fell crashed last time · Space ? c to view” once. The crash report stays available from the command palette and the `Space ?` group after the notice fades.
 - If a sync or mailbox worker panics, the status bar shows which worker is restarting. An interrupted request returns an error. The worker resumes queued work after a short delay. `Space ? l` opens the diagnostic log.
 

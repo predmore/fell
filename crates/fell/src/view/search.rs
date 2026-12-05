@@ -1643,25 +1643,15 @@ pub(super) fn feedback(
         }))
 }
 
-pub(super) fn empty(search: &Search) -> gpui::Div {
-    let text = if !search.results_current()
-        || search.query.trim().is_empty()
-        || (search.editing && !search.suggestions.is_empty())
-    {
-        ""
-    } else {
-        "No mail matches"
-    };
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(6.))
-        .px(px(18.))
-        .text_center()
-        .child(div().child(text))
+pub(super) fn empty_banner(search: &Search) -> Option<Banner> {
+    let query = search.query.trim();
+    (search.results_current()
+        && !query.is_empty()
+        && !(search.editing && !search.suggestions.is_empty()))
+    .then(|| Banner {
+        title: "No mail matches".into(),
+        hint: format!("“{}”", present::display_safe(query)),
+    })
 }
 
 pub(super) fn rows(
@@ -2402,6 +2392,25 @@ impl MatchLineFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_banner_echoes_the_query_only_after_search_finishes() {
+        let mut search = Search::default();
+        assert!(empty_banner(&search).is_none());
+        search.query = "zzznoresults".into();
+        search.pending = true;
+        assert!(empty_banner(&search).is_none());
+        search.pending = false;
+        let banner = empty_banner(&search).unwrap();
+        assert_eq!(banner.title, "No mail matches");
+        assert_eq!(banner.hint, "“zzznoresults”");
+
+        search.editing = true;
+        search
+            .suggestions
+            .push(Suggestion::Value("a suggestion".into()));
+        assert!(empty_banner(&search).is_none());
+    }
 
     #[test]
     fn a_density_change_during_search_restores_the_folder_within_its_end() {
