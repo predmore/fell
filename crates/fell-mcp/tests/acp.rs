@@ -512,10 +512,10 @@ fn fake_harness() {
                     json!({"name": "search", "arguments": {"query": "sourcemarker", "mode": "keyword"}}),
                 ));
                 let thread_id = search["hits"][0]["thread_id"].as_str().unwrap().to_string();
-                let thread = tool_result(rpc(
+                let read = rpc(
                     "tools/call",
                     json!({"name": "read_thread", "arguments": {"thread_id": thread_id}}),
-                ));
+                );
                 for update in [
                     json!({
                         "sessionUpdate": "tool_call",
@@ -529,7 +529,7 @@ fn fake_harness() {
                         "sessionUpdate": "tool_call_update",
                         "toolCallId": "fixture-read",
                         "status": "completed",
-                        "rawOutput": thread,
+                        "rawOutput": read["content"],
                     }),
                 ] {
                     write(
@@ -551,7 +551,7 @@ fn fake_harness() {
                         ),
                     );
                 }
-                json!({"search": search, "thread": thread, "denied": Value::Object(denied)})
+                json!({"search": search, "thread": tool_result(read), "denied": Value::Object(denied)})
             }
             other if let Some(rest) = other.strip_prefix("summary ") => {
                 let mut parts = rest.split_whitespace();
