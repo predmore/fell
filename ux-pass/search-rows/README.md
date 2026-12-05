@@ -13,3 +13,5 @@ Fell demo in the private Sway session. `cabin` shows a conversation with a subje
 Search results in the three-pane layout keep the folder and date in the same place [while editing the field](agent-search-editing.png) and [with the list focused](agent-search-list.png).
 
 Full-size keyboard frames show the [next match](keyboard-next.png), [previous match](keyboard-previous.png), and [return to the list with the query kept](keyboard-return.png).
+
+After the pane-focus rebase, `/ lodge` holds the quiet selection tint with the [search field focused](pane-focus-field.png) and [after `Alt-l` focuses the reader](pane-focus-reader.png).
