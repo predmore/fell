@@ -355,9 +355,19 @@ impl WebMail {
         width: f32,
         style: Option<&WebTextStyle>,
     ) -> Result<f32, WebHeightLimit> {
+        self.snapshot_height_in_viewport(width, width, style)
+    }
+
+    /// Estimate the paper at its reading width using the viewport's media rules.
+    pub fn snapshot_height_in_viewport(
+        &self,
+        width: f32,
+        viewport: f32,
+        style: Option<&WebTextStyle>,
+    ) -> Result<f32, WebHeightLimit> {
         let size = style.map_or(layout::BODY_FONT_SIZE, |style| style.size);
         self.layout.height_at_size(
-            width,
+            (width, viewport),
             Self::image_height_limit(width),
             size,
             self.body_inset(style),

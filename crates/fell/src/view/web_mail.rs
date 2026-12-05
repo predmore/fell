@@ -265,7 +265,7 @@ struct MeasuredHeight {
 impl MeasuredHeight {
     fn matches(&self, key: &Key) -> bool {
         self.id == key.id
-            && self.width == key.width
+            && self.width == key.viewport_width()
             && self.images == key.images
             && self.output.same_raster(key.output)
             && self.text == key.text
@@ -279,6 +279,7 @@ struct Key {
     sender: Option<String>,
     mail: Arc<WebMail>,
     width: i32,
+    viewport_width: Option<i32>,
     scheme: &'static str,
     background: Option<u32>,
     text: Option<WebTextStyle>,
@@ -294,12 +295,26 @@ impl PartialEq for Key {
 }
 
 impl Key {
+    fn viewport_width(&self) -> i32 {
+        self.viewport_width.unwrap_or(self.width)
+    }
+
+    fn snapshot_height(&self) -> Result<f32, WebHeightLimit> {
+        self.mail.snapshot_height_in_viewport(
+            self.width as f32,
+            self.viewport_width() as f32,
+            self.text.as_ref(),
+        )
+    }
+
     fn same_page(&self, other: &Self) -> bool {
         self.folds_open == other.folds_open && self.same_raster(other)
     }
 
     fn same_raster(&self, other: &Self) -> bool {
-        self.width == other.width && self.same_raster_except_width(other)
+        self.width == other.width
+            && self.viewport_width == other.viewport_width
+            && self.same_raster_except_width(other)
     }
 
     fn same_raster_except_width(&self, other: &Self) -> bool {
@@ -1483,11 +1498,13 @@ impl Reader {
         let (scheme, background) = body.web.appearance(scheme, theme.surface);
         let background = body.web.has_author_colors().then_some(background);
         let wide = self.showing_wide(&message.id, body);
+        let paper = paper_width(body, width as f32, theme.ui_px, wide).round() as i32;
         Key {
             id: message.id.clone(),
             sender,
             mail: body.web.clone(),
-            width: paper_width(body, width as f32, theme.ui_px, wide).round() as i32,
+            width: paper,
+            viewport_width: (paper != width).then_some(width),
             scheme,
             background,
             text: (!body.web.has_author_colors()).then(|| WebTextStyle {
@@ -1693,7 +1710,7 @@ impl Reader {
             && let Some(shown) = self.shown.get(&key.id)
             && Weak::ptr_eq(&shown.mail, &Arc::downgrade(&key.mail))
             && let Some(overflow) = &shown.native_overflow
-            && overflow.width == key.width
+            && overflow.width == key.viewport_width()
             && overflow.output == key.output
             && overflow.text == key.text
         {
@@ -1703,10 +1720,7 @@ impl Reader {
                 ViewToggle::Switch
             };
         }
-        match key
-            .mail
-            .snapshot_height(key.width as f32, key.text.as_ref())
-        {
+        match key.snapshot_height() {
             Err(WebHeightLimit::Width) => ViewToggle::Wide,
             // Wait for WebKit's raster check without changing the sender's preference.
             Err(WebHeightLimit::ClippedWidth) if waiting_for_web => ViewToggle::WaitForSnapshot,
@@ -1952,12 +1966,14 @@ impl Reader {
         let install = key.clone();
         let task = cx.spawn(async move |this, cx| {
             let width = fetch.width;
+            let viewport_width = fetch.viewport_width;
             let background = fetch.background;
             let output = fetch.output;
             if fetch.mail.has_grouped_layouts() {
                 let mail = fetch.mail.clone();
+                let viewport = fetch.viewport_width();
                 if cx
-                    .background_spawn(async move { mail.prepare_width(width) })
+                    .background_spawn(async move { mail.prepare_width(viewport) })
                     .await
                 {
                     // Reserve the corrected height before any image download.
@@ -1989,6 +2005,7 @@ impl Reader {
             let picture = render(WebRequest {
                 html,
                 width,
+                viewport_width,
                 background,
                 output,
             })
@@ -2187,7 +2204,7 @@ impl Reader {
                     self.measured.push_back(MeasuredHeight {
                         id: key.id.clone(),
                         mail: Arc::downgrade(&key.mail),
-                        width: key.width,
+                        width: key.viewport_width(),
                         images: key.images,
                         output: key.output,
                         text: key.text.clone(),
@@ -2269,17 +2286,13 @@ impl Reader {
                 {
                     Some(Ok(measured.height))
                 } else {
-                    Some(
-                        key.mail
-                            .snapshot_height(key.width as f32, key.text.as_ref())
-                            .map(|height| {
-                                if height >= webview::SNAPSHOT_HEIGHT_LIMIT as f32 {
-                                    height + crate::render::CLIP_NOTICE_HEIGHT
-                                } else {
-                                    height.max(48.)
-                                }
-                            }),
-                    )
+                    Some(key.snapshot_height().map(|height| {
+                        if height >= webview::SNAPSHOT_HEIGHT_LIMIT as f32 {
+                            height + crate::render::CLIP_NOTICE_HEIGHT
+                        } else {
+                            height.max(48.)
+                        }
+                    }))
                 }
             } else {
                 None
@@ -2372,14 +2385,14 @@ impl Reader {
             shown.web_capable = web_capable;
             if check_native
                 && shown.native_overflow.as_ref().is_none_or(|prior| {
-                    prior.width != key.width
+                    prior.width != key.viewport_width()
                         || prior.output != key.output
                         || prior.text != key.text
                         || prior.too_wide != offer_wide
                 })
             {
                 shown.native_overflow = Some(NativeOverflow {
-                    width: key.width,
+                    width: key.viewport_width(),
                     output: key.output,
                     text: key.text.clone(),
                     too_wide: offer_wide,
@@ -3909,19 +3922,13 @@ mod tests {
                 .preferences
                 .insert(message.email.clone(), (Some(true), false));
             let before = inbox.web_mail.key(message, body, &inbox.theme, 700, false);
-            let mut original = snapshot_with_size(700, 400);
+            let resized = inbox.web_mail.key(message, body, &inbox.theme, 560, false);
+            let narrower = inbox.web_mail.key(message, body, &inbox.theme, 500, false);
+            let mut original = snapshot_with_size(before.width as u32, 400);
             original.clipped = tall;
             if tall {
-                assert!(
-                    before
-                        .mail
-                        .snapshot_height(700., before.text.as_ref())
-                        .is_ok()
-                );
-                assert_eq!(
-                    before.mail.snapshot_height(560., before.text.as_ref()),
-                    Err(WebHeightLimit::ClippedWidth)
-                );
+                assert!(before.snapshot_height().is_ok());
+                assert_eq!(resized.snapshot_height(), Err(WebHeightLimit::ClippedWidth));
             }
             let original_id = original.image.id;
             inbox.web_mail.cache.push_back(Cached {
@@ -3951,14 +3958,11 @@ mod tests {
                     Body::Web(picture) if picture.image.id == original_id
                 ));
             }
-            assert_eq!(inbox.web_mail.pending.as_ref().unwrap().key.width, 560);
+            assert!(inbox.web_mail.pending.as_ref().unwrap().key == resized);
 
             if tall {
                 inbox.web_mail.cache.push_back(Cached {
-                    key: Key {
-                        width: 560,
-                        ..before
-                    },
+                    key: resized,
                     picture: None,
                     overflow: Some(RenderError::TooWide),
                     image_failure: None,
@@ -3972,10 +3976,7 @@ mod tests {
             let replacement = snapshot_with_size(560, 480);
             let replacement_id = replacement.image.id;
             inbox.web_mail.cache.push_back(Cached {
-                key: Key {
-                    width: 560,
-                    ..before.clone()
-                },
+                key: resized,
                 picture: Some(replacement),
                 overflow: None,
                 image_failure: None,
@@ -3985,10 +3986,7 @@ mod tests {
                 Body::Web(picture) if picture.image.id == replacement_id
             ));
             inbox.web_mail.cache.push_back(Cached {
-                key: Key {
-                    width: 500,
-                    ..before
-                },
+                key: narrower,
                 picture: None,
                 overflow: None,
                 image_failure: None,
@@ -5504,6 +5502,7 @@ mod tests {
             sender: None,
             mail: Arc::new(WebMail::prepare("<p>First account</p>")),
             width: 440,
+            viewport_width: None,
             scheme: "light",
             background: Some(0xffffff),
             text: None,
@@ -5785,6 +5784,7 @@ mod tests {
             sender: None,
             mail: mail.clone(),
             width: 440,
+            viewport_width: None,
             scheme: "dark",
             background: None,
             text: None,
@@ -5840,6 +5840,7 @@ mod tests {
             sender: None,
             mail: mail.clone(),
             width: 440,
+            viewport_width: None,
             scheme: "dark",
             background: None,
             text: None,
@@ -6523,6 +6524,7 @@ mod tests {
                 "<div style='width:600px;height:10000px'>Newsletter</div>",
             )),
             width: 432,
+            viewport_width: None,
             scheme: "light",
             background: Some(0xffffff),
             text: None,
@@ -6572,6 +6574,7 @@ mod tests {
             sender: None,
             mail: Arc::new(WebMail::prepare("<p>Newsletter</p>")),
             width: 432,
+            viewport_width: None,
             scheme: "light",
             background: Some(0xffffff),
             text: None,
@@ -6612,6 +6615,7 @@ mod tests {
             sender: None,
             mail: Arc::new(WebMail::prepare("<p>News</p>")),
             width: 640,
+            viewport_width: None,
             scheme: "light",
             background: Some(0xffffff),
             text: None,
@@ -6653,6 +6657,7 @@ mod tests {
             sender: None,
             mail: Arc::new(WebMail::prepare(r#"<img src="https://example.test/hero">"#)),
             width: 460,
+            viewport_width: None,
             scheme: "light",
             background: Some(0xffffff),
             text: None,
@@ -6724,6 +6729,7 @@ mod tests {
             sender: None,
             mail: Arc::new(WebMail::prepare("<p>News</p>")),
             width: 460,
+            viewport_width: None,
             scheme: "light",
             background: Some(0xffffff),
             text: None,

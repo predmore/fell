@@ -13257,12 +13257,19 @@ fn conversation(
             cx.notify();
         })
     });
+    // The subject is outside the padded scrollport. Translate its columns
+    // to pane coordinates so the text and the sticky rule share a frame.
+    let title_padding = CONVERSATION_PAD_PX + MESSAGE_PAD_PX;
+    let mut title_columns = columns;
+    title_columns.card.inset += title_padding;
+    title_columns.header.inset = title_columns.card.inset;
+    title_columns.pane_right += title_padding;
     let render_title = |title: &str, selectable: bool| {
         let title_width = columns.reflow.map_or(f32::INFINITY, |_| {
             let style = conversation_line_style(window, theme, px(theme.ui_px + 5.0));
             line_px_with_style(window, &style, title, FontWeight::SEMIBOLD).ceil() + 4.0
         });
-        columns.flow(
+        title_columns.flow(
             |columns| ReaderColumn {
                 width: columns.header.width.min(title_width),
                 ..columns.header
@@ -13502,7 +13509,6 @@ fn conversation(
                     .child(
                         div()
                             .relative()
-                            .px(px(CONVERSATION_PAD_PX + MESSAGE_PAD_PX))
                             .when(title_opacity < 1.0, |text| text.opacity(title_opacity))
                             .map(|title| {
                                 let swap = regroup
@@ -13541,8 +13547,8 @@ fn conversation(
                                         div()
                                             .absolute()
                                             .top_0()
-                                            .left(px(CONVERSATION_PAD_PX + MESSAGE_PAD_PX))
-                                            .right(px(CONVERSATION_PAD_PX + MESSAGE_PAD_PX))
+                                            .left_0()
+                                            .right_0()
                                             .opacity(alpha)
                                             .child(render_title(old, false))
                                     }))
@@ -13553,10 +13559,8 @@ fn conversation(
                             div()
                                 .absolute()
                                 .bottom_0()
-                                .left(px(CONVERSATION_PAD_PX
-                                    + MESSAGE_PAD_PX
-                                    + columns.card.inset))
-                                .w(px(columns.card.width))
+                                .left(px(title_columns.card.inset))
+                                .w(px(title_columns.card.width))
                                 .h(px(1.))
                                 .opacity(subject_rule)
                                 .bg(rgb(theme.border)),
@@ -15798,14 +15802,14 @@ fn html_sections(
 pub(crate) fn gmail_reply_geometry(
     body: &HtmlBody,
     snapshot: &crate::render::webview::Snapshot,
-    card: f32,
+    available: f32,
 ) -> [(f32, f32); 2] {
     use gpui::{VisualTestContext, point, size};
 
     let (mut app, inbox) = tests::pending_inbox();
     let entity = inbox.root(&mut app).unwrap();
     let mut app = VisualTestContext::from_window(*inbox, &app);
-    let width = card + 2. * space::XL;
+    let width = available + 2. * space::XL;
     let columns = ReaderColumns::split(width, 15.);
     [false, true].map(|web| {
         let measured = Rc::new(Cell::new(None));
@@ -15835,10 +15839,19 @@ pub(crate) fn gmail_reply_geometry(
                     };
                     div()
                         .text_size(px(theme.ui_px))
-                        .when(web, |body| {
-                            body.child(columns.card.place(crate::render::web_snapshot(
+                        .when(web, |reply| {
+                            let paper = ReaderColumn {
+                                width: web_mail::paper_width(
+                                    body,
+                                    columns.card.width,
+                                    theme.ui_px,
+                                    snapshot.wide,
+                                ),
+                                ..columns.card
+                            };
+                            reply.child(paper.place(crate::render::web_snapshot(
                                 snapshot,
-                                columns.card.width,
+                                paper.width,
                                 theme.surface,
                                 theme.dimmed,
                                 None,

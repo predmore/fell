@@ -209,7 +209,7 @@ impl Estimate {
 
     pub(super) fn height(&self, width: f32, image_limit: f32) -> f32 {
         self.height_at_size(
-            width,
+            (width, width),
             image_limit,
             BODY_FONT_SIZE,
             self.native_body_inset,
@@ -267,15 +267,16 @@ impl Estimate {
 
     pub(super) fn height_at_size(
         &self,
-        width: f32,
+        (width, viewport): (f32, f32),
         image_limit: f32,
         font_size: f32,
         body_inset: bool,
         native_line: bool,
     ) -> Result<f32, WebHeightLimit> {
         let width = width.max(1.);
+        let viewport = viewport.max(1.);
         let style = MeasureStyle {
-            viewport: width,
+            viewport,
             image_limit,
             font_scale: if self.author_colors {
                 1.
@@ -293,7 +294,7 @@ impl Estimate {
         } else {
             &self.layouts
         };
-        let viewport = width.round() as i32;
+        let viewport = viewport.round() as i32;
         let exact = self
             .grouped
             .as_ref()
