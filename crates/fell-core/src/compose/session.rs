@@ -1112,8 +1112,8 @@ impl DraftSession {
         true
     }
 
-    pub fn edit(&mut self, base_revision: u64, old: &str, new: &str) -> Result<(), String> {
-        self.edit_impl(base_revision, old, new, false)
+    pub fn edit(&mut self, _base_revision: u64, old: &str, new: &str) -> Result<(), String> {
+        self.edit_impl(old, new, None)
     }
 
     pub(crate) fn edit_as_agent(
@@ -1122,22 +1122,24 @@ impl DraftSession {
         old: &str,
         new: &str,
     ) -> Result<(), String> {
-        self.edit_impl(base_revision, old, new, true)
+        self.edit_impl(old, new, Some(base_revision))
     }
 
     fn edit_impl(
         &mut self,
-        base_revision: u64,
         old: &str,
         new: &str,
-        verify_config: bool,
+        agent_revision: Option<u64>,
     ) -> Result<(), String> {
         self.ensure_editable()?;
         let current = self.serialize();
-        let _ = base_revision;
         let at = merge::find_unique(&current, old)
             .map_err(|err| format!("{err}\nrevision: {}\n{current}", self.revision))?;
-        if merge::span_overlaps_user_change(&self.settled, &current, at, at + old.len()) {
+        // A live agent can edit the revision it just read. Older requests
+        // still use the merge baseline to protect the person's changes.
+        if agent_revision != Some(self.revision)
+            && merge::span_overlaps_user_change(&self.settled, &current, at, at + old.len())
+        {
             return Err(format!(
                 "the text you tried to edit has changed\nrevision: {}\n{current}",
                 self.revision
@@ -1148,7 +1150,7 @@ impl DraftSession {
         let identity = if parsed.fields.from == self.fields.from {
             None
         } else {
-            let configured = if verify_config {
+            let configured = if agent_revision.is_some() {
                 crate::account_config::configured_sender(&self.account_id, &parsed.fields.from).ok()
             } else {
                 self.identity(&parsed.fields.from).cloned()

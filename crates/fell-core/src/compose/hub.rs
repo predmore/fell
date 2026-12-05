@@ -1760,6 +1760,38 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_agent_read_allows_an_edit_after_undo() {
+        let (_temp, hub) = hub_with_d1();
+        grant_d1(&hub);
+        let read = || call_d1(&hub, json!({"op": "get_draft"}));
+        let edit = |revision: &Value, new: &str| {
+            call_d1(
+                &hub,
+                json!({
+                    "op": "edit_draft",
+                    "base_revision": revision,
+                    "edits": [{"old": "alpha", "new": new}],
+                }),
+            )
+        };
+
+        let initial = read();
+        let edited = edit(&initial["revision"], "beta");
+        assert_eq!(edited["ok"], true, "{edited}");
+        assert_eq!(hub.with_session("d1", |session| session.undo()), Some(true));
+
+        // This request still refers to the revision that had beta.
+        let stale = edit(&edited["revision"], "stale");
+        assert_eq!(stale["ok"], false, "{stale}");
+        let current = read();
+        assert!(current["draft_md"].as_str().unwrap().contains("alpha"));
+        let edited = edit(&current["revision"], "gamma");
+        assert_eq!(edited["ok"], true, "{edited}");
+        assert_eq!(edited["transmitted"], false);
+        assert!(edited["draft_md"].as_str().unwrap().contains("gamma"));
+    }
+
+    #[test]
     fn request_send_and_edit_never_transmit() {
         let (_temp, hub) = hub_with_d1();
         grant_d1(&hub);
