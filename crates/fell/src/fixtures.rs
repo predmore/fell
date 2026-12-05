@@ -1011,8 +1011,7 @@ fn quote_parent(body: &mut String, style: &QuoteStyle, parent: &Message) {
     let headers = &parent.headers;
     let from = headers.from.name.as_deref().unwrap_or(&headers.from.email);
     let email = &headers.from.email;
-    let minutes = headers.date_unix.div_euclid(60).rem_euclid(24 * 60);
-    let time = format!("{:02}:{:02} UTC", minutes / 60, minutes % 60);
+    let time = quote_date(headers.date_unix, style);
     let previous = parent.body_text.as_deref().unwrap_or_default();
     match style {
         QuoteStyle::Gmail => {
@@ -1039,6 +1038,56 @@ fn quote_parent(body: &mut String, style: &QuoteStyle, parent: &Message) {
             )
             .unwrap();
         }
+    }
+}
+
+fn quote_date(unix: i64, style: &QuoteStyle) -> String {
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+
+    let mut date = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: Both pointers are valid for the call. A non-null return means
+    // gmtime_r initialized the output with the date in UTC.
+    let date = unsafe {
+        assert!(!libc::gmtime_r(&unix, date.as_mut_ptr()).is_null());
+        date.assume_init()
+    };
+    let weekday = DAYS[date.tm_wday as usize];
+    let month = MONTHS[date.tm_mon as usize];
+    let day = date.tm_mday;
+    let year = date.tm_year + 1900;
+    let hour = (date.tm_hour + 11) % 12 + 1;
+    let minute = date.tm_min;
+    let period = if date.tm_hour < 12 { "AM" } else { "PM" };
+    let clock = format!("{hour}:{minute:02} {period} UTC");
+    match style {
+        QuoteStyle::Gmail => format!(
+            "{}, {} {day}, {year} at {clock}",
+            &weekday[..3],
+            &month[..3]
+        ),
+        QuoteStyle::Outlook => format!("{weekday}, {month} {day}, {year} {clock}"),
     }
 }
 
@@ -1691,6 +1740,48 @@ mod tests {
         let account = fixture_account();
         let report = seed_if_empty(&store, &account).unwrap();
         (store, account, report)
+    }
+
+    #[test]
+    fn reply_attributions_date_the_parent_even_across_midnight() {
+        let offsite = [
+            "On Fri, Dec 4, 2026 at 8:30 AM UTC,",
+            "Sent: Friday, December 4, 2026 9:30 AM UTC",
+            "On Fri, Dec 4, 2026 at 10:30 AM UTC,",
+            "On Fri, Dec 4, 2026 at 11:30 AM UTC,",
+            "Sent: Friday, December 4, 2026 12:30 PM UTC",
+            "On Fri, Dec 4, 2026 at 2:30 PM UTC,",
+            "Sent: Friday, December 4, 2026 8:30 PM UTC",
+            "Sent: Friday, December 4, 2026 10:30 PM UTC",
+            "On Sat, Dec 5, 2026 at 12:30 AM UTC,",
+            "On Sat, Dec 5, 2026 at 2:30 AM UTC,",
+            "On Sat, Dec 5, 2026 at 3:30 AM UTC,",
+        ];
+        let pickup = [
+            "On Fri, Dec 4, 2026 at 11:50 PM UTC,",
+            "On Fri, Dec 4, 2026 at 11:58 PM UTC,",
+            "On Sat, Dec 5, 2026 at 12:04 AM UTC,",
+            "On Sat, Dec 5, 2026 at 12:09 AM UTC,",
+        ];
+        let account = fixture_account();
+        // Seed the threads at 06:30 and 02:45 UTC so each crosses midnight.
+        for (rows, stamp, expected) in [
+            (OFFSITE, 1_796_452_200, offsite.as_slice()),
+            (PICKUP, 1_796_438_700, pickup.as_slice()),
+        ] {
+            let messages = reply_chain(&account, stamp, "Fixture thread", rows);
+            assert_eq!(messages.len() - 1, expected.len());
+            for ([parent, reply], prefix) in messages.array_windows().zip(expected.iter().copied())
+            {
+                assert!(parent.headers.date_unix <= reply.headers.date_unix);
+                let body = reply.body_text.as_deref().unwrap();
+                let attribution = body
+                    .lines()
+                    .find(|line| line.starts_with("On ") || line.starts_with("Sent: "))
+                    .unwrap();
+                assert!(attribution.starts_with(prefix), "{attribution} ≠ {prefix}");
+            }
+        }
     }
 
     #[test]
