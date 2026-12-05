@@ -16,3 +16,12 @@ These captures use the `ef3bb7df` snapshot of the realistic demo fixtures from P
 - At 1920 × 1080 with `Space a p`. [Letter beside the agent panel](after/1920-agent-letter.png).
 - The `lodge` search beside the panel. [Before, field focused at 1920 × 900](before/1920-agent-search-editing.png), [after, field focused](after/1920-agent-search-editing.png), [after, list focused](after/1920-agent-search-list.png), [after closing the panel](after/1920-search-panel-closed.png).
 - Reader width changes mid-thread. [Before resizing](after/resize-before.png), [after dragging the divider](after/resize-divider.png), [after resizing the window](after/resize-window.png).
+
+## Newsletter alignment
+
+The before-centering captures use `25121615`. Each pair shows the same search result with remote images blocked. The updated paper centers within the frame and the image banner spans the frame. Both demo subjects were used to find the messages, and the captures were checked against their visible titles and newsletter content.
+
+| Newsletter | 1440 × 900 | 1920 × 1080 | 760 × 900 |
+| --- | --- | --- | --- |
+| Silt & Spindle | [Before](before-centering/1440-newsletter.png) · [After](after/1440-newsletter.png) | [Before](before-centering/1920-newsletter.png) · [After](after/1920-newsletter.png) | [Before](before-centering/760-newsletter.png) · [After](after/760-newsletter.png) |
+| Northpine Outfitters | [Before](before-centering/1440-northpine.png) · [After](after/1440-northpine.png) | [Before](before-centering/1920-northpine.png) · [After](after/1920-northpine.png) | [Before](before-centering/760-northpine.png) · [After](after/760-northpine.png) |
