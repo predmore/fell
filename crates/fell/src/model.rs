@@ -20,6 +20,7 @@ use fell_core::onboarding::connection_recovery;
 use fell_core::{
     AccountConfig, BackendKind, Error, FlagChange, FolderRole, FolderRoles, FolderSpan, ListKey,
     NotificationMode, SyncFailureKind, ThreadId, classify_sync_error,
+    store::{MUTED, SNOOZED},
 };
 
 use crate::attachments::{Request as AttachmentRequest, Target as AttachmentTarget};
@@ -4629,11 +4630,11 @@ impl Session {
     fn empty_folder_banner(&self, folder: &str, label: Option<&str>) -> Banner {
         let (title, hint) = match (label, folder) {
             (Some(label), _) => (format!("No conversations in {label}"), ""),
-            (None, fell_core::store::SNOOZED) => (
+            (None, SNOOZED) => (
                 "Nothing snoozed".into(),
                 "Snoozed conversations return to Inbox when they wake.",
             ),
-            (None, fell_core::store::MUTED) => (
+            (None, MUTED) => (
                 "Nothing muted".into(),
                 "Muted conversations stay out of Inbox.",
             ),
@@ -4655,8 +4656,8 @@ impl Session {
 
 pub(crate) fn virtual_folder_label(folder: &str) -> Option<&'static str> {
     match folder {
-        fell_core::store::SNOOZED => Some("Snoozed"),
-        fell_core::store::MUTED => Some("Muted"),
+        SNOOZED => Some("Snoozed"),
+        MUTED => Some("Muted"),
         _ => None,
     }
 }
@@ -7312,13 +7313,13 @@ mod tests {
         for (folder, label, title, hint) in [
             ("INBOX", None, "Inbox is empty", "New mail arrives here."),
             (
-                fell_core::store::SNOOZED,
+                SNOOZED,
                 None,
                 "Nothing snoozed",
                 "Snoozed conversations return to Inbox when they wake.",
             ),
             (
-                fell_core::store::MUTED,
+                MUTED,
                 None,
                 "Nothing muted",
                 "Muted conversations stay out of Inbox.",
