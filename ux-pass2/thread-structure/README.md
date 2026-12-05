@@ -1,6 +1,6 @@
 # Thread structure in Fell
 
-The demo fixture is **Q1 offsite: venue, budget and agenda**. The before images come from the original UX round 2 baseline with the realistic fixtures. For each after capture, I opened the Inbox row by its subject and checked the reader title. The after captures include the reader layout from #932 and the filtered history from #936. When the earlier-messages row has focus, the reply field fades and the viewport keeps its height. The top shows the oldest visible rows. The bottom shows Priya’s reply and both attachments.
+The demo fixture is **Q1 offsite: venue, budget and agenda**. The before images come from the original UX round 2 baseline with the realistic fixtures. For each after capture, I opened the Inbox row by its subject and checked the reader title. The after captures include the reader layout from #932 and the filtered history from #936. When the earlier-messages row has focus, the reply field fades with its label and shortcuts, and the viewport keeps its height. The top shows the oldest visible rows. The bottom shows Priya’s reply and both attachments.
 
 | Layout | Before | After |
 | --- | --- | --- |
