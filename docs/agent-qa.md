@@ -2,6 +2,8 @@
 
 Use your existing Proton Bridge account on Omarchy/Hyprland. Choose an installed harness in Fell and check its [mail access](agents.md#inside-the-panel) with `Space a g`. Start with Read only. Pick conversations you are comfortable sharing with that harness.
 
+Use a harness you've already tried with the [demo scenario](agent-qa-scenarios.md). Keep Grok on synthetic mail while its [native tool permission issue (#917)](https://github.com/predmore/fell/issues/917) is open.
+
 Keep **Settings → Accounts → Send changes to server** off while [the Bridge smoke test (#83)](https://github.com/predmore/fell/issues/83) is open. This keeps mailbox changes local. SMTP Send is a separate action. With write-back off, Fell saves its local Sent copy and any server copy depends on the account's Sent configuration.
 
 1. **Ask about mail.** Open a known conversation and use `Space a p` to ask a question with a clear answer. Follow a citation chip and check that it selects the message that supports the answer. Ask a read-only question about two other threads you know and check the results. Read access for panel chat covers this account.
