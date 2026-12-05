@@ -354,6 +354,41 @@ impl Transition {
     }
 }
 
+/// An opacity transition starting from the last drawn value.
+#[derive(Clone, Copy)]
+pub struct OpacityFade {
+    from: f32,
+    transition: Transition,
+}
+
+impl OpacityFade {
+    pub fn new(from: f32, transition: Transition) -> Self {
+        Self { from, transition }
+    }
+
+    pub fn start(motion: Motion, from: f32, duration: Duration, now: Instant) -> Option<Self> {
+        motion
+            .start(duration, now)
+            .map(|transition| Self::new(from, transition))
+    }
+
+    pub fn arriving(self, now: Instant) -> f32 {
+        lerp(self.from, 1., self.transition.progress(now))
+    }
+
+    pub fn leaving(self, now: Instant) -> f32 {
+        self.leaving_at(self.transition.linear(now))
+    }
+
+    pub fn leaving_at(self, progress: f32) -> f32 {
+        self.from * fade_out(progress)
+    }
+
+    pub fn running(self, now: Instant) -> bool {
+        self.transition.running(now)
+    }
+}
+
 /// Replace two layers in sequence so their text never paints over itself.
 #[derive(Clone, Copy)]
 pub struct LayerSwap {
@@ -1266,6 +1301,26 @@ impl<R: Clone> ListShift<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interrupted_opacity_fade_continues_from_the_drawn_value() {
+        let now = Instant::now();
+        let motion = Motion::new(true);
+        let arrival = OpacityFade::start(motion, 0., FADE, now).unwrap();
+        let close = now + FADE / 4;
+        let shown = arrival.arriving(close);
+        assert!((0. ..1.).contains(&shown));
+        let exit = OpacityFade::start(motion, shown, FADE, close).unwrap();
+        assert_eq!(exit.leaving(close), shown);
+
+        let reopen = close + FADE / 4;
+        let shown_on_exit = exit.leaving(reopen);
+        assert!((0. ..shown).contains(&shown_on_exit));
+        let arrival = OpacityFade::start(motion, shown_on_exit, FADE, reopen).unwrap();
+        assert_eq!(arrival.arriving(reopen), shown_on_exit);
+        assert_eq!(arrival.arriving(reopen + FADE), 1.);
+        assert!(OpacityFade::start(Motion::new(false), shown, FADE, close).is_none());
+    }
 
     #[test]
     fn a_cross_fade_never_passes_through_an_empty_frame() {

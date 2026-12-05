@@ -8737,14 +8737,7 @@ fn shell(
         account_header,
         departing_reader,
     } = shown;
-    let modal_opacity = motion
-        .closing_overlay(now)
-        .map_or(0., |(_, fade)| fade.surface)
-        + if active_overlay.is_some() {
-            motion.overlay(now).0
-        } else {
-            0.
-        };
+    let modal_opacity = motion.overlay_backdrop();
     let confirmation_opacity = status
         .leaving
         .iter()

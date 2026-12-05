@@ -2139,6 +2139,12 @@ pub(super) mod tests {
                         inbox.session.on_key(KeyId::Char('g'), 10);
                         inbox.session.on_key(KeyId::Char('A'), 10);
                         assert_eq!(inbox.session.overlay, Overlay::Folders);
+                        // Exercise the switch after the picker has finished opening.
+                        let now = inbox.motion.clock.now();
+                        inbox
+                            .motion
+                            .observe_layout(&inbox.session, (true, true), now);
+                        inbox.motion.settle(now);
                         cx.notify();
                     });
                 })

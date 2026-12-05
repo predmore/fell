@@ -33,7 +33,7 @@ use smallvec::SmallVec;
 use crate::confirmation_from_ui;
 use crate::elevation;
 use crate::mailbox::AccountConfigError;
-use crate::motion::{self, Glide, Motion, Transition};
+use crate::motion::{self, Glide, Motion, OpacityFade, Transition};
 use crate::present::display_safe;
 use crate::reply_check::{ReplyCheck, ReplyChecks};
 
@@ -653,8 +653,9 @@ pub struct ComposeView {
     which_arrival: Option<Transition>,
     which_exit: Option<(LeaderGroup, Transition, f32)>,
     palette: Option<String>,
-    palette_arrival: Option<Transition>,
-    palette_exit: Option<(String, Transition)>,
+    palette_arrival: Option<OpacityFade>,
+    palette_exit: Option<(String, OpacityFade)>,
+    palette_drawn_opacity: f32,
     from_picker: Option<identity::Picker>,
     identity_display: identity::Display,
     status: SharedString,
@@ -769,6 +770,7 @@ impl ComposeView {
             palette: None,
             palette_arrival: None,
             palette_exit: None,
+            palette_drawn_opacity: 0.,
             from_picker: None,
             identity_display: identity::Display::default(),
             status: "".into(),
@@ -1706,6 +1708,7 @@ impl ComposeView {
         self.palette = None;
         self.palette_arrival = None;
         self.palette_exit = None;
+        self.palette_drawn_opacity = 0.;
         self.from_picker = None;
         self.identity_display = identity::Display::default();
         self.leader = None;
@@ -2421,7 +2424,9 @@ impl ComposeView {
         let Some(query) = self.palette.as_mut() else {
             return;
         };
-        self.palette_arrival = None;
+        if !matches!(key, "escape" | "enter") {
+            self.palette_arrival = None;
+        }
         // As in the inbox's palette: Control alone, no Alt or Super.
         match id {
             Some(crate::keymap::KeyId::Ctrl('u')) => return query.clear(),
@@ -2452,32 +2457,46 @@ impl ComposeView {
 
     fn open_palette(&mut self) {
         self.palette = Some(String::new());
-        self.palette_arrival = self.motion.start(motion::FADE, Instant::now());
+        self.palette_arrival = OpacityFade::start(
+            self.motion,
+            self.palette_drawn_opacity,
+            motion::FADE,
+            Instant::now(),
+        );
         self.palette_exit = None;
     }
 
     fn close_palette(&mut self) {
         let query = self.palette.take();
-        self.palette_exit = query.zip(self.motion.start(motion::FADE, Instant::now()));
+        self.palette_exit = query.zip(OpacityFade::start(
+            self.motion,
+            self.palette_drawn_opacity,
+            motion::FADE,
+            Instant::now(),
+        ));
     }
 
     fn palette_opacity(&mut self, window: &Window) -> Option<f32> {
         let now = Instant::now();
-        if self.palette.is_some() {
-            if let Some(fade) = self.palette_arrival.filter(|fade| fade.running(now)) {
+        let opacity = if self.palette.is_some() {
+            Some(self.palette_arrival.map_or(1., |fade| {
+                if fade.running(now) {
+                    window.request_animation_frame();
+                }
+                fade.arriving(now)
+            }))
+        } else {
+            self.palette_exit = self
+                .palette_exit
+                .take()
+                .filter(|(_, fade)| fade.running(now));
+            self.palette_exit.as_ref().map(|(_, fade)| {
                 window.request_animation_frame();
-                return Some(fade.progress(now));
-            }
-            return Some(1.);
-        }
-        if let Some((_, fade)) = &self.palette_exit
-            && fade.running(now)
-        {
-            window.request_animation_frame();
-            return Some(fade.remaining(now));
-        }
-        self.palette_exit = None;
-        None
+                fade.leaving(now)
+            })
+        };
+        self.palette_drawn_opacity = opacity.unwrap_or(0.);
+        opacity
     }
 
     fn run_palette(&mut self, query: &str, cx: &mut Context<Self>) {
