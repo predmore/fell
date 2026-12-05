@@ -1147,22 +1147,22 @@ impl DraftHub {
                     .get("base_revision")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let edits = request
-                    .get("edits")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut error = None;
-                for edit in edits {
-                    let old = edit.get("old").and_then(Value::as_str).unwrap_or("");
-                    let new = edit.get("new").and_then(Value::as_str).unwrap_or("");
-                    if let Err(err) = session.edit_as_agent(base, old, new) {
-                        error = Some(err);
-                        break;
-                    }
-                }
-                match error {
-                    Some(err) => json!({
+                let edits = request["edits"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|edit| {
+                        (
+                            edit["old"].as_str().unwrap_or(""),
+                            edit["new"].as_str().unwrap_or(""),
+                        )
+                    });
+                let previous_revision = session.revision();
+                let result = session.edit_batch_as_agent(base, edits);
+                // An error after an accepted edit still leaves that edit live.
+                flush = result.is_ok() || session.revision() != previous_revision;
+                match result {
+                    Err(err) => json!({
                         "id": id,
                         "ok": false,
                         "transmitted": false,
@@ -1173,10 +1173,7 @@ impl DraftHub {
                         "draft_md": session.serialize(),
                         "user_changes_since_your_last_read": changes,
                     }),
-                    None => {
-                        flush = true;
-                        draft_reply(id, session, changes)
-                    }
+                    Ok(()) => draft_reply(id, session, changes),
                 }
             }
             "replace_draft_body" => {
@@ -1794,6 +1791,60 @@ mod tests {
         assert_eq!(edited["ok"], true, "{edited}");
         assert_eq!(edited["transmitted"], false);
         assert!(edited["draft_md"].as_str().unwrap().contains("gamma"));
+    }
+
+    #[test]
+    fn stale_agent_batch_preserves_user_typing_after_an_accepted_edit() {
+        let (_temp, hub) = hub_with_d1();
+        grant_d1(&hub);
+        let read = || call_d1(&hub, json!({"op": "get_draft"}));
+        let initial = read();
+        let user_body = "alpha extended by the person\n";
+        hub.with_session("d1", |session| {
+            session.set_body_from_user(user_body.into());
+        });
+
+        let stale = call_d1(
+            &hub,
+            json!({
+                "op": "edit_draft",
+                "base_revision": initial["revision"],
+                "edits": [{"old": "Hi", "new": "Hello"}, {"old": "alpha", "new": "agent"}],
+            }),
+        );
+        assert_eq!(stale["ok"], false, "{stale}");
+        assert_eq!(stale["transmitted"], false);
+        assert!(
+            stale["error"]
+                .as_str()
+                .unwrap()
+                .contains("text you tried to edit has changed")
+        );
+        let current = read();
+        assert_eq!(current["subject"], "Hello");
+        assert_eq!(current["body"], user_body);
+        let saved = Path::new(current["cwd"].as_str().unwrap()).join("draft.md");
+        assert_eq!(
+            fs::read_to_string(saved).unwrap(),
+            current["draft_md"].as_str().unwrap()
+        );
+
+        let fresh = call_d1(
+            &hub,
+            json!({
+                "op": "edit_draft",
+                "base_revision": current["revision"],
+                "edits": [{"old": "alpha", "new": "beta"}, {"old": "beta", "new": "gamma"}],
+            }),
+        );
+        assert_eq!(fresh["ok"], true, "{fresh}");
+        assert_eq!(fresh["body"], "gamma extended by the person\n");
+        hub.with_session("d1", |session| {
+            assert!(session.undo());
+            assert!(session.undo());
+            assert_eq!(session.body(), user_body);
+        })
+        .unwrap();
     }
 
     #[test]

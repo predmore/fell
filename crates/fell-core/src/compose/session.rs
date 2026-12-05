@@ -244,6 +244,13 @@ impl SendLock {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EditSource {
+    Local,
+    CurrentAgent,
+    StaleAgent,
+}
+
 pub struct DraftSession {
     id: String,
     instance: u64,
@@ -1113,7 +1120,8 @@ impl DraftSession {
     }
 
     pub fn edit(&mut self, _base_revision: u64, old: &str, new: &str) -> Result<(), String> {
-        self.edit_impl(old, new, None)
+        self.settled = self.apply_edit(old, new, EditSource::Local)?;
+        Ok(())
     }
 
     pub(crate) fn edit_as_agent(
@@ -1122,22 +1130,38 @@ impl DraftSession {
         old: &str,
         new: &str,
     ) -> Result<(), String> {
-        self.edit_impl(old, new, Some(base_revision))
+        self.edit_batch_as_agent(base_revision, [(old, new)])
     }
 
-    fn edit_impl(
+    pub(super) fn edit_batch_as_agent<'a>(
         &mut self,
-        old: &str,
-        new: &str,
-        agent_revision: Option<u64>,
+        base_revision: u64,
+        edits: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<(), String> {
+        let source = if base_revision == self.revision {
+            EditSource::CurrentAgent
+        } else {
+            EditSource::StaleAgent
+        };
+        // Keep the same comparison baseline throughout a stale batch so an
+        // accepted edit cannot make the person's changes look settled.
+        let mut settled = None;
+        let result = edits.into_iter().try_for_each(|(old, new)| {
+            settled = Some(self.apply_edit(old, new, source)?);
+            Ok(())
+        });
+        if let Some(settled) = settled {
+            self.settled = settled;
+        }
+        result
+    }
+
+    fn apply_edit(&mut self, old: &str, new: &str, source: EditSource) -> Result<String, String> {
         self.ensure_editable()?;
         let current = self.serialize();
         let at = merge::find_unique(&current, old)
             .map_err(|err| format!("{err}\nrevision: {}\n{current}", self.revision))?;
-        // A live agent can edit the revision it just read. Older requests
-        // still use the merge baseline to protect the person's changes.
-        if agent_revision != Some(self.revision)
+        if !matches!(source, EditSource::CurrentAgent)
             && merge::span_overlaps_user_change(&self.settled, &current, at, at + old.len())
         {
             return Err(format!(
@@ -1150,7 +1174,7 @@ impl DraftSession {
         let identity = if parsed.fields.from == self.fields.from {
             None
         } else {
-            let configured = if agent_revision.is_some() {
+            let configured = if !matches!(source, EditSource::Local) {
                 crate::account_config::configured_sender(&self.account_id, &parsed.fields.from).ok()
             } else {
                 self.identity(&parsed.fields.from).cloned()
@@ -1169,8 +1193,7 @@ impl DraftSession {
         self.adopt_parsed(parsed, identity);
         let now = self.serialize();
         review::carry(&mut self.hunks, &next, &now);
-        self.settled = now;
-        Ok(())
+        Ok(now)
     }
 
     pub fn replace_body(&mut self, body: &str) -> Result<(), String> {
