@@ -4499,17 +4499,23 @@ mod tests {
 
     #[test]
     fn ask_switches_after_the_current_turn_and_preserves_early_or_late_questions() {
-        for submit_early in [false, true] {
+        for (scope, submit_early) in [(McpScope::Account, false), (ask_scope("other"), true)] {
             let (mut app, window) = crate::view::tests::pending_inbox_with_live_store();
             window
                 .update(&mut app, |inbox, _, cx| {
                     let account = inbox.account_id.clone();
+                    inbox.agent.harness = Some(Harness {
+                        id: "goose".into(),
+                        label: "Goose".into(),
+                        custom: false,
+                    });
                     let panel = &mut inbox.session.agent_panel;
                     panel.account = account.as_str().into();
                     panel.open = true;
                     let now = Instant::now();
                     let turn = fell_agent::TurnId(1);
                     let mut session = Session::new(account.as_str().into(), "goose".into(), "Goose".into(), never_fell, now);
+                    session.mcp_scope = scope;
                     session.state = HostState::Ready;
                     session.generation = 4;
                     session.turn = Some(turn);
