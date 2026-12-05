@@ -167,7 +167,7 @@ writes the changed key and preserves comments and unfamiliar keys.
 | `theme` | `"system"`, `"dark"`, `"light"` |
 | `font_size` | `"system"` or 12–18 pixels |
 | `density` | `"compact"`, `"comfortable"`, `"spacious"` |
-| `pane_split` | 0.22–0.52, the list's share of the window |
+| `pane_split` | 0.22–0.52, the list's share of the window. Automatic uses 42%, bounded to 340–600 px. |
 | `agent_panel_width` | `"auto"` or 340–560 pixels |
 | `reduce_motion` | `"system"`, `true`, `false` |
 | `read_dwell_ms` | 0–10000 milliseconds |

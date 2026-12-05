@@ -1296,7 +1296,7 @@ pub(super) mod tests {
         Inbox::with_startup(
             crate::mailbox::Startup {
                 keymap: keymap::Keymap::default(),
-                split: 0.4,
+                split: Some(0.4),
                 read_dwell_ms: 0,
                 error: None,
                 account_missing: true,

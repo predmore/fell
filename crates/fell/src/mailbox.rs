@@ -19,7 +19,7 @@ pub struct Startup {
     pub keymap: Keymap,
     /// Legacy `split` from ui.toml, where dragging the divider used to save
     /// it: the default for settings.toml's `pane_split`.
-    pub split: f32,
+    pub split: Option<f32>,
     /// Legacy `read_dwell_ms` from ui.toml: how long a thread stays open before it
     /// is marked read. 0, the default, marks it as it opens.
     pub read_dwell_ms: u64,
@@ -984,14 +984,11 @@ fn ui_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-fn load_split() -> f32 {
+fn load_split() -> Option<f32> {
     ui_settings()
         .as_deref()
         .and_then(|text| ui_value(text, "split")?.parse::<f32>().ok())
-        .map_or(
-            f32::from(crate::settings::DEFAULT_SPLIT_THOUSANDTHS) / 1000.0,
-            |split| split.clamp(0.22, 0.52),
-        )
+        .map(|split| split.clamp(crate::settings::MIN_SPLIT, crate::settings::MAX_SPLIT))
 }
 
 /// At most ten seconds, so a typo cannot leave mail unread for good.
