@@ -119,7 +119,9 @@ def collect(log, timeout, *, startup=False):
                     records.append(json.loads(line))
                 except ValueError:
                     continue  # A write may still be finishing.
-            for index, item in reversed(list(enumerate(records))):
+            exit_status = None
+            for index in range(len(records) - 1, -1, -1):
+                item = records[index]
                 event = item["event"]
                 if startup and event == "session/new/result" and item["ok"]:
                     return "ready"
@@ -141,9 +143,15 @@ def collect(log, timeout, *, startup=False):
                         return "complete"
                     return "completed without expected mail evidence"
                 if event == "agent_exit":
-                    return f"adapter exited ({item['status']})"
+                    exit_status = f"adapter exited ({item['status']})"
+                    if startup:
+                        return exit_status
+                if event == "session/prompt":
+                    break
                 if event.endswith("/result") and not item["ok"]:
                     return f"{event} failed (ACP {item['code']})"
+            if exit_status is not None:
+                return exit_status
         time.sleep(0.2)
     return "timeout"
 
@@ -348,17 +356,21 @@ def wait_for_demo_store(store):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if store.exists():
-            with contextlib.closing(sqlite3.connect(f"{store.as_uri()}?mode=ro", uri=True)) as db:
-                try:
+            try:
+                with contextlib.closing(sqlite3.connect(
+                    f"{store.as_uri()}?mode=ro", uri=True, timeout=0.3,
+                )) as db:
                     account = db.execute("SELECT id, email FROM accounts").fetchall()
-                except sqlite3.OperationalError as error:
-                    if "no such table: accounts" not in str(error):
-                        raise
-                else:
-                    if account:
-                        if account != [("local", "tessa@harbor.test")]:
-                            raise RuntimeError("QA requires the isolated demo account")
-                        return
+            except sqlite3.Error as error:
+                if (getattr(error, "sqlite_errorcode", None) not in (
+                        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_NOTADB)
+                        and str(error) != "no such table: accounts"):
+                    raise
+            else:
+                if account:
+                    if account != [("local", "tessa@harbor.test")]:
+                        raise RuntimeError("QA requires the isolated demo account")
+                    return
         time.sleep(0.3)
     raise RuntimeError("Fell did not seed the demo account within 30 seconds")
 
