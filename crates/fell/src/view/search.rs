@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use fell_core::{MessageId, SearchPreview, Store};
+use fell_core::{Error, MessageId, SearchPreview, Store, ThreadPreview};
 use gpui::HighlightStyle;
 
 use super::*;
@@ -18,6 +18,13 @@ const SUGGESTION_LIMIT: usize = 4;
 const QUERY_DELAY: Duration = Duration::from_millis(30);
 const SEARCH_SETTLE_DELAY: Duration = Duration::from_millis(220);
 
+struct PreviewRequest {
+    thread: ThreadId,
+    message: MessageId,
+    previous: Option<SearchPreview>,
+    related: bool,
+}
+
 #[derive(Default)]
 pub(super) struct SearchView {
     ready: bool,
@@ -26,7 +33,7 @@ pub(super) struct SearchView {
     /// was scrolled in.
     folder_scroll: Option<(UniformListScrollHandle, f32)>,
     folder_read: Option<ReadIntent>,
-    preview_asked: HashSet<MessageId>,
+    preview_asked: HashMap<MessageId, u64>,
     accepted: Arc<AtomicU64>,
     completion_revision: Arc<AtomicU64>,
     correspondent_menu: Menu,
@@ -70,6 +77,7 @@ struct RowsKey {
     offset: f32,
     minute: i64,
     rows: crate::density::Rows,
+    layout: ThreadRowLayout,
 }
 
 /// The results stay in place as the field and feedback change.
@@ -79,6 +87,9 @@ impl Render for CachedRows {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.0
             .update(cx, |inbox, cx| {
+                let Some(key) = &inbox.search_view.rows_key else {
+                    return div().into_any_element();
+                };
                 div()
                     .size_full()
                     .flex()
@@ -86,6 +97,7 @@ impl Render for CachedRows {
                     .child(rows(
                         &inbox.theme,
                         inbox.session.threads.len(),
+                        key.layout,
                         inbox.list_scroll.clone(),
                         cx,
                     ))
@@ -146,6 +158,14 @@ impl Render for CachedPreview {
 }
 
 impl SearchView {
+    fn retry_preview(&mut self, generation: u64, message: &MessageId) {
+        if self.preview_asked.get(message) == Some(&generation) {
+            self.preview_asked.remove(message);
+            // Let the cached rows schedule the retry on their next paint.
+            self.rows_were_current = false;
+        }
+    }
+
     pub(super) fn invalidate_row_previews(&mut self) {
         self.rows_previews = self.rows_previews.wrapping_add(1);
     }
@@ -224,7 +244,11 @@ impl Inbox {
         self.search_view.match_line.transition = None;
     }
 
-    pub(super) fn search_rows_for(&mut self, animating: bool) -> Option<(u64, gpui::AnyView)> {
+    pub(super) fn search_rows_for(
+        &mut self,
+        animating: bool,
+        list_width: f32,
+    ) -> Option<(u64, gpui::AnyView)> {
         let search = self.session.search.as_ref().filter(|search| {
             search.editing
                 && !animating
@@ -250,6 +274,7 @@ impl Inbox {
             offset: self.list_offset(),
             minute: now_unix() / 60,
             rows: self.rows,
+            layout: ThreadRowLayout::new(list_width, 0.0),
         };
         let current = search.results_current();
         // When results become current again, let the list schedule previews
@@ -510,13 +535,21 @@ impl Inbox {
         let Some((thread, hit)) = search.hits.iter().find(|(_, hit)| hit.message == message) else {
             return;
         };
-        let thread = thread.clone();
+        let thread = ThreadId(thread.clone());
         let query = search.effective_query().to_owned();
         let related = hit.related;
         let account = self.account_id.clone();
         let id = message.clone();
+        let thread_id = thread.clone();
         let reply = self.store.call_search(move |store| {
-            let snippet = store.message_snippet(&account, &id).ok().flatten()?;
+            let thread_preview = store
+                .thread_previews(&account, std::slice::from_ref(&thread_id))
+                .ok()
+                .and_then(|mut previews| previews.remove(&thread_id));
+            let snippet = thread_preview
+                .as_ref()
+                .map(|preview| preview.snippet.clone())
+                .or_else(|| store.message_snippet(&account, &id).ok().flatten())?;
             let preview = if related {
                 Ok(None)
             } else {
@@ -524,35 +557,59 @@ impl Inbox {
                     .search_previews(&account, &query, std::slice::from_ref(&id))
                     .map(|mut previews| previews.remove(&id))
             };
-            Some((snippet, preview))
+            Some((snippet, preview, thread_preview))
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Some((snippet, preview))) = reply.await else {
-                return;
-            };
+            let reply = reply.await.ok().flatten();
             let _ = this.update(cx, |inbox, cx| {
-                let current = inbox
-                    .session
-                    .search
-                    .as_ref()
-                    .and_then(Search::accepted_generation);
+                let Some((snippet, preview, thread_preview)) = reply else {
+                    inbox.search_view.retry_preview(generation, &message);
+                    return;
+                };
+                let search = inbox.session.search.as_ref();
+                let current = search.and_then(Search::accepted_generation);
                 if current != Some(generation) {
+                    inbox.search_view.retry_preview(generation, &message);
                     inbox.refresh_search_snippet(message, cx);
-                } else {
-                    let retry = preview.is_err();
-                    if retry {
-                        inbox.search_view.preview_asked.remove(&message);
-                    } else {
-                        inbox.search_view.preview_asked.insert(message.clone());
-                    }
-                    let changed = inbox
+                    return;
+                }
+                if search
+                    .and_then(|search| search.hits.get(thread.as_str()))
+                    .is_none_or(|hit| hit.message != message)
+                {
+                    inbox.search_view.retry_preview(generation, &message);
+                    return;
+                }
+                let excerpt_ready = preview.is_ok();
+                let mut changed = inbox.session.set_search_snippet(
+                    generation,
+                    thread.as_str(),
+                    &message,
+                    &snippet,
+                    preview,
+                );
+                // A repair can finish ahead of its queued row preview.
+                let applied = if let Some(preview) = thread_preview.as_ref()
+                    && let Some(row) = inbox
                         .session
-                        .set_search_snippet(generation, &thread, &message, &snippet, preview);
-                    if changed || retry {
-                        inbox.search_view.rows_previews =
-                            inbox.search_view.rows_previews.wrapping_add(1);
-                        cx.notify();
-                    }
+                        .threads
+                        .iter_mut()
+                        .find(|row| row.id == thread.as_str())
+                {
+                    changed |= row.set_thread_preview(preview, &inbox.session.account_email);
+                    excerpt_ready
+                } else {
+                    false
+                };
+                if applied {
+                    inbox.search_view.preview_asked.insert(message, generation);
+                } else {
+                    inbox.search_view.retry_preview(generation, &message);
+                }
+                if changed {
+                    inbox.search_view.rows_previews =
+                        inbox.search_view.rows_previews.wrapping_add(1);
+                    cx.notify();
                 }
             });
         })
@@ -758,26 +815,22 @@ impl Inbox {
                 let results = store.search(&account, &query);
                 let reply = (current.load(Ordering::Relaxed) == generation).then_some(results);
                 let reply = reply.and_then(|results| {
-                    let initial = results
-                        .as_ref()
-                        .ok()
-                        .map(|results| {
-                            let messages: Vec<_> = results
-                                .hits
-                                .iter()
-                                .take(PREVIEW_BATCH)
-                                .filter(|hit| !hit.semantic_only)
-                                .map(|hit| hit.message_id.clone())
-                                .collect();
-                            store
-                                .search_previews(
-                                    &account,
-                                    results.did_you_mean.as_deref().unwrap_or(&query),
-                                    &messages,
-                                )
-                                .unwrap_or_default()
-                        })
-                        .unwrap_or_default();
+                    let initial = results.as_ref().ok().and_then(|results| {
+                        let messages: Vec<_> = results
+                            .hits
+                            .iter()
+                            .take(PREVIEW_BATCH)
+                            .filter(|hit| !hit.semantic_only)
+                            .map(|hit| hit.message_id.clone())
+                            .collect();
+                        store
+                            .search_previews(
+                                &account,
+                                results.did_you_mean.as_deref().unwrap_or(&query),
+                                &messages,
+                            )
+                            .ok()
+                    });
                     if current.load(Ordering::Relaxed) != generation {
                         return None;
                     }
@@ -795,8 +848,31 @@ impl Inbox {
                                 .unwrap_or_default()
                         })
                         .unwrap_or_default();
-                    (current.load(Ordering::Relaxed) == generation)
-                        .then(|| SearchReply::new(results, initial, locations, &me))
+                    if current.load(Ordering::Relaxed) != generation {
+                        return None;
+                    }
+                    let excerpts_loaded = initial.is_some();
+                    let mut reply =
+                        SearchReply::new(results, initial.unwrap_or_default(), locations, &me);
+                    let threads: Vec<_> = reply
+                        .rows
+                        .iter()
+                        .take(PREVIEW_BATCH)
+                        .map(|row| ThreadId(row.id.clone()))
+                        .collect();
+                    if let Ok(mut previews) = store.thread_previews(&account, &threads) {
+                        for (row, id) in reply.rows.iter_mut().zip(threads) {
+                            if let Some(preview) = previews.remove(&id) {
+                                row.set_thread_preview(&preview, &me);
+                                if let Some(hit) = reply.hits.get(&row.id)
+                                    && (excerpts_loaded || hit.related)
+                                {
+                                    reply.preloaded_previews.push(hit.message.clone());
+                                }
+                            }
+                        }
+                    }
+                    (current.load(Ordering::Relaxed) == generation).then_some(reply)
                 });
                 Some((start, Instant::now(), reply))
             });
@@ -809,9 +885,7 @@ impl Inbox {
                         now,
                         now,
                         Some(SearchReply::new(
-                            Err(fell_core::Error::Search(
-                                "Could not search this mailbox".into(),
-                            )),
+                            Err(Error::Search("Could not search this mailbox".into())),
                             HashMap::new(),
                             HashMap::new(),
                             "",
@@ -908,18 +982,15 @@ impl Inbox {
                 {
                     self.session.cursor_id = Some(row.id.clone());
                 }
-                let search = self.session.search.as_ref().unwrap();
                 self.search_view
                     .accepted
                     .store(generation, Ordering::Relaxed);
                 self.search_view.preview_asked.clear();
                 self.search_view.preview_asked.extend(
-                    self.session
-                        .threads
-                        .iter()
-                        .take(PREVIEW_BATCH)
-                        .filter_map(|row| search.hits.get(&row.id))
-                        .map(|hit| hit.message.clone()),
+                    reply
+                        .preloaded_previews
+                        .drain(..)
+                        .map(|message| (message, generation)),
                 );
                 let regroup = self.regroup_to.as_ref().is_some_and(|target| {
                     self.session.cursor_id.as_deref() == Some(target.as_str())
@@ -1291,8 +1362,20 @@ impl Inbox {
             .filter_map(|index| {
                 let row = self.session.threads.get(index)?;
                 let hit = search.hits.get(&row.id)?;
-                (!hit.related && self.search_view.preview_asked.insert(hit.message.clone()))
-                    .then(|| (row.id.clone(), hit.message.clone(), hit.preview.clone()))
+                if self
+                    .search_view
+                    .preview_asked
+                    .insert(hit.message.clone(), generation)
+                    == Some(generation)
+                {
+                    return None;
+                }
+                Some(PreviewRequest {
+                    thread: ThreadId(row.id.clone()),
+                    message: hit.message.clone(),
+                    previous: hit.preview.clone(),
+                    related: hit.related,
+                })
             })
             .collect();
         if !batch.is_empty() {
@@ -1305,84 +1388,113 @@ impl Inbox {
     fn request_search_previews(
         &mut self,
         generation: u64,
-        batch: Vec<(String, MessageId, Option<SearchPreview>)>,
+        batch: Vec<PreviewRequest>,
         cx: &mut Context<Self>,
     ) {
-        let Some(search) = self
-            .session
-            .search
-            .as_ref()
-            .filter(|search| search.accepted_generation() == Some(generation))
-        else {
+        let Some(search) = self.session.search.as_ref().filter(|search| {
+            search.accepted_generation() == Some(generation) && search.results_current()
+        }) else {
+            for request in batch {
+                self.search_view.retry_preview(generation, &request.message);
+            }
             return;
         };
         let query = search.effective_query().to_owned();
         let account = self.account_id.clone();
         let current = Arc::clone(&self.search_view.accepted);
+        let batch: Arc<[PreviewRequest]> = batch.into();
+        let requests = Arc::clone(&batch);
         let reply = self.store.call_background(move |store| {
             let mut previews = HashMap::new();
-            for chunk in batch.chunks(PREVIEW_BATCH) {
+            let mut threads = HashMap::new();
+            for chunk in requests.chunks(PREVIEW_BATCH) {
                 if current.load(Ordering::Relaxed) != generation {
                     return None;
                 }
-                let ids: Vec<_> = chunk.iter().map(|(_, id, _)| id.clone()).collect();
+                let ids: Vec<_> = chunk
+                    .iter()
+                    .filter(|request| !request.related)
+                    .map(|request| request.message.clone())
+                    .collect();
                 if let Ok(mut loaded) = store.search_previews(&account, &query, &ids) {
                     previews.extend(ids.into_iter().map(|id| {
                         let preview = loaded.remove(&id);
                         (id, preview)
                     }));
                 }
+                let ids: Vec<_> = chunk.iter().map(|request| request.thread.clone()).collect();
+                if let Ok(loaded) = store.thread_previews(&account, &ids) {
+                    threads.extend(loaded);
+                }
             }
-            Some((batch, previews))
+            Some((previews, threads))
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Some((batch, mut previews))) = reply.await else {
-                return;
-            };
+            let (previews, threads) = reply.await.ok().flatten().unwrap_or_default();
             let _ = this.update(cx, |inbox, cx| {
-                if let Some(search) = inbox
-                    .session
-                    .search
-                    .as_mut()
-                    .filter(|search| search.accepted_generation() == Some(generation))
-                {
-                    if !search.results_current() {
-                        for (_, id, _) in batch {
-                            inbox.search_view.preview_asked.remove(&id);
-                        }
-                        // The cached list must get a chance to ask again.
-                        inbox.search_view.rows_were_current = false;
-                        return;
-                    }
-                    let mut changed = false;
-                    for (thread, id, previous) in batch {
-                        if let Some(hit) = search.hits.get_mut(&thread)
-                            && hit.message == id
-                            // A repair may already have delivered a newer preview.
-                            && hit.preview == previous
-                        {
-                            match previews.remove(&id) {
-                                Some(preview) if hit.preview != preview => {
-                                    hit.preview = preview;
-                                    changed = true;
-                                }
-                                Some(_) => {}
-                                None => {
-                                    // Retry on a later render without invalidating the row again.
-                                    inbox.search_view.preview_asked.remove(&id);
-                                }
-                            }
-                        }
-                    }
-                    if changed {
-                        inbox.search_view.rows_previews =
-                            inbox.search_view.rows_previews.wrapping_add(1);
-                        cx.notify();
-                    }
-                }
+                inbox.finish_search_previews(generation, &batch, previews, threads, cx);
             });
         })
         .detach();
+    }
+
+    fn finish_search_previews(
+        &mut self,
+        generation: u64,
+        batch: &[PreviewRequest],
+        mut previews: HashMap<MessageId, Option<SearchPreview>>,
+        mut threads: HashMap<ThreadId, ThreadPreview>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut search = self.session.search.as_mut().filter(|search| {
+            search.accepted_generation() == Some(generation) && search.results_current()
+        });
+        let mut changed = false;
+        for PreviewRequest {
+            thread,
+            message,
+            previous,
+            related,
+        } in batch
+        {
+            let Some(hit) = search
+                .as_deref_mut()
+                .and_then(|search| search.hits.get_mut(thread.as_str()))
+                .filter(|hit| &hit.message == message)
+            else {
+                self.search_view.retry_preview(generation, message);
+                continue;
+            };
+            let excerpt = previews.remove(message);
+            // A repair may already have delivered a newer excerpt.
+            let retry_excerpt = !*related && excerpt.is_none() && hit.preview == *previous;
+            if let Some(excerpt) = excerpt
+                && hit.preview == *previous
+                && hit.preview != excerpt
+            {
+                hit.preview = excerpt;
+                changed = true;
+            }
+            let applied = if let Some(preview) = threads.remove(thread)
+                && let Some(row) = self
+                    .session
+                    .threads
+                    .iter_mut()
+                    .find(|row| row.id == thread.as_str())
+            {
+                changed |= row.set_thread_preview(&preview, &self.session.account_email);
+                true
+            } else {
+                false
+            };
+            if !applied || retry_excerpt {
+                self.search_view.retry_preview(generation, message);
+            }
+        }
+        if changed {
+            self.search_view.rows_previews = self.search_view.rows_previews.wrapping_add(1);
+            cx.notify();
+        }
     }
 }
 
@@ -1601,7 +1713,8 @@ pub(super) fn feedback(
             div()
                 .id("search-feedback")
                 .h_full()
-                .px(px(14.))
+                .pl(px(THREAD_ROW_LEFT_PAD))
+                .pr(px(THREAD_ROW_RIGHT_PAD))
                 .gap(px(8.))
                 .flex()
                 .items_center()
@@ -1658,6 +1771,7 @@ pub(super) fn empty_banner(search: &Search) -> Option<Banner> {
 pub(super) fn rows(
     theme: &Theme,
     count: usize,
+    layout: ThreadRowLayout,
     scroll: UniformListScrollHandle,
     cx: &mut Context<Inbox>,
 ) -> gpui::UniformList {
@@ -1667,18 +1781,6 @@ pub(super) fn rows(
         entity.update(app, |inbox, cx| {
             inbox.queue_search_previews(range.clone(), window, cx);
             let highlighted = inbox.session.highlighted();
-            let width = f32::from(window.viewport_size().width);
-            let (_, beside) = present::visible_panes(
-                width,
-                inbox.session.pane,
-                inbox.session.full_width,
-                inbox.session.agent_pair,
-            );
-            let width = if beside {
-                list_width(width, inbox.split)
-            } else {
-                width
-            };
             let focus = inbox
                 .motion
                 .pane_focus(agent_layout::Focus::List, inbox.frame_now);
@@ -1689,7 +1791,7 @@ pub(super) fn rows(
                         inbox,
                         index,
                         (&highlighted, focus),
-                        width,
+                        layout,
                         window,
                         cx,
                     )
@@ -1716,157 +1818,83 @@ fn restored_offset(
     })
 }
 
-const ROW_GAP: f32 = 8.0;
-const ROW_META_GAP: f32 = 6.0;
-const MIN_SUBJECT: f32 = 72.0;
-const ROW_PAD: f32 = 14.0;
-const SENDER_GAP: f32 = 5.0;
-const STAR: &str = "★";
-
-fn row_text_width(list_width: f32) -> f32 {
-    (list_width - LIST_BORDER_PX - 2.0 * ROW_PAD).max(0.0)
-}
-
-fn detail_budget(row_room: f32, room: f32, subject: f32, minimum: f32) -> f32 {
-    (room - subject.max(MIN_SUBJECT))
-        .max(minimum)
-        .min(row_room * 0.45)
-        .min((room - MIN_SUBJECT).max(0.0))
-        .floor()
-}
-
-#[derive(Clone, Copy)]
-enum RowText {
-    Detail,
-    Subject,
-    Mark,
-}
-
-struct RowLine {
-    sender_width: f32,
-    sender: Option<gpui::ShapedLine>,
-    count: Option<String>,
-    star: Option<f32>,
-    attachment: Option<f32>,
-    subject: Option<gpui::ShapedLine>,
-    detail: [Option<gpui::ShapedLine>; 2],
-}
-
-fn fit_row_line(
-    row: &present::ThreadRow,
-    list_width: f32,
-    folder: Option<&str>,
+pub(super) struct RowMatch<'a> {
+    pub(super) generation: Option<u64>,
+    folder: Option<&'a str>,
     related: bool,
-    dates: [&str; 2],
-    shape: impl Fn(&str, RowText, Option<f32>) -> Option<gpui::ShapedLine>,
-) -> RowLine {
-    let line_width = |line: &gpui::ShapedLine| f32::from(line.width).ceil();
-    let measure = |text: &str, kind| shape(text, kind, None).as_ref().map_or(0.0, line_width);
-    let row_room = row_text_width(list_width);
-    let count = (row.message_count > 1).then(|| format!("· {}", row.message_count));
-    let count_width = count
-        .as_deref()
-        .map_or(0.0, |count| SENDER_GAP + measure(count, RowText::Detail));
-    let sender_text = &row.spans[0].text;
-    let sender_width =
-        (measure(sender_text, RowText::Detail) + count_width).min((row_room * 0.30).floor());
-    let sender_room = (sender_width - count_width).max(0.0);
-    let sender = shape(sender_text, RowText::Detail, Some(sender_room))
-        .filter(|line| line_width(line) <= sender_room);
-    let star = row.starred.then(|| measure(STAR, RowText::Mark));
-    let attachment = row
-        .has_attachment
-        .then(|| measure(THREAD_ATTACHMENT_MARK, RowText::Mark));
-    let marks_width: f32 = star
-        .into_iter()
-        .chain(attachment)
-        .map(|width| width + ROW_GAP)
-        .sum();
-    let room = (row_room - sender_width - marks_width - 2.0 * ROW_GAP).max(0.0);
-    let subject = if row.subject.is_empty() {
-        "(No subject)"
-    } else {
-        &row.subject
-    };
+    pub(super) text: Option<RowMatchText<'a>>,
+}
 
-    // Reserve the timestamp and enough of the final folder word to
-    // distinguish sibling folders when the subject needs clipping.
-    let shape_detail = |text: &str| shape(text, RowText::Detail, None);
-    let full_date = shape_detail(dates[0]);
-    let date_with_location = |date: &str| shape_detail(&format!(" · {date}"));
-    let full_date_with_location = full_date
-        .as_ref()
-        .filter(|_| folder.is_some())
-        .and_then(|date| date_with_location(&date.text));
-    let related_prefix = if related { "Related · " } else { "" };
-    let related = if related {
-        shape_detail("Related")
-    } else {
-        None
-    };
-    let location_min = folder.map_or_else(
-        || related.as_ref().map_or(0.0, line_width),
-        |folder| {
-            let leaf = folder.rsplit('/').next().unwrap_or(folder);
-            let last = leaf.split_whitespace().next_back().unwrap_or(leaf);
-            let suffix = if last == leaf { "" } else { "…" };
-            measure(&format!("{related_prefix}{suffix}{last}"), RowText::Detail).min(120.0)
-        },
-    );
-    let detail_room = detail_budget(
-        row_room,
-        room,
-        measure(subject, RowText::Subject),
-        full_date_with_location
-            .as_ref()
-            .or(full_date.as_ref())
-            .map_or(0.0, line_width)
-            + location_min,
-    );
-    let fits_date = |line: &gpui::ShapedLine| line_width(line) <= detail_room;
-    let date = full_date.filter(fits_date).or_else(|| {
-        if dates[0] == dates[1] {
-            None
-        } else {
-            shape_detail(dates[1]).filter(fits_date)
+pub(super) enum RowMatchText<'a> {
+    Subject {
+        text: &'a str,
+        highlights: Vec<Range<usize>>,
+    },
+    Snippet(&'a SearchPreview),
+}
+
+impl<'a> RowMatchText<'a> {
+    fn from_preview(subject: &'a str, preview: &'a SearchPreview) -> Option<Self> {
+        if preview.highlights.is_empty() {
+            return None;
         }
-    });
-    let dated_location = date
-        .as_ref()
-        .and_then(|date| date_with_location(&date.text));
-    let location_room = detail_room - dated_location.as_ref().map_or(0.0, line_width);
-    let location = folder
-        .filter(|_| location_room > 0.0)
+        // FTS reports its excerpt without a field name. An uncut excerpt
+        // must equal the subject. A cut must align with its uncut ends.
+        let excerpt = preview.text.trim_end();
+        let (core, leading, trailing) = if excerpt == subject {
+            (excerpt, false, false)
+        } else {
+            let head = excerpt.strip_prefix('…');
+            let remainder = head.unwrap_or(excerpt);
+            let tail = remainder.strip_suffix('…');
+            (tail.unwrap_or(remainder), head.is_some(), tail.is_some())
+        };
+        let offset = match (leading, trailing) {
+            (false, false) => (core == subject).then_some(0),
+            (false, true) => subject.starts_with(core).then_some(0),
+            (true, false) => subject.strip_suffix(core).map(str::len),
+            (true, true) => subject.find(core),
+        };
+        if let Some(offset) = offset {
+            let prefix = if leading { '…'.len_utf8() } else { 0 };
+            let highlights: Vec<_> = preview
+                .highlights
+                .iter()
+                .filter_map(|range| {
+                    let start = range.start.checked_sub(prefix)?;
+                    let end = range.end.checked_sub(prefix)?;
+                    (start < end && end <= core.len()).then_some(offset + start..offset + end)
+                })
+                .collect();
+            if !highlights.is_empty() {
+                return Some(Self::Subject {
+                    text: subject,
+                    highlights,
+                });
+            }
+        }
+        Some(Self::Snippet(preview))
+    }
+}
+
+pub(super) fn row_context(
+    hit: &RowMatch<'_>,
+    available: f32,
+    shape: impl Fn(&str, f32) -> Option<gpui::ShapedLine>,
+) -> Option<gpui::ShapedLine> {
+    let room = (available * 0.40).min(144.0).floor();
+    let fit = |text: &str| shape(text, room).filter(|line| line.width.ceil() <= px(room));
+    let prefix = if hit.related { "Related · " } else { "" };
+    hit.folder
         .and_then(|folder| {
             fit_folder_path(
                 folder,
                 FolderFit::Search,
-                |path| {
-                    let text = format!("{related_prefix}{path}");
-                    shape(&text, RowText::Detail, Some(location_room))
-                        .filter(|line| line_width(line) <= location_room)
-                },
-                |line| line.text.strip_prefix(related_prefix).unwrap_or_default(),
+                |path| fit(&format!("{prefix}{path}")),
+                |line| line.text.strip_prefix(prefix).unwrap_or_default(),
             )
         })
-        .or_else(|| related.filter(|line| line_width(line) <= location_room));
-    let date = if location.is_some() {
-        dated_location
-    } else {
-        date
-    };
-    let detail = [location, date];
-    let subject_room = room - detail.iter().flatten().map(line_width).sum::<f32>();
-    let subject = shape(subject, RowText::Subject, Some(subject_room));
-    RowLine {
-        sender_width,
-        sender,
-        count,
-        star,
-        attachment,
-        subject,
-        detail,
-    }
+        .or_else(|| hit.related.then(|| fit("Related")).flatten())
 }
 
 fn row(
@@ -1874,282 +1902,129 @@ fn row(
     inbox: &Inbox,
     index: usize,
     (highlighted, focus): (&HashSet<String>, f32),
-    list_width: f32,
+    layout: ThreadRowLayout,
     window: &Window,
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
     let row = &inbox.session.threads[index];
+    let mut untitled;
+    let row = if row.subject.is_empty() {
+        untitled = row.clone();
+        untitled.subject = "(No subject)".into();
+        &untitled
+    } else {
+        row
+    };
     let search = inbox.session.search.as_ref().unwrap();
     let hit = &search.hits[&row.id];
-    let generation = search.accepted_generation();
+    let folder = hit
+        .folder
+        .as_ref()
+        .map(|folder| inbox.session.roles.label(folder));
+    let matched = RowMatch {
+        generation: search.accepted_generation(),
+        folder: folder.as_deref(),
+        related: hit.related,
+        text: hit
+            .preview
+            .as_ref()
+            .and_then(|preview| RowMatchText::from_preview(&row.subject, preview)),
+    };
     let selected = highlighted.contains(&row.id);
-    let id = row.id.clone();
-    let ink_focus = if selected && inbox.session.cursor_id.as_ref() == Some(&id) {
-        focus
-    } else {
-        0.
+    let leaving_selection = inbox.motion.leaving_selection(inbox.frame_now);
+    let look = RowLook {
+        content_only: false,
+        selected,
+        focus: list_row_focus(
+            &row.id,
+            selected,
+            inbox.session.cursor_id.as_deref(),
+            leaving_selection.map(|(id, _)| id),
+            focus,
+        ),
+        marked: inbox.session.picked.contains_key(&row.id),
+        fading: leaving_selection
+            .filter(|(id, _)| *id == row.id)
+            .map(|(_, fill)| fill),
+        ghost: false,
+        date_slot: None,
+        frame: still_frame(row, window),
+        previous_labels: None,
+        label_scope: None,
+        unread_note: inbox.session.agent_notes.unread.contains(&row.id),
+        attachment_alpha: 1.0,
+        rows: inbox.rows,
     };
-    let dim = motion::mix(theme.dimmed, theme.on_selection_dim, ink_focus);
-    let background = if selected {
-        list_selection_fill(theme, ink_focus)
-    } else {
-        theme.background
-    };
-    let foreground = motion::mix(theme.foreground, theme.on_selection, ink_focus);
-    let accent = motion::mix(theme.accent, theme.on_selection_accent, ink_focus);
     let opacity = motion::lerp(
         motion::ARRIVE_FROM,
         1.,
         motion::progress(inbox.search_view.arrival.as_ref(), inbox.frame_now),
     );
-    let size = px(theme.ui_px - 2.0);
-    let style = conversation_line_style(window, theme, size);
-    let subject_style = conversation_line_style(window, theme, px(theme.ui_px));
-    let dates = if hit.related {
-        [String::new(), String::new()]
-    } else {
-        let now = now_unix();
-        [
-            present::relative_date(now, row.date_unix),
-            present::compact_relative_date(now, row.date_unix),
-        ]
-    };
-    let folder = hit
-        .folder
-        .as_ref()
-        .map(|folder| inbox.session.roles.label(folder));
-    let unread_note = inbox.session.agent_notes.unread.contains(&row.id);
-    let marker_room = if unread_note {
-        super::agent_notes::MARKER_SLOT + ROW_GAP
-    } else {
-        0.0
-    };
-    let RowLine {
-        sender_width,
-        sender,
-        count,
-        star,
-        attachment,
-        mut subject,
-        detail,
-    } = fit_row_line(
-        row,
-        list_width - marker_room,
-        folder.as_deref(),
-        hit.related,
-        [&dates[0], &dates[1]],
-        |text, kind, limit| {
-            let (style, weight, color) = match kind {
-                RowText::Detail => (&style, FontWeight::NORMAL, Some(dim)),
-                RowText::Subject => (&subject_style, FontWeight::SEMIBOLD, Some(foreground)),
-                RowText::Mark => (&subject_style, FontWeight::NORMAL, None),
-            };
-            match limit {
-                Some(limit) => clip_shaped(window, style, text, limit, weight, color),
-                None => shape_ui_line(window, style, text, weight, color),
-            }
-        },
-    );
-    let marks = [
-        star.map(|width| (STAR, theme.star, width)),
-        attachment.map(|width| (THREAD_ATTACHMENT_MARK, dim, width)),
-    ];
-    let row_room = row_text_width(list_width);
-    let labels = if row.labels.is_empty() {
-        None
-    } else {
-        thread_label_group(theme, row, background, dim, row_room * 0.45, None, window)
-    };
-    let mute_width = row.muted.then(|| super::mute_chip_width(theme, window));
-    let snippet_room = row_room
-        - labels
-            .as_ref()
-            .map_or(0.0, |(_, width)| width + ROW_META_GAP)
-        - mute_width.map_or(0.0, |width| width + ROW_META_GAP);
-    let excerpt = match &hit.preview {
-        Some(preview) if !preview.highlights.is_empty() => {
-            let (text, highlights) = visible_excerpt(preview);
-            let (match_text, fill) = theme.search_match;
-            let (selected_text, selected_fill) = theme.selected_search_match;
-            let text_color = motion::mix(match_text, selected_text, ink_focus);
-            let fill = motion::mix(fill, selected_fill, ink_focus);
-            let highlight = HighlightStyle {
-                color: Some(rgb(text_color).into()),
-                font_weight: Some(FontWeight::SEMIBOLD),
-                background_color: Some(rgb(fill).into()),
-                ..HighlightStyle::default()
-            };
-            let mut style = subject_style.clone();
-            style.color = rgb(dim).into();
-            let excerpt = fit_highlighted_excerpt(
-                window,
-                &style,
-                &text,
-                &highlights,
-                highlight,
-                snippet_room,
-            )
-            .filter(|line| line.width <= px(snippet_room));
-            if selected
-                && subject
-                    .as_ref()
-                    .zip(excerpt.as_ref())
-                    .is_some_and(|(subject, excerpt)| {
-                        clipped_subject_repeats_match(
-                            &row.subject,
-                            &subject.text,
-                            &excerpt.text,
-                            &highlights,
-                        )
-                    })
-            {
-                subject = None;
-            }
-            excerpt
-        }
-        _ => clip_shaped(
-            window,
-            &subject_style,
-            &row.snippet,
-            snippet_room,
-            FontWeight::NORMAL,
-            Some(dim),
-        )
-        .filter(|line| line.width <= px(snippet_room)),
-    };
     div()
-        .id(gpui::ElementId::named_usize("search-row", index))
-        .relative()
-        .h(px(inbox.rows.height))
-        .w_full()
-        .px(px(ROW_PAD))
-        .flex()
-        .flex_col()
-        .justify_center()
-        .gap(px(inbox.rows.gap))
-        .bg(rgb(background))
-        .text_color(rgb(foreground))
         .opacity(opacity)
-        .when(row.unread, |row| {
-            row.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(inbox.rows.ink_inset()))
-                    .bottom(px(inbox.rows.ink_inset()))
-                    .w(px(3.))
-                    .rounded_r_sm()
-                    .bg(rgb(theme.accent)),
-            )
-        })
-        .when(inbox.session.picked.contains_key(&row.id), |row| {
-            row.child(picked_mark(accent, (inbox.rows.height * 0.75 - 4.).round()))
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |inbox, _, window, cx| {
-                if inbox.session.search.as_ref().is_some_and(|search| {
-                    search.results_current() && search.accepted_generation() == generation
-                }) {
-                    window.focus(&inbox.focus);
-                    inbox.select_thread(id.clone(), cx);
-                    cx.notify();
-                }
-            }),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(ROW_GAP))
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .w(px(sender_width))
-                        .min_w_0()
-                        .items_center()
-                        .gap(px(SENDER_GAP))
-                        .text_color(rgb(dim))
-                        .text_size(size)
-                        .children(sender.map(|line| shaped_text(line, window)))
-                        .children(count.map(|count| div().flex_none().child(count))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .children(subject.map(|line| shaped_text(line, window))),
-                )
-                .children(marks.into_iter().flatten().map(|(text, color, width)| {
-                    div()
-                        .flex_none()
-                        .w(px(width))
-                        .text_color(rgb(color))
-                        .child(text)
-                }))
-                .child(div().flex_none().flex().items_center().children(
-                    detail.into_iter().flatten().map(|line| {
-                        let width = line.width.ceil();
-                        shaped_text(line, window).w(width)
-                    }),
-                ))
-                .when(unread_note, |line| {
-                    line.child(super::agent_notes::marker(motion::mix(
-                        theme.accent,
-                        theme.on_selection,
-                        ink_focus,
-                    )))
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(ROW_META_GAP))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .children(excerpt.map(|line| {
-                            let height =
-                                window.text_style().line_height_in_pixels(window.rem_size());
-                            paint_shaped_text(line, height, true)
-                        })),
-                )
-                .children(mute_width.map(|width| super::mute_chip(theme, width, dim)))
-                .children(labels.map(|(group, _)| group)),
-        )
+        .child(render_thread_row(
+            theme,
+            row,
+            (index, Some(matched)),
+            &look,
+            layout,
+            window,
+            cx,
+        ))
         .into_any_element()
 }
 
-fn clipped_subject_repeats_match(
-    subject: &str,
-    fitted_subject: &str,
-    fitted_excerpt: &str,
-    highlights: &[Range<usize>],
-) -> bool {
-    let Some(visible_subject) = fitted_subject
-        .strip_suffix('…')
-        .filter(|_| fitted_subject != subject)
-    else {
-        return false;
+pub(super) fn highlighted_row_text(
+    window: &Window,
+    style: &TextStyle,
+    matched: &RowMatchText<'_>,
+    (theme, ink_focus, color): (&Theme, f32, u32),
+    weight: FontWeight,
+    room: f32,
+) -> Option<gpui::ShapedLine> {
+    let mut style = style.clone();
+    style.color = rgb(color).into();
+    style.font_weight = weight;
+    let preview = match matched {
+        RowMatchText::Subject { text, highlights } => {
+            let weight = FontWeight(weight.0.max(FontWeight::SEMIBOLD.0));
+            let highlight = row_highlight(theme, ink_focus, weight);
+            return fit_highlighted_excerpt(window, &style, text, highlights, highlight, room)
+                .filter(|line| line.width <= px(room));
+        }
+        RowMatchText::Snippet(preview) => preview,
     };
-    let Some(remainder) = subject.strip_prefix(visible_subject) else {
-        return false;
+    let highlight = row_highlight(theme, ink_focus, FontWeight::SEMIBOLD);
+    let fit = |text: &str, ranges: &[Range<usize>]| {
+        let line = fit_highlighted_excerpt(window, &style, text, ranges, highlight, room)?;
+        let visible = if line.text.as_ref() == text {
+            text.len()
+        } else {
+            line.text.trim_end_matches('…').len()
+        };
+        (line.width <= px(room) && visible > ranges[0].start).then_some(line)
     };
-    if remainder.starts_with(char::is_alphanumeric) {
-        return false;
-    }
-    let visible_subject = visible_subject.to_lowercase();
-    let fitted_excerpt = fitted_excerpt.strip_suffix('…').unwrap_or(fitted_excerpt);
-    highlights.iter().any(|range| {
-        fitted_excerpt
-            .get(range.clone())
-            .is_some_and(|matched| visible_subject == matched.to_lowercase())
+    let (text, ranges) = visible_excerpt(preview);
+    fit(&text, &ranges).or_else(|| {
+        // A long prefix can fill the snippet slot before the match starts.
+        let start = ranges[0].start;
+        let ranges: Vec<_> = ranges
+            .iter()
+            .map(|range| range.start - start..range.end - start)
+            .collect();
+        fit(&text[start..], &ranges)
     })
+}
+
+fn row_highlight(theme: &Theme, ink_focus: f32, weight: FontWeight) -> HighlightStyle {
+    let (foreground, background) = theme.search_match;
+    let (selected_foreground, selected_background) = theme.selected_search_match;
+    HighlightStyle {
+        color: Some(rgb(motion::mix(foreground, selected_foreground, ink_focus)).into()),
+        background_color: Some(rgb(motion::mix(background, selected_background, ink_focus)).into()),
+        font_weight: Some(weight),
+        ..HighlightStyle::default()
+    }
 }
 
 fn fit_highlighted_excerpt(
@@ -2164,29 +2039,40 @@ fn fit_highlighted_excerpt(
     let matched = style.clone().highlight(highlight);
     // Measure the actual runs, including the heavier matches, against the inner row.
     fit_shaped_line(text, room, f32::from(size), |candidate| {
-        let end = if text.starts_with(candidate) {
-            candidate.len()
-        } else {
-            candidate.len() - '…'.len_utf8()
-        };
-        let mut runs = Vec::new();
-        let mut offset = 0;
-        for range in highlights.iter().take_while(|range| range.start < end) {
-            if range.start > offset {
-                runs.push(style.to_run(range.start - offset));
-            }
-            offset = range.end.min(end);
-            runs.push(matched.to_run(offset - range.start));
-        }
-        if offset < candidate.len() {
-            runs.push(style.to_run(candidate.len() - offset));
-        }
+        let runs = excerpt_runs(style, &matched, text, candidate, highlights);
         Some(
             window
                 .text_system()
                 .shape_line(candidate.to_owned().into(), size, &runs, None),
         )
     })
+}
+
+fn excerpt_runs(
+    style: &TextStyle,
+    matched: &TextStyle,
+    text: &str,
+    candidate: &str,
+    highlights: &[Range<usize>],
+) -> Vec<gpui::TextRun> {
+    let end = if text.starts_with(candidate) {
+        candidate.len()
+    } else {
+        candidate.len() - '…'.len_utf8()
+    };
+    let mut runs = Vec::new();
+    let mut offset = 0;
+    for range in highlights.iter().take_while(|range| range.start < end) {
+        if range.start > offset {
+            runs.push(style.to_run(range.start - offset));
+        }
+        offset = range.end.min(end);
+        runs.push(matched.to_run(offset - range.start));
+    }
+    if offset < candidate.len() {
+        runs.push(style.to_run(candidate.len() - offset));
+    }
+    runs
 }
 
 fn visible_excerpt(preview: &SearchPreview) -> (String, Vec<Range<usize>>) {
@@ -2599,128 +2485,238 @@ mod tests {
     }
 
     #[test]
-    fn search_details_use_spare_width_and_reserve_room_for_the_subject() {
-        assert_eq!(detail_budget(400., 300., 110., 100.), 180.);
-        assert_eq!(detail_budget(400., 300., 155., 100.), 145.);
-        assert_eq!(detail_budget(400., 300., 270., 100.), 100.);
-        assert_eq!(detail_budget(260., 150., 270., 100.), 78.);
+    fn queued_thread_preview_survives_a_newer_excerpt() {
+        let (mut app, inbox) = super::super::tests::pending_inbox();
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                let (generation, thread, message) = search_preview_fixture(inbox);
+                let repair = SearchPreview {
+                    text: "repaired".into(),
+                    highlights: Vec::new(),
+                };
+                inbox
+                    .session
+                    .search
+                    .as_mut()
+                    .unwrap()
+                    .hits
+                    .get_mut(thread.as_str())
+                    .unwrap()
+                    .preview = Some(repair.clone());
+                let summary = ThreadPreview {
+                    latest: fell_core::Participant {
+                        name: Some("Ada".into()),
+                        email: "ada@example.test".into(),
+                    },
+                    participants: Vec::new(),
+                    snippet: "Latest conversation snippet".into(),
+                };
+                inbox.finish_search_previews(
+                    generation,
+                    &[PreviewRequest {
+                        thread: thread.clone(),
+                        message,
+                        previous: None,
+                        related: false,
+                    }],
+                    HashMap::new(),
+                    [(thread.clone(), summary)].into(),
+                    cx,
+                );
+                assert_eq!(
+                    inbox.session.threads[0].snippet,
+                    "Latest conversation snippet"
+                );
+                assert_eq!(
+                    inbox.session.search.as_ref().unwrap().hits[thread.as_str()].preview,
+                    Some(repair)
+                );
+            })
+            .unwrap();
     }
 
     #[test]
-    fn clipped_subject_only_hides_when_it_repeats_a_visible_match() {
-        let subject = "Survey planning";
-        let excerpt = "The survey starts tomorrow";
-        let matches = [4..10, 18..26];
-        for (full, fitted, excerpt, repeats) in [
-            (subject, "Survey…", excerpt, true),
-            ("Surveying the coast", "Survey…", excerpt, false),
-            (subject, "Survey p…", excerpt, false),
-            (subject, "Surv…", excerpt, false),
-            (subject, "Survey…", "The surv…", false),
-            ("Survey…", "Survey…", excerpt, false),
-            (subject, "The…", excerpt, false),
+    fn unapplied_thread_preview_can_be_requested_again() {
+        let (mut app, inbox) = super::super::tests::pending_inbox();
+        inbox
+            .update(&mut app, |inbox, _, cx| {
+                let (generation, thread, message) = search_preview_fixture(inbox);
+                for reply_generation in [generation, generation + 1] {
+                    inbox
+                        .search_view
+                        .preview_asked
+                        .insert(message.clone(), reply_generation);
+                    inbox.search_view.rows_were_current = true;
+                    inbox.finish_search_previews(
+                        reply_generation,
+                        &[PreviewRequest {
+                            thread: thread.clone(),
+                            message: message.clone(),
+                            previous: None,
+                            related: false,
+                        }],
+                        [(message.clone(), None)].into(),
+                        HashMap::new(),
+                        cx,
+                    );
+                    assert!(!inbox.search_view.preview_asked.contains_key(&message));
+                    assert!(!inbox.search_view.rows_were_current);
+                }
+                // A late reply must not release a newer request for this message.
+                inbox
+                    .search_view
+                    .preview_asked
+                    .insert(message.clone(), generation + 1);
+                inbox.finish_search_previews(
+                    generation,
+                    &[PreviewRequest {
+                        thread,
+                        message: message.clone(),
+                        previous: None,
+                        related: false,
+                    }],
+                    HashMap::new(),
+                    HashMap::new(),
+                    cx,
+                );
+                assert_eq!(
+                    inbox.search_view.preview_asked.get(&message),
+                    Some(&(generation + 1))
+                );
+            })
+            .unwrap();
+    }
+
+    fn search_preview_fixture(inbox: &mut Inbox) -> (u64, ThreadId, MessageId) {
+        let row = inbox.session.threads[0].clone();
+        let thread = ThreadId(row.id.clone());
+        let message = MessageId("fixture-message".into());
+        inbox.session.on_key(KeyId::Char('/'), 10);
+        inbox.session.type_search("preview");
+        let generation = inbox.session.search_generation;
+        assert!(
+            inbox.session.apply_search_reply(
+                generation,
+                &mut SearchReply {
+                    preloaded_previews: Vec::new(),
+                    rows: vec![row],
+                    hits: [(
+                        thread.0.clone(),
+                        crate::model::search::Hit {
+                            message: message.clone(),
+                            related: false,
+                            preview: None,
+                            folder: None,
+                        }
+                    )]
+                    .into(),
+                    correction: None,
+                    error: None,
+                }
+            )
+        );
+        (generation, thread, message)
+    }
+
+    #[test]
+    fn indexed_subject_excerpt_stays_on_the_subject() {
+        for (text, subject, word) in [
+            ("Re: Cabin weekend", "Re: Cabin weekend", "Cabin"),
+            ("Re: Cabin…", "Re: Cabin weekend", "Cabin"),
+            ("…Cabin weekend", "Re: Cabin weekend", "Cabin"),
+            ("…Cabin…", "Re: Cabin weekend", "Cabin"),
+            ("…Café…", "Re: ☕ Café weekend", "Café"),
         ] {
-            assert_eq!(
-                clipped_subject_repeats_match(full, fitted, excerpt, &matches),
-                repeats,
-                "{fitted} with {excerpt}",
-            );
+            let start = text.find(word).unwrap();
+            let preview = SearchPreview {
+                text: text.into(),
+                highlights: std::iter::once(start..start + word.len()).collect(),
+            };
+            let Some(RowMatchText::Subject { text, highlights }) =
+                RowMatchText::from_preview(subject, &preview)
+            else {
+                panic!("expected a subject match for {preview:?}");
+            };
+            let subject_start = subject.find(word).unwrap();
+            assert_eq!(text, subject);
+            assert_eq!(highlights.len(), 1);
+            assert_eq!(highlights[0], subject_start..subject_start + word.len());
         }
     }
 
     #[test]
-    fn narrow_search_rows_fit_compact_dates_without_crowding_the_subject() {
-        let mut row = present::ThreadRow {
-            account_label: None,
-            muted: false,
-            wake_at: None,
-            id: "field-report".into(),
-            spans: vec![present::NameSpan {
-                text: "Regional Field Survey Coordinator".into(),
-                emphasis: true,
-            }],
-            extra: 0,
-            message_count: 1,
-            starred: false,
-            has_attachment: false,
-            date_unix: 0,
-            subject: "Field survey notes and equipment list for the west ridge".into(),
-            snippet: String::new(),
-            labels: Vec::new(),
-            warn: false,
-            unread: false,
-            draft: None,
-            server_draft: None,
-            not_on_server: false,
-            server_save_failed: false,
-            draft_attachment_notice: None,
+    fn an_excerpt_without_a_matching_subject_edge_stays_in_the_snippet() {
+        let preview = SearchPreview {
+            text: "Cabin…".into(),
+            highlights: std::iter::once(0..5).collect(),
         };
-        // Deterministic glyph widths keep this row test independent of local fonts.
-        let shape = |text: &str, kind, room: Option<f32>| {
-            if text.is_empty() {
-                return None;
-            }
-            let glyph = match kind {
-                RowText::Detail => 7.5,
-                RowText::Subject => 8.0,
-                RowText::Mark => 14.0,
-            };
-            let text = match room {
-                Some(room) if text.chars().count() as f32 * glyph > room => {
-                    let keep = (room / glyph).floor() as usize;
-                    let head: String = text.chars().take(keep.saturating_sub(1)).collect();
-                    present::ellipsis(&head)
-                }
-                _ => text.to_owned(),
+        assert!(matches!(
+            RowMatchText::from_preview("Re: Cabin weekend", &preview),
+            Some(RowMatchText::Snippet(_))
+        ));
+    }
+
+    #[test]
+    fn body_match_keeps_its_highlight_in_the_snippet() {
+        let preview = SearchPreview {
+            text: "Booked the lodge for the 12th".into(),
+            highlights: std::iter::once(11..16).collect(),
+        };
+        let Some(RowMatchText::Snippet(matched)) =
+            RowMatchText::from_preview("Offsite plan for March", &preview)
+        else {
+            panic!("expected a highlighted snippet");
+        };
+        assert_eq!(&matched.text[matched.highlights[0].clone()], "lodge");
+        let style = TextStyle::default();
+        let theme = &crate::theme::every_test_theme()[0];
+        let fill = rgb(theme.search_match.1).into();
+        let highlight = style
+            .clone()
+            .highlight(row_highlight(theme, 0., FontWeight::SEMIBOLD));
+        let runs = excerpt_runs(
+            &style,
+            &highlight,
+            &matched.text,
+            &matched.text,
+            &matched.highlights,
+        );
+        assert_eq!(runs[1].len, "lodge".len());
+        assert_eq!(runs[1].background_color, Some(fill));
+        assert!(runs[0].background_color.is_none());
+        assert!(runs[2].background_color.is_none());
+    }
+
+    #[test]
+    fn search_row_context_fits_the_folder_without_taking_the_date_slot() {
+        let mut hit = RowMatch {
+            generation: Some(1),
+            folder: Some("Projects/Field Operations/West Ridge Coordination"),
+            related: false,
+            text: None,
+        };
+        let shape = |text: &str, room: f32| {
+            let limit = (room / 8.0).floor() as usize;
+            let text = if text.chars().count() <= limit {
+                text.to_owned()
+            } else {
+                present::ellipsis(
+                    &text
+                        .chars()
+                        .take(limit.saturating_sub(1))
+                        .collect::<String>(),
+                )
             };
             let mut line = gpui::ShapedLine::default();
-            Arc::get_mut(&mut *line).unwrap().width = px(text.chars().count() as f32 * glyph);
+            Arc::get_mut(&mut *line).unwrap().width = px(text.chars().count() as f32 * 8.0);
             line.text = text.into();
             Some(line)
         };
-        let folder = Some("Projects/Field Operations/West Ridge Coordination");
-        for (width, dates, marked, expected) in [
-            (280.0, ["Nov 21, 2025", "11/21/25"], false, Some("11/21/25")),
-            (280.0, ["Yesterday", "Yest."], true, Some("Yest.")),
-            (245.0, ["Yesterday", "Yest."], true, None),
-            (380.0, ["Yesterday", "Yest."], false, Some("Yesterday")),
-        ] {
-            row.starred = marked;
-            row.has_attachment = marked;
-            row.message_count = if marked { 3 } else { 1 };
-            let layout = fit_row_line(&row, width, folder, false, dates, shape);
-            assert_eq!(layout.star.is_some(), marked);
-            assert_eq!(layout.attachment.is_some(), marked);
-            assert_eq!(
-                layout.detail[1]
-                    .as_ref()
-                    .map(|line| line.text.trim_start_matches(" · ")),
-                expected,
-            );
-            let sender = layout.sender.unwrap();
-            assert!(sender.text.ends_with('…'));
-            let count_width = layout.count.as_ref().map_or(0.0, |count| {
-                f32::from(shape(count, RowText::Detail, None).unwrap().width).ceil() + SENDER_GAP
-            });
-            assert!(f32::from(sender.width).ceil() + count_width <= layout.sender_width);
-            let row_room = row_text_width(width);
-            let room = row_room
-                - layout.sender_width
-                - if marked { 2.0 * (14.0 + ROW_GAP) } else { 0.0 }
-                - 2.0 * ROW_GAP;
-            let detail_width: f32 = layout
-                .detail
-                .iter()
-                .flatten()
-                .map(|line| f32::from(line.width).ceil())
-                .sum();
-            let subject = layout.subject.unwrap();
-            assert!(detail_width <= detail_budget(row_room, room, 0.0, 0.0));
-            assert!(subject.text.starts_with("Field"));
-            assert!(subject.text.ends_with('…'));
-            assert!(f32::from(subject.width) >= MIN_SUBJECT);
-            assert!(f32::from(subject.width) + detail_width <= room);
-        }
+        let folder = row_context(&hit, 264.0, shape).unwrap();
+        assert_eq!(folder.text, "…Coordination");
+        assert!(folder.width <= px(105.0));
+        hit.folder = Some("Inbox");
+        assert_eq!(row_context(&hit, 264.0, shape).unwrap().text, "Inbox");
     }
 }
 #[test]

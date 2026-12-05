@@ -8210,7 +8210,8 @@ impl Render for Inbox {
         let subject = self.shown_subject();
         let cached_preview =
             self.search_preview_for(panes, animating || refreshing_body, &subject, &conv.web);
-        let cached_search_rows = self.search_rows_for(animating);
+        let search_width = if split_width > 0.0 { list_width } else { width };
+        let cached_search_rows = self.search_rows_for(animating, search_width);
         let background = theme.background;
         let leaving_banner = self.motion.leaving_banner(now);
         let recipient_popup = self.search_recipient_popup(window, cx);
@@ -9791,7 +9792,7 @@ fn thread_list(
                     .child(cached),
             )
         } else {
-            pane.child(search::rows(theme, count, scroll, cx))
+            pane.child(search::rows(theme, count, layout, scroll, cx))
         };
     }
     let leaving_banner = content.leaving_banner.map(|(banner, opacity)| {
@@ -9950,16 +9951,14 @@ fn thread_list(
                     .motion
                     .leaving_selection(frame_now)
                     .map(|(id, fill)| (id.to_owned(), fill));
-                let row_focus = |id: &str, selected: bool| {
-                    // Only the cursor row and its outgoing tint carry the
-                    // strong fill. Restored marks keep their quieter tint.
-                    let leaving_cursor =
-                        !selected && leaving_selection.as_ref().is_some_and(|(old, _)| old == id);
-                    if cursor == Some(id) || leaving_cursor {
-                        focus
-                    } else {
-                        0.
-                    }
+                let row_focus = |id: &str, selected| {
+                    list_row_focus(
+                        id,
+                        selected,
+                        cursor,
+                        leaving_selection.as_ref().map(|(old, _)| old.as_str()),
+                        focus,
+                    )
                 };
                 let selection_fill =
                     |id: &str, selected, shift: Option<&ListShift<ThreadGhost>>| {
@@ -10829,7 +10828,7 @@ const THREAD_LINE_PX: f32 = 22.0;
 const UNREAD_DOT_INSET: f32 = 4.0;
 const UNREAD_DOT_PX: f32 = 6.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct ThreadRowLayout {
     text_width: f32,
     dot_left: f32,
@@ -10849,6 +10848,22 @@ impl ThreadRowLayout {
             dot_left,
             dot_size,
         }
+    }
+}
+
+fn list_row_focus(
+    id: &str,
+    selected: bool,
+    cursor: Option<&str>,
+    leaving: Option<&str>,
+    focus: f32,
+) -> f32 {
+    // Only the cursor row and its outgoing tint carry the strong fill.
+    // Restored marks keep their quieter tint.
+    if cursor == Some(id) || (!selected && leaving == Some(id)) {
+        focus
+    } else {
+        0.
     }
 }
 
@@ -10889,14 +10904,29 @@ fn thread_row(
     window: &Window,
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
+    render_thread_row(theme, row, (index, None), look, layout, window, cx)
+}
+
+fn render_thread_row(
+    theme: &Theme,
+    row: &ThreadRow,
+    (index, search): (usize, Option<search::RowMatch<'_>>),
+    look: &RowLook,
+    layout: ThreadRowLayout,
+    window: &Window,
+    cx: &mut Context<Inbox>,
+) -> gpui::AnyElement {
     let ink_focus = if look.selected { look.focus } else { 0. };
     let frame = look.frame;
     let id = row.id.clone();
     let element_id = if look.ghost {
         gpui::ElementId::Name(format!("ghost-{}", row.id).into())
+    } else if search.is_some() {
+        gpui::ElementId::named_usize("search-row", index)
     } else {
         gpui::ElementId::named_usize("thread", index)
     };
+    let search_generation = search.as_ref().map(|hit| hit.generation);
     let background = match look.fading {
         _ if look.selected => list_selection_fill(theme, look.focus),
         Some(left) => motion::mix(
@@ -10933,6 +10963,13 @@ fn thread_row(
             row.on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |inbox, _, window, cx| {
+                    if let Some(generation) = search_generation
+                        && !inbox.session.search.as_ref().is_some_and(|search| {
+                            search.results_current() && search.accepted_generation() == generation
+                        })
+                    {
+                        return;
+                    }
                     window.focus(&inbox.focus);
                     inbox.select_thread(id.clone(), cx);
                     cx.notify();
@@ -10968,7 +11005,7 @@ fn thread_row(
                     (frame, background),
                     ink_focus,
                     layout.text_width,
-                    look,
+                    (look, search.as_ref()),
                     window,
                 ))
                 .child(thread_line_two(
@@ -10977,6 +11014,7 @@ fn thread_row(
                     (frame, background),
                     ink_focus,
                     layout.text_width,
+                    search.as_ref().and_then(|hit| hit.text.as_ref()),
                     window,
                 )),
         )
@@ -11050,7 +11088,7 @@ fn thread_line_one(
     (frame, background): (RowFrame, u32),
     ink_focus: f32,
     text_width: f32,
-    look: &RowLook,
+    (look, search): (&RowLook, Option<&search::RowMatch<'_>>),
     window: &Window,
 ) -> gpui::Div {
     let dim = motion::mix(theme.dimmed, theme.on_selection, ink_focus);
@@ -11061,6 +11099,16 @@ fn thread_line_one(
     let date_width = look
         .date_slot
         .unwrap_or_else(|| line_px_with_style(window, &style, &date, FontWeight::NORMAL).ceil());
+    let context = search.and_then(|hit| {
+        search::row_context(
+            hit,
+            (text_width - date_width - STAR_SLOT).max(0.0),
+            |text, room| clip_shaped(window, &style, text, room, FontWeight::NORMAL, None),
+        )
+    });
+    let context_width = context
+        .as_ref()
+        .map_or(0.0, |line| f32::from(line.width).ceil() + THREAD_LINE_GAP);
     let count_width = count.as_deref().map_or(0.0, |count| {
         line_px_with_style(window, &style, count, FontWeight::NORMAL).ceil() + THREAD_LINE_GAP
     });
@@ -11089,6 +11137,7 @@ fn thread_line_one(
     let room = (text_width
         - cue_space
         - date_width
+        - context_width
         - if row.draft.is_some() {
             DRAFT_MARKER_SIZE + DRAFT_MARKER_GAP
         } else {
@@ -11207,6 +11256,20 @@ fn thread_line_one(
                     .text_size(px(size))
                     .whitespace_nowrap()
                     .child(cue.text),
+            )
+        })
+        .when_some(context, |row, context| {
+            row.child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(motion::mix(
+                        theme.dimmed,
+                        theme.on_selection_dim,
+                        ink_focus,
+                    )))
+                    .text_size(px(size))
+                    .whitespace_nowrap()
+                    .child(context.text),
             )
         })
         .child(
@@ -11558,6 +11621,7 @@ fn thread_line_two(
     (frame, background): (RowFrame, u32),
     ink_focus: f32,
     text_width: f32,
+    matched: Option<&search::RowMatchText<'_>>,
     window: &Window,
 ) -> gpui::Div {
     let snippet_color = motion::mix(theme.dimmed, theme.on_selection_dim, ink_focus);
@@ -11568,48 +11632,88 @@ fn thread_line_two(
     );
     // Cap long subjects to keep room for the preview in a narrow split.
     let max_subject = row_widths::SUBJECT_MAX.min((text_width * 0.5).floor());
-    let box_w = frame.subject_w.min(max_subject);
-    let room = frame.subject_room.min(max_subject);
+    let (box_w, room) = if matches!(matched, Some(search::RowMatchText::Subject { .. })) {
+        // Leave room to shape the indexed highlight runs at their actual width.
+        (max_subject, max_subject)
+    } else {
+        (
+            frame.subject_w.min(max_subject),
+            frame.subject_room.min(max_subject),
+        )
+    };
     // Shape at the new weight once and reveal it through the moving box.
     let style = window.text_style();
-    let subject = clip_shaped(
-        window,
-        &style,
-        &row.subject,
-        room,
-        row_weight(frame.bold),
-        Some(subject_color),
-    );
+    let subject_match = match matched {
+        Some(matched @ search::RowMatchText::Subject { .. }) => search::highlighted_row_text(
+            window,
+            &style,
+            matched,
+            (theme, ink_focus, subject_color),
+            row_weight(frame.bold),
+            room,
+        ),
+        _ => None,
+    };
+    let subject_highlighted = subject_match.is_some();
+    let subject = subject_match.or_else(|| {
+        clip_shaped(
+            window,
+            &style,
+            &row.subject,
+            room,
+            row_weight(frame.bold),
+            Some(subject_color),
+        )
+    });
     let shaped_w = subject.as_ref().map_or(0.0, |line| f32::from(line.width));
     let (subject_x, visible_w, snippet_x) = row_widths::line_two(box_w, room, shaped_w);
     let snippet_w = (text_width - room.min(shaped_w) - row_widths::SUBJECT_GAP).max(24.0);
     let snippet_visible_w = (text_width - snippet_x).max(0.0);
-    let snippet = clip_shaped(
-        window,
-        &style,
-        &row.snippet,
-        snippet_w,
-        FontWeight::NORMAL,
-        Some(snippet_color),
-    )
-    .map(|line| {
-        // The final ellipsis can slide past the edge while the subject box
-        // shrinks. Fade that edge until the shaped snippet fits again.
-        let clipped = (f32::from(line.width) - snippet_visible_w).clamp(0.0, 1.0);
-        div()
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left(px(snippet_x))
-            .w(px(snippet_visible_w))
-            .flex()
-            .items_center()
-            .overflow_hidden()
-            .child(shaped_text(line, window))
-            .when(!frame.bold && clipped > 0.0, |snippet| {
-                snippet.child(row_text_edge_fade(background, snippet_visible_w, clipped))
-            })
-    });
+    let snippet_match = match matched {
+        Some(matched @ search::RowMatchText::Snippet(_)) => search::highlighted_row_text(
+            window,
+            &style,
+            matched,
+            (theme, ink_focus, snippet_color),
+            FontWeight::NORMAL,
+            snippet_w,
+        ),
+        _ => None,
+    };
+    let snippet_highlighted = snippet_match.is_some();
+    let snippet = snippet_match
+        .or_else(|| {
+            clip_shaped(
+                window,
+                &style,
+                &row.snippet,
+                snippet_w,
+                FontWeight::NORMAL,
+                Some(snippet_color),
+            )
+        })
+        .map(|line| {
+            // The final ellipsis can slide past the edge while the subject box
+            // shrinks. Fade that edge until the shaped snippet fits again.
+            let clipped = (f32::from(line.width) - snippet_visible_w).clamp(0.0, 1.0);
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(snippet_x))
+                .w(px(snippet_visible_w))
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .child(paint_shaped_text(
+                    line,
+                    style.line_height_in_pixels(window.rem_size()),
+                    snippet_highlighted,
+                ))
+                .when(!frame.bold && clipped > 0.0, |snippet| {
+                    snippet.child(row_text_edge_fade(background, snippet_visible_w, clipped))
+                })
+        });
     let subject = subject.map(|line| {
         let clipped = (shaped_w.min(room) - visible_w).clamp(0.0, 1.0);
         div()
@@ -11618,7 +11722,11 @@ fn thread_line_two(
             .flex_none()
             .w(px(visible_w))
             .overflow_hidden()
-            .child(shaped_text(line, window))
+            .child(paint_shaped_text(
+                line,
+                style.line_height_in_pixels(window.rem_size()),
+                subject_highlighted,
+            ))
             .when(clipped > 0.0, |subject| {
                 subject.child(row_text_edge_fade(background, visible_w, clipped))
             })
@@ -23624,6 +23732,7 @@ mod tests {
                         inbox.session.on_key(KeyId::Char('/'), 10);
                         inbox.session.type_search("newsletter");
                         let mut reply = SearchReply {
+                            preloaded_previews: Vec::new(),
                             rows: vec![row.clone()],
                             hits: [(
                                 row.id.clone(),
@@ -23829,6 +23938,7 @@ mod tests {
                         inbox.session.type_search("cold conversation");
                         let generation = inbox.session.search_generation;
                         let mut results = SearchReply {
+                            preloaded_previews: Vec::new(),
                             rows: vec![row],
                             hits: [(
                                 THREAD.into(),
@@ -24344,6 +24454,7 @@ mod tests {
         with_pending_inbox(|inbox, cx| {
             let row = inbox.session.threads[0].clone();
             let reply = || SearchReply {
+                preloaded_previews: Vec::new(),
                 rows: vec![row.clone()],
                 hits: [(
                     row.id.clone(),
@@ -24430,6 +24541,7 @@ mod tests {
             inbox.show_search_reply(
                 inbox.session.search_generation,
                 crate::model::search::SearchReply {
+                    preloaded_previews: Vec::new(),
                     rows: Vec::new(),
                     hits: Default::default(),
                     correction: None,
@@ -24459,6 +24571,7 @@ mod tests {
                 inbox.session.type_search("Harbor");
                 let generation = inbox.session.search_generation;
                 let mut reply = SearchReply {
+                    preloaded_previews: Vec::new(),
                     rows: vec![row.clone()],
                     hits: [(
                         row.id.clone(),
@@ -24513,6 +24626,7 @@ mod tests {
             let row = inbox.session.threads[0].clone();
             let message = MessageId(inbox.session.messages[0].id.clone());
             let reply = || SearchReply {
+                preloaded_previews: Vec::new(),
                 rows: vec![row.clone()],
                 hits: [(
                     row.id.clone(),

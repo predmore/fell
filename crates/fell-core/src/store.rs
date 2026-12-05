@@ -1535,6 +1535,16 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Participants and latest-message snippets for specific conversations,
+    /// independent of which folders contain their messages.
+    pub fn thread_previews(
+        &self,
+        account: &AccountId,
+        threads: &[ThreadId],
+    ) -> Result<std::collections::HashMap<ThreadId, ThreadPreview>> {
+        summaries::thread_previews(&self.conn, account, threads)
+    }
+
     /// Read the label union for each selected thread, whether it is in the
     /// current folder page or outside it. Use message rows so a dirty thread
     /// summary cannot leave the selection showing stale membership.
@@ -3279,6 +3289,13 @@ fn restrict_mode(path: &Path) -> Result<()> {
 pub struct Participant {
     pub name: Option<String>,
     pub email: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadPreview {
+    pub latest: Participant,
+    pub participants: Vec<Participant>,
+    pub snippet: String,
 }
 
 /// A thread as it appears in one folder.

@@ -22,7 +22,8 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use super::{
-    FolderThread, decode_participants, folder_query_names, split_field, triage, unique_tokens,
+    FolderThread, Participant, ThreadPreview, decode_participants, folder_query_names, split_field,
+    triage, unique_tokens,
 };
 use crate::Result;
 use crate::account::AccountId;
@@ -675,6 +676,60 @@ fn folder_thread(thread: &str, summary: &Summary, unread: bool, date: i64) -> Fo
         has_attachment: summary.has_attachment,
         muted: summary.muted,
     }
+}
+
+pub(super) fn thread_previews(
+    conn: &Connection,
+    account: &AccountId,
+    threads: &[ThreadId],
+) -> Result<HashMap<ThreadId, ThreadPreview>> {
+    if threads.is_empty() {
+        return Ok(HashMap::new());
+    }
+    in_one_snapshot(conn, || {
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT wanted.value, s.latest_email, s.latest_name, s.participants, s.snippet,
+                    d.thread_id IS NOT NULL
+             FROM json_each(?2) wanted
+             LEFT JOIN thread_summary s ON s.account_id = ?1 AND s.thread_id = wanted.value
+             LEFT JOIN thread_summary_dirty d ON d.account_id = ?1 AND d.thread_id = wanted.value",
+        )?;
+        let ids: Vec<_> = threads.iter().map(ThreadId::as_str).collect();
+        let mut rows = stmt.query(params![
+            account.as_str(),
+            serde_json::json!(ids).to_string()
+        ])?;
+        let mut previews = HashMap::with_capacity(threads.len());
+        while let Some(row) = rows.next()? {
+            let thread = ThreadId(row.get(0)?);
+            let preview = if row.get::<_, bool>(5)? {
+                compute(conn, account.as_str(), thread.as_str())?.map(|summary| ThreadPreview {
+                    latest: Participant {
+                        name: summary.latest_name,
+                        email: summary.latest_email,
+                    },
+                    participants: decode_participants(&summary.participants),
+                    snippet: summary.snippet,
+                })
+            } else if let Some(email) = row.get(1)? {
+                let participants: String = row.get(3)?;
+                Some(ThreadPreview {
+                    latest: Participant {
+                        name: row.get(2)?,
+                        email,
+                    },
+                    participants: decode_participants(&participants),
+                    snippet: row.get(4)?,
+                })
+            } else {
+                None
+            };
+            if let Some(preview) = preview {
+                previews.insert(thread, preview);
+            }
+        }
+        Ok(previews)
+    })
 }
 
 /// Where a thread sits in a folder list. Lists are ordered newest activity
@@ -3283,6 +3338,39 @@ mod tests {
             .unwrap();
         assert_lists_match(&store, "after the version 1 upgrade", true);
         drop(store);
+    }
+
+    #[test]
+    fn thread_previews_read_only_requested_conversation_summaries() {
+        let store = Store::open_in_memory().unwrap();
+        fill(&store, 23, 40);
+        let account = account().id;
+        let listed = store.folder_threads(&account, "Inbox").unwrap();
+        let expected = &listed[0];
+        let thread = &expected.thread_id;
+        let ids = [thread.clone(), ThreadId("missing".into()), thread.clone()];
+        let check = || {
+            let previews = store.thread_previews(&account, &ids).unwrap();
+            assert_eq!(previews.len(), 1);
+            let preview = &previews[thread];
+            assert_eq!(preview.participants, expected.participants);
+            assert_eq!(preview.latest.email, expected.latest_email);
+            assert_eq!(preview.latest.name, expected.latest_name);
+            assert_eq!(preview.snippet, expected.snippet);
+        };
+        check();
+        store.conn.execute(
+            "UPDATE thread_summary SET snippet = 'stale' WHERE account_id = ?1 AND thread_id = ?2",
+            params![account.as_str(), thread.as_str()],
+        ).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO thread_summary_dirty (account_id, thread_id) VALUES (?1, ?2)",
+                params![account.as_str(), thread.as_str()],
+            )
+            .unwrap();
+        check();
     }
 
     #[test]

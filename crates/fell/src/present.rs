@@ -3,7 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fell_core::compose::DraftSummary;
-use fell_core::{FolderRole, FolderRoles, FolderThread, Message};
+use fell_core::{FolderRole, FolderRoles, FolderThread, Message, Participant, ThreadPreview};
 
 use crate::text_render::{BodyBlock, RenderedBody, render_stored_body};
 
@@ -520,29 +520,54 @@ pub fn list_scroll_target(
 pub fn thread_rows(threads: &[FolderThread], me: &str) -> Vec<ThreadRow> {
     threads
         .iter()
-        .map(|thread| ThreadRow {
-            account_label: None,
-            id: thread.thread_id.0.clone(),
-            muted: thread.muted,
-            wake_at: None,
-            spans: participant_spans(thread, me).0,
-            extra: participant_spans(thread, me).1,
-            message_count: thread.message_count,
-            starred: thread.starred,
-            has_attachment: thread.has_attachment,
-            date_unix: thread.last_date_unix,
-            subject: one_line(&thread.subject),
-            snippet: one_line(&thread.snippet),
-            labels: thread.labels.clone(),
-            warn: false,
-            unread: thread.unread,
-            draft: None,
-            server_draft: None,
-            not_on_server: false,
-            server_save_failed: false,
-            draft_attachment_notice: None,
+        .map(|thread| {
+            let (spans, extra) = participant_spans(
+                &thread.latest_name,
+                &thread.latest_email,
+                &thread.participants,
+                me,
+            );
+            ThreadRow {
+                account_label: None,
+                id: thread.thread_id.0.clone(),
+                muted: thread.muted,
+                wake_at: None,
+                spans,
+                extra,
+                message_count: thread.message_count,
+                starred: thread.starred,
+                has_attachment: thread.has_attachment,
+                date_unix: thread.last_date_unix,
+                subject: one_line(&thread.subject),
+                snippet: one_line(&thread.snippet),
+                labels: thread.labels.clone(),
+                warn: false,
+                unread: thread.unread,
+                draft: None,
+                server_draft: None,
+                not_on_server: false,
+                server_save_failed: false,
+                draft_attachment_notice: None,
+            }
         })
         .collect()
+}
+
+impl ThreadRow {
+    pub(crate) fn set_thread_preview(&mut self, preview: &ThreadPreview, me: &str) -> bool {
+        let (spans, extra) = participant_spans(
+            &preview.latest.name,
+            &preview.latest.email,
+            &preview.participants,
+            me,
+        );
+        let snippet = one_line(&preview.snippet);
+        let changed = self.spans != spans || self.extra != extra || self.snippet != snippet;
+        self.spans = spans;
+        self.extra = extra;
+        self.snippet = snippet;
+        changed
+    }
 }
 
 pub(crate) fn folder_thread_rows(
@@ -1066,11 +1091,16 @@ pub(crate) fn mail_headers(message: &Message) -> Vec<(String, String)> {
     ]
 }
 
-fn participant_spans(thread: &FolderThread, me: &str) -> (Vec<NameSpan>, usize) {
+fn participant_spans(
+    latest_name: &Option<String>,
+    latest_email: &str,
+    participants: &[Participant],
+    me: &str,
+) -> (Vec<NameSpan>, usize) {
     let mut ordered: Vec<(String, String)> = Vec::new();
-    let latest = display_name(&thread.latest_name, &thread.latest_email, me);
-    ordered.push((latest, thread.latest_email.to_ascii_lowercase()));
-    for person in thread.participants.iter().rev() {
+    let latest = display_name(latest_name, latest_email, me);
+    ordered.push((latest, latest_email.to_ascii_lowercase()));
+    for person in participants.iter().rev() {
         let key = person.email.to_ascii_lowercase();
         if ordered.iter().any(|(_, email)| email == &key) {
             continue;
