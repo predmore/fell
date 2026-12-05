@@ -88,10 +88,13 @@ def key_input(pid, *keys):
     called(FELL_DEV, "keys", *keys)
 
 
-def set_up_harness(profile, name, adapter, log, grok_home):
+def set_up_harness(profile, name, adapter, log, grok_home, *, smoke):
     program, extra_args = HARNESSES[name]
     wrapper = profile / program
-    command = [SCRIPTS / "agent-qa-acp.py", log, adapter]
+    command = [SCRIPTS / "agent-qa-acp.py", log]
+    if smoke:
+        command.extend(["--smoke-prompt", SMOKE])
+    command.append(adapter)
     launcher = ['#!/bin/sh', f'export PATH={shlex.quote(str(adapter.parent))}:"$PATH"']
     if name == "grok":
         home = profile / "grok-user"
@@ -116,71 +119,102 @@ def set_up_harness(profile, name, adapter, log, grok_home):
 def correct_venue_answer(reply):
     # ACP transcripts can include progress narration before the final answer.
     # Check the last, structured answer instead of matching facts in prose.
-    reply = reply.strip().removesuffix("```").rstrip().lower()
+    reply = reply.strip().lower()
     start = reply.rfind("{")
     if start < 0:
         return False
     try:
-        fields = json.loads(reply[start:], object_pairs_hook=list)
+        fields, end = json.JSONDecoder(object_pairs_hook=list).raw_decode(reply, start)
     except ValueError:
         return False
     answer = dict(fields)
-    return (len(fields) == 3
-            and answer == {"street": "mill lane", "capacity": 80, "projector": "yes"}
-            and type(answer["capacity"]) is int)
+    if (len(fields) != 3
+            or answer != {"street": "mill lane", "capacity": 80, "projector": "yes"}
+            or type(answer["capacity"]) is not int):
+        return False
+    # Closers and source citations are fine. A second answer or explicit
+    # corrections to the checked facts make an otherwise good object ambiguous.
+    trailing = re.sub(r"\[[mt]:[^\]]+\]", "", reply[end:].replace("**", ""))
+    if "{" in trailing or re.search(
+        r"\b(?:no|without)\s+(?:an?\s+)?projector\b"
+        r"|\bprojector\s*(?::|=|is\b)\s*(?:no\b|false\b|unavailable\b|not\b)",
+        trailing,
+    ):
+        return False
+    capacities = re.findall(
+        r"\b(?:capacity\s*(?::|is\b)?|seats|holds)\s*(\d+)\b"
+        r"|\b(\d+)\s+(?:seats|people|guests)\b", trailing,
+    )
+    street = re.search(r"\bstreet\s*(?::|is\b)\s*([^.!\n]+)", trailing)
+    return (all((first or second) == "80" for first, second in capacities)
+            and (street is None or street[1].strip() == "mill lane"))
 
 
-def collect(log, timeout, *, startup=False):
+def transcript_events(log):
+    if not log.exists():
+        return []
+    events = []
+    for line in log.read_text(encoding="utf-8").splitlines():
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            continue  # A write may still be finishing.
+    return events
+
+
+def collect(log, timeout, *, turn=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if log.exists():
-            records = []
-            for line in log.read_text(encoding="utf-8").splitlines():
-                try:
-                    records.append(json.loads(line))
-                except ValueError:
-                    continue  # A write may still be finishing.
-            exit_status = None
-            for item in reversed(records):
-                event = item["event"]
-                if startup and event == "session/new/result" and item["ok"]:
+        exit_status = None
+        for item in reversed(transcript_events(log)):
+            event = item["event"]
+            if turn is not None and item["connection"] != turn[0]:
+                continue
+            if event == "agent_exit":
+                exit_status = f"adapter exited ({item['status']})"
+                if turn is None:
+                    return exit_status
+            if turn is None:
+                if event == "session/new/result" and item["ok"]:
                     return "ready"
-                if event == "session/prompt/result" and item["ok"]:
-                    response = log.with_suffix(".jsonl.txt")
-                    reply = response.read_text(encoding="utf-8") if response.exists() else ""
-                    single_prompt = sum(row["event"] == "session/prompt" for row in records) == 1
-                    if (single_prompt and item["stop_reason"] == "end_turn"
-                            and item.get("fell_reads_completed", 0)
-                            and correct_venue_answer(reply)):
-                        return "complete"
-                    return "completed without expected mail evidence"
-                if event == "agent_exit":
-                    exit_status = f"adapter exited ({item['status']})"
-                    if startup:
-                        return exit_status
-                if event == "session/prompt":
-                    break
-                if event.endswith("/result") and not item["ok"]:
+                if event in {"initialize/result", "session/new/result"} and not item["ok"]:
                     return f"{event} failed (ACP {item['code']})"
-            if exit_status is not None:
-                return exit_status
+            elif event == "session/prompt/result" and item.get("turn") == turn[1]:
+                if not item["ok"]:
+                    return f"{event} failed (ACP {item['code']})"
+                if (item["stop_reason"] == "end_turn" and item.get("fell_reads_completed", 0)
+                        and item.get("reply_range")):
+                    start, end = item["reply_range"]
+                    with log.with_suffix(".jsonl.txt").open("rb") as response:
+                        response.seek(start)
+                        if correct_venue_answer(response.read(end - start).decode("utf-8")):
+                            return "complete"
+                return "completed without expected mail evidence"
+        if exit_status is not None:
+            return exit_status
         time.sleep(0.2)
     return "timeout"
 
 
 def submit_smoke(pid, log):
+    def submitted():
+        return next(((item["connection"], item["turn"]) for item in transcript_events(log)
+                     if item["event"] == "session/prompt" and item.get("smoke")), None)
+
     key_input(pid, "-k", "Escape", "-s", "150", "-k", "i", "-s", "150",
               "-M", "ctrl", "-k", "u", "-m", "ctrl", "-d", "8", SMOKE)
     # A virtual keyboard can enter while the prompt is still processing
     # the typed text. Verify the submission over ACP before waiting for it.
     for _ in range(2):
+        if turn := submitted():
+            return turn
         key_input(pid, "-s", "250", "-k", "Return", "-s", "100")
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            if '"event": "session/prompt"' in log.read_text(encoding="utf-8"):
-                return True
+            if turn := submitted():
+                return turn
             time.sleep(0.2)
-    return False
+    return submitted()
 
 
 def wait_for_window(process):
@@ -288,7 +322,8 @@ def live(args, evidence, adapter, binary):
                 tempfile.TemporaryDirectory(prefix="agent-qa-", dir=profiles)
             )
             profile = Path(directory)
-            set_up_harness(profile, args.harness, adapter, log, args.grok_home)
+            set_up_harness(profile, args.harness, adapter, log, args.grok_home,
+                           smoke=not args.manual and args.harness != "grok")
             env = {**os.environ, "PATH": f"{profile}:{os.environ['PATH']}"}
             env.update({
                 f"XDG_{name.upper()}_HOME": str(profile / name)
@@ -360,13 +395,14 @@ def scenario(args, evidence, binary, profile, process, log, env):
             raise RuntimeError("Fell exited before the manual run was finished")
         status = "manual"
     else:
-        status = collect(log, min(args.timeout, 20), startup=True)
+        status = collect(log, min(args.timeout, 20))
         # A missing panel or startup error must never route typed text to
         # inbox keyboard shortcuts or the compose editor.
         if status == "ready" and args.harness == "grok":
             status = "ACP session ready; Grok mail prompt skipped (see #917)"
         elif status == "ready":
-            status = (collect(log, args.timeout) if submit_smoke(process.pid, log)
+            turn = submit_smoke(process.pid, log)
+            status = (collect(log, args.timeout, turn=turn) if turn
                       else "the smoke prompt did not reach ACP")
             time.sleep(0.3)
         elif status == "timeout":

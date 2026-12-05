@@ -19,13 +19,15 @@ CODE = re.compile(
 
 
 class Transcript:
-    def __init__(self, output, reply_path):
+    def __init__(self, output, reply_path, smoke_prompt=None):
         self.output = output
         self.reply_path = reply_path
         self.chunks = []
         self.remaining = 64 * 1024
         self.start = time.monotonic()
         self.requests = {}
+        self.turns = 0
+        self.smoke_prompt = smoke_prompt
         self.fell_reads = {}
         self.fell_read_names = set()
         self.lock = threading.Lock()
@@ -36,11 +38,16 @@ class Transcript:
               file=self.output, flush=True)
 
     def write_reply(self):
+        reply_range = None
         if self.chunks:
-            with open(self.reply_path, "a", encoding="utf-8") as response:
-                print(CODE.sub("[redacted]", "".join(self.chunks)), file=response)
+            reply = (CODE.sub("[redacted]", "".join(self.chunks)) + "\n").encode("utf-8")
+            with open(self.reply_path, "ab", buffering=0) as response:
+                if response.write(reply) == len(reply):
+                    end = response.tell()
+                    reply_range = [end - len(reply), end]
             self.chunks.clear()
         self.remaining = 64 * 1024
+        return reply_range
 
     def receive(self, line, from_fell):
         try:
@@ -59,8 +66,8 @@ class Transcript:
         method = message.get("method")
         if isinstance(method, str):
             if method in METHODS:
+                evidence = {}
                 if from_fell:
-                    self.requests[message["id"]] = method
                     if method == "session/new":
                         self.fell_read_names = {
                             f"mcp__{server['name']}__{tool}"
@@ -70,19 +77,26 @@ class Transcript:
                         }
                     elif method == "session/prompt":
                         self.fell_reads.clear()
-                self.record(event=method, direction="fell" if from_fell else "agent")
+                        self.turns += 1
+                        evidence["turn"] = self.turns
+                        evidence["smoke"] = self.smoke_prompt is not None and any(
+                            block.get("type") == "text" and block.get("text") == self.smoke_prompt
+                            for block in message["params"].get("prompt", [])
+                        )
+                    self.requests[message["id"]] = method, evidence
+                self.record(event=method, direction="fell" if from_fell else "agent", **evidence)
             if method == "session/update" and not from_fell:
                 self.update(message.get("params", {}).get("update", {}))
             return
         if from_fell:
             return
-        method = self.requests.pop(message.get("id"), None)
-        if method:
+        request = self.requests.pop(message.get("id"), None)
+        if request:
+            method, evidence = request
             error = message.get("error", {})
             result = message.get("result", {})
-            evidence = {}
             if method == "session/prompt":
-                self.write_reply()
+                evidence["reply_range"] = self.write_reply()
                 evidence["fell_reads_completed"] = sum(
                     status == "completed" for status in self.fell_reads.values()
                 )
@@ -129,10 +143,13 @@ def pump(source, target, transcript, from_fell):
 
 def main():
     log, *command = sys.argv[1:]
+    smoke_prompt = None
+    if command[0] == "--smoke-prompt":
+        _, smoke_prompt, *command = command
     # Keep raw chunks in memory until turn end so redaction can see tokens
     # and URLs that arrive in more than one chunk.
     with open(log, "a", encoding="utf-8") as output:
-        transcript = Transcript(output, log + ".txt")
+        transcript = Transcript(output, log + ".txt", smoke_prompt)
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as agent:
             threading.Thread(target=pump,

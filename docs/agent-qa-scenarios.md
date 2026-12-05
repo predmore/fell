@@ -67,3 +67,5 @@ After a completed panel chat, open the offsite conversation and press `A`. Ask â
 `acp.jsonl` records elapsed time per adapter connection, ACP request and response stages, tool update kinds and states, whether a tool names the session's Fell server and a read tool, and the first and subsequent reply chunks. Its timestamps support startup (`initialize` to its result), first reply (`session/prompt` to `agent_message_chunk`), and turn duration (`session/prompt` to its result). Record permission wait time separately for comparisons. These are ACP timings.
 
 `acp.jsonl.txt` contains the assistant's streamed text after each turn. `run.json` records the harness, build path and run options. `prompt.txt` contains the quick-check prompt or points back to this scenario. `result.txt` records the runner's outcome. The panel screenshot captures the visible state when the run finishes. Review the evidence before sharing. Keep it outside the checkout and keep authorization dialogs and account identifiers out of any shared screenshot.
+
+Run the transcript replay checks without a harness using `python3 -B scripts/test-agent-qa.py`.
