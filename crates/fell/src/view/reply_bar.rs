@@ -44,9 +44,17 @@ struct ReplyTarget {
 }
 
 impl Inbox {
-    /// The bar under the conversation: none with no thread selected or on
-    /// a draft, which has nothing to answer.
+    /// The bar under the conversation. Search editing owns the reply keys
+    /// and keeps the reader preview passive.
     pub(super) fn reply_bar_frame(&self, preview_current: bool) -> Option<ReplyBar> {
+        if self
+            .session
+            .search
+            .as_ref()
+            .is_some_and(|search| search.editing)
+        {
+            return None;
+        }
         self.session
             .cursor_thread()
             .filter(|row| row.draft.is_none())?;
@@ -341,6 +349,7 @@ mod tests {
     use super::super::tests::pending_inbox;
     use super::{Action, ReplyBar, ReplyTarget, first_key, label};
     use crate::keymap::KeyId;
+    use crate::model::search::Search;
     use crate::present::Pane;
 
     fn target(thread: &str, id: &str, sender: &str) -> ReplyTarget {
@@ -398,6 +407,27 @@ mod tests {
                 // A draft row has nothing to answer, and no bar.
                 inbox.session.threads[0].draft = Some("draft".into());
                 assert_eq!(inbox.reply_bar_frame(true), None);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn search_editing_hides_reply_until_the_pane_move() {
+        let (mut app, inbox) = pending_inbox();
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.session.pane = Pane::List;
+                let search = inbox.session.search.insert(Search::default());
+                search.editing = true;
+                search.query = "lodge".into();
+                assert_eq!(inbox.reply_bar_frame(true), None);
+
+                inbox.session.on_key(KeyId::Alt('l'), 10);
+                assert_eq!(inbox.session.pane, Pane::Conversation);
+                assert_eq!(inbox.session.search.as_ref().unwrap().query, "lodge");
+                let bar = inbox.reply_bar_frame(true).unwrap();
+                assert!(bar.target.is_some());
+                assert!(bar.keys_active);
             })
             .unwrap();
     }

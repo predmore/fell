@@ -3342,7 +3342,7 @@ impl Inbox {
         self.activity_motion.settle();
         self.settings_view.settle();
         self.settle_search_match();
-        self.search_view.image_key_fade = None;
+        self.search_view.reader_action_fade = None;
         if let Some(y) = settled.list {
             self.set_list_offset(y);
         }
@@ -6316,7 +6316,7 @@ impl Inbox {
                 .as_ref()
                 .is_some_and(|search| !search.editing)
         {
-            self.fade_search_image_keys();
+            self.fade_search_reader_actions();
         }
         if self.open_thread.is_some() && self.open_thread == self.session.cursor_id {
             if step.reveal_attachment {
@@ -7161,7 +7161,7 @@ impl Inbox {
             let was_editing = std::mem::replace(&mut search.editing, false);
             self.session.remember_search();
             if was_editing {
-                self.fade_search_image_keys();
+                self.fade_search_reader_actions();
             }
         }
         if changed || self.first_preview != FirstPreview::Off {
@@ -7170,9 +7170,9 @@ impl Inbox {
         self.scroll_list_to_cursor();
     }
 
-    fn fade_search_image_keys(&mut self) {
+    fn fade_search_reader_actions(&mut self) {
         let now = self.motion.clock.now();
-        self.search_view.image_key_fade = self.motion.motion.start(motion::FADE, now);
+        self.search_view.reader_action_fade = self.motion.motion.start(motion::FADE, now);
     }
 }
 
@@ -7551,7 +7551,7 @@ impl Render for Inbox {
         }
         let preview_current = self.search_preview_current();
         let reply_bar = if panes.1 && !picker_holds_reader {
-            self.reply_bar_frame(preview_current && !self.session.search_editing())
+            self.reply_bar_frame(preview_current)
         } else {
             None
         };
@@ -7859,9 +7859,9 @@ impl Render for Inbox {
             preview_current,
             quiet_preview: self.quiet_search_preview(),
             match_line: self.search_match_frame(now, preview_current),
-            image_key_alpha: self
+            search_action_alpha: self
                 .search_view
-                .image_key_fade
+                .reader_action_fade
                 .as_ref()
                 .map(|fade| fade.progress(now)),
             leaving: self.waiting_all_reader.as_ref().map(|reader| {
@@ -8547,7 +8547,7 @@ struct ConvFrame {
     preview_current: bool,
     quiet_preview: bool,
     match_line: search::MatchLineFrame,
-    image_key_alpha: Option<f32>,
+    search_action_alpha: Option<f32>,
     leaving: Option<(Rc<LeavingReader>, f32)>,
     /// The quick reply field under the messages; `None` draws none.
     reply_bar: Option<reply_bar::ReplyBar>,
@@ -13435,7 +13435,11 @@ fn conversation(
     };
     // Below the scrolling messages, so it stays in view and a press on it
     // leaves the reader's selection for the reply to quote.
-    let bar_alpha = if shown.is_empty() { 0. } else { arrival };
+    let bar_alpha = if shown.is_empty() {
+        0.
+    } else {
+        arrival.min(frame.search_action_alpha.unwrap_or(1.))
+    };
     let reply_bar = leaving
         .map_or(frame.reply_bar.as_ref(), |(reader, _)| {
             reader.reply_bar.as_ref()
@@ -14522,7 +14526,7 @@ fn expanded_message(
                                     if search.editing {
                                         0.
                                     } else {
-                                        frame.image_key_alpha.unwrap_or(1.)
+                                        frame.search_action_alpha.unwrap_or(1.)
                                     }
                                 }),
                             }),
