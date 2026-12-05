@@ -503,10 +503,11 @@ fn show_short_signatures(sections: Vec<Section>, blocks: &[Block]) -> Vec<Sectio
             let signature = &blocks[section.blocks.clone()];
             let text = StyledDocument::blocks_text(signature);
             let lines = text.lines().filter(|line| !line.trim().is_empty()).count();
-            let phone = signature.iter().any(is_mobile_signature);
             if lines <= INLINE_SIGNATURE_LINES
-                && (!phone || lines == 1)
-                && !signature.iter().any(is_disclaimer)
+                && !signature.iter().filter_map(block_trailer).any(|kind| {
+                    matches!(kind, Trailer::Disclaimer)
+                        || (lines != 1 && matches!(kind, Trailer::MobileSignature))
+                })
             {
                 section.fold = None;
                 section.quiet = true;
@@ -799,10 +800,6 @@ fn code_starts_with_rule(text: &str) -> bool {
 
 /// "Sent from my iPhone", "Get Outlook for Android" and the like, which
 /// phones and apps add under a message.
-fn is_mobile_signature(block: &Block) -> bool {
-    block_text(block).is_some_and(|text| is_phone_signature(&text))
-}
-
 pub fn is_phone_signature(text: &str) -> bool {
     let text = text.trim();
     text.len() < 60
@@ -817,6 +814,33 @@ pub fn is_phone_signature(text: &str) -> bool {
         .any(|prefix| text.starts_with(prefix))
 }
 
+enum Trailer {
+    Disclaimer,
+    MobileSignature,
+    ContactSignature,
+}
+
+fn trailer(text: &str) -> Option<Trailer> {
+    if is_disclaimer_text(text) {
+        Some(Trailer::Disclaimer)
+    } else if is_phone_signature(text) {
+        Some(Trailer::MobileSignature)
+    } else if is_contact_signature(text) {
+        Some(Trailer::ContactSignature)
+    } else {
+        None
+    }
+}
+
+fn block_trailer(block: &Block) -> Option<Trailer> {
+    match block {
+        Block::Small { blocks } => {
+            is_disclaimer_text(&StyledDocument::blocks_text(blocks)).then_some(Trailer::Disclaimer)
+        }
+        _ => block_text(block).as_deref().and_then(trailer),
+    }
+}
+
 /// Only authored text can answer a `>` line. Use the raw inlines for the
 /// signature rule so that its trailing space is preserved.
 pub(crate) fn is_inline_reply(inlines: &[Inline]) -> bool {
@@ -829,7 +853,9 @@ pub(crate) fn is_inline_reply(inlines: &[Inline]) -> bool {
         && !is_phone_signature(first)
         && !is_attribution_line(first)
         && !is_attribution_line(&text)
-        && !is_disclaimer_text(&text)
+        // A probable contact signature is weak evidence of an answer,
+        // even if folding it would require a following disclaimer.
+        && trailer(&text).is_none()
 }
 
 /// Recognize a contiguous trailer, possibly separated from the message by
@@ -840,25 +866,20 @@ fn mark_trailers(blocks: &[Block], kinds: &mut [Option<Fold>]) {
         if kind.is_some() || is_blank(block) {
             continue;
         }
-        let disclaimer = is_disclaimer(block);
-        if disclaimer
-            || is_mobile_signature(block)
-            || (disclaimer_underneath && is_contact_signature(block))
-        {
-            *kind = Some(Fold::Signature);
-            disclaimer_underneath |= disclaimer;
-        } else if !matches!(block, Block::Small { .. }) {
-            break;
+        match block_trailer(block) {
+            Some(Trailer::Disclaimer) => disclaimer_underneath = true,
+            Some(Trailer::MobileSignature) => {}
+            Some(Trailer::ContactSignature) if disclaimer_underneath => {}
+            _ if matches!(block, Block::Small { .. }) => continue,
+            _ => break,
         }
+        *kind = Some(Fold::Signature);
     }
 }
 
 /// Some senders drop the space from the signature delimiter. Only treat
 /// it as a signature when a disclaimer and contact details corroborate it.
-fn is_contact_signature(block: &Block) -> bool {
-    let Some(text) = block_text(block) else {
-        return false;
-    };
+fn is_contact_signature(text: &str) -> bool {
     let mut lines = text.lines();
     lines.next().is_some_and(|line| line.trim() == "--")
         && (2..=6).contains(&lines.clone().count())
@@ -866,17 +887,6 @@ fn is_contact_signature(block: &Block) -> bool {
             let line = line.trim();
             names_an_address(line) || line.starts_with("https://") || line.starts_with("http://")
         })
-}
-
-fn is_disclaimer(block: &Block) -> bool {
-    let text = match block {
-        Block::Small { blocks } => StyledDocument::blocks_text(blocks),
-        _ => match block_text(block) {
-            Some(text) => text,
-            None => return false,
-        },
-    };
-    is_disclaimer_text(&text)
 }
 
 fn is_disclaimer_text(text: &str) -> bool {
@@ -1726,6 +1736,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn html_contact_signature_does_not_count_as_an_inline_answer() {
+        let doc = folded(concat!(
+            "<p>&gt; Is Thursday still free?</p><p>Yes.</p>",
+            "<p>&gt; Could we start at nine?</p>",
+            "<p>--<br>Ada Lovelace<br>ada@harbor.test</p>",
+            "<p>This email and any attachments are confidential.</p>",
+        ));
+        assert_eq!(
+            texts(&doc),
+            [
+                (None, "> Is Thursday still free?\nYes.\n> Could we start at nine?".into()),
+                (Some(Fold::Signature), "--\nAda Lovelace\nada@harbor.test\nThis email and any attachments are confidential.".into()),
+            ]
+        );
     }
 
     #[test]
