@@ -13490,7 +13490,7 @@ fn conversation(
                         .overflow_hidden()
                         .flex()
                         .flex_col()
-                        .child(opening_reader_placeholder(theme, columns, opening))
+                        .child(opening_reader_placeholder(theme, columns, opening, focus))
                         .child(body)
                         .into_any_element()
                 } else {
@@ -13555,6 +13555,7 @@ fn opening_reader_placeholder(
     theme: &Theme,
     columns: ReaderColumns,
     opening: OpeningCard,
+    focus: f32,
 ) -> gpui::Div {
     let alpha = if opening.pending {
         1.
@@ -13568,6 +13569,9 @@ fn opening_reader_placeholder(
         .w(px(columns.card.width + 2. * MESSAGE_PAD_PX))
         .h(px(20. + 3. * fell_render::reader_line_height(theme.ui_px)))
         .opacity(alpha)
+        .when(opening.pending && focus > 0., |card| {
+            card.child(message_cursor_mark(theme, focus, 0., 12.))
+        })
         .when(opening.notice > 0., |card| {
             card.child(
                 div()
@@ -13622,6 +13626,8 @@ fn message_cursor_mark(theme: &Theme, cursor: f32, inset: f32, top: f32) -> gpui
                     if height > px(0.) {
                         let mark = Bounds::new(point(bounds.left(), top), size(px(2.), height));
                         window.paint_quad(gpui::fill(mark, accent));
+                        #[cfg(test)]
+                        tests::READER_CURSOR_MARKS.with(|count| count.set(count.get() + 1));
                     }
                 },
             )
@@ -18193,6 +18199,9 @@ mod tests {
         pub(super) static READER_OPENING_CARDS: std::cell::Cell<usize> = const {
             std::cell::Cell::new(0)
         };
+        pub(super) static READER_CURSOR_MARKS: std::cell::Cell<usize> = const {
+            std::cell::Cell::new(0)
+        };
         pub(super) static READER_TITLES: std::cell::RefCell<Vec<String>> = const {
             std::cell::RefCell::new(Vec::new())
         };
@@ -20847,6 +20856,43 @@ mod tests {
                     inbox.settle_motion();
                     assert!(inbox.motion.conv_glide.is_none());
                     assert_eq!(inbox.message_cursor_for_key(reply), marked);
+                }
+
+                inbox.session.message_cursor = 1;
+                let destination = px(-80.);
+                for (selected, expected) in [(false, 0), (true, 1)] {
+                    inbox.reveal = super::Reveal::Reading { selected };
+                    inbox.conv_scroll.set_offset(point(px(0.), px(-100.)));
+                    assert_eq!(inbox.reader_command_cursor(), 1);
+                    // The glide exposes part of the previous card without
+                    // scrolling the old cursor's card out of view.
+                    let scroll = &inbox.conv_scroll;
+                    assert!(
+                        super::ScrollAnchor::capture_message_at(scroll, 1, 0, destination)
+                            .is_some()
+                    );
+                    assert_eq!(
+                        super::ScrollAnchor::capture_at(scroll, 0, destination)
+                            .unwrap()
+                            .index,
+                        0
+                    );
+                    inbox.motion.conv_glide = motion::Glide::start(
+                        &inbox.motion.motion,
+                        -100.,
+                        f32::from(destination),
+                        0.,
+                        motion::SLIDE,
+                        inbox.motion.clock.now(),
+                    );
+                    assert!(inbox.motion.conv_glide.is_some());
+                    assert_eq!(inbox.reader_command_cursor(), expected);
+                    assert_eq!(inbox.message_cursor_for_key(reply), expected);
+
+                    inbox.settle_motion();
+                    assert_eq!(inbox.conv_scroll.offset().y, destination);
+                    assert_eq!(inbox.reader_command_cursor(), expected);
+                    assert_eq!(inbox.message_cursor_for_key(reply), expected);
                 }
             })
             .unwrap();
@@ -23940,6 +23986,56 @@ mod tests {
                 assert!(opening.reply.is_none());
             })
             .unwrap();
+    }
+
+    #[test]
+    fn reader_marks_the_cursor_on_collapsed_cards_and_pending_bodies() {
+        let (mut app, window) = pending_inbox();
+        for expanded in [false, true] {
+            window
+                .update(&mut app, |inbox, window, cx| {
+                    inbox.session.loading = false;
+                    inbox.session.pane = Pane::Conversation;
+                    inbox.session.message_cursor = 0;
+                    let message = &mut inbox.session.messages[0];
+                    assert_eq!(message.body_state, fell_core::BodyState::Pending);
+                    message.expanded = expanded;
+                    window.focus(&inbox.focus);
+                    cx.notify();
+                })
+                .unwrap();
+            READER_CURSOR_MARKS.with(|count| count.set(0));
+            draw_header_reader(&mut app, window);
+            READER_CURSOR_MARKS.with(|count| assert_eq!(count.get(), 1));
+        }
+    }
+
+    #[test]
+    fn reader_marks_the_pending_card_during_a_cold_open() {
+        let (mut app, window) = pending_inbox();
+        window
+            .update(&mut app, |inbox, window, cx| {
+                inbox.first_preview = FirstPreview::Off;
+                inbox.session.loading = false;
+                inbox.session.pane = Pane::List;
+                let mut row = inbox.session.threads[0].clone();
+                row.id = "cold-thread".into();
+                inbox.session.set_threads(vec![row.clone()]);
+                inbox.session.cursor_id = Some(row.id);
+
+                window.focus(&inbox.focus);
+                let before = inbox.before_step();
+                let step = inbox.session.on_key(KeyId::Enter, 10);
+                inbox.apply_step(step, before, cx);
+                assert_eq!(inbox.session.pane, Pane::Conversation);
+                assert!(inbox.active_opening_reader().is_some());
+                assert!(inbox.session.messages.is_empty());
+            })
+            .unwrap();
+
+        READER_CURSOR_MARKS.with(|count| count.set(0));
+        draw_header_reader(&mut app, window);
+        READER_CURSOR_MARKS.with(|count| assert_eq!(count.get(), 1));
     }
 
     #[test]
