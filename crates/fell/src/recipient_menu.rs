@@ -416,12 +416,11 @@ impl Menu {
                 .h(px(self.height_at(now) * scale))
                 .overflow_hidden()
                 .py(px((FRAME * scale / 2. - 1.).max(0.)))
-                .rounded_md()
                 .border_1()
                 .border_color(rgb(theme.border))
                 .bg(rgb(theme.recipient_surface))
                 .text_size(px(14. * scale))
-                .shadow_md()
+                .map(|card| crate::elevation::panel(card, theme))
                 .opacity(self.panel_fade.map_or(1., |fade| fade.remaining(now)))
                 .child(
                     div()

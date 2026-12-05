@@ -25,14 +25,15 @@ use fell_core::{
 };
 use gpui::{
     Context, FocusHandle, FontWeight, KeyDownEvent, Pixels, RenderImage, SharedString,
-    StatefulInteractiveElement, Window, deferred, div, img, prelude::*, px, rems, rgb, rgba,
+    StatefulInteractiveElement, Window, deferred, div, img, prelude::*, px, rems, rgb,
 };
 use image::Frame;
 use smallvec::SmallVec;
 
 use crate::confirmation_from_ui;
+use crate::elevation;
 use crate::mailbox::AccountConfigError;
-use crate::motion::{self, Glide, Motion, Transition};
+use crate::motion::{self, Glide, Motion, OpacityFade, Transition};
 use crate::present::display_safe;
 use crate::reply_check::{ReplyCheck, ReplyChecks};
 
@@ -652,6 +653,9 @@ pub struct ComposeView {
     which_arrival: Option<Transition>,
     which_exit: Option<(LeaderGroup, Transition, f32)>,
     palette: Option<String>,
+    palette_arrival: Option<OpacityFade>,
+    palette_exit: Option<(String, OpacityFade)>,
+    palette_drawn_opacity: f32,
     from_picker: Option<identity::Picker>,
     identity_display: identity::Display,
     status: SharedString,
@@ -764,6 +768,9 @@ impl ComposeView {
             which_arrival: None,
             which_exit: None,
             palette: None,
+            palette_arrival: None,
+            palette_exit: None,
+            palette_drawn_opacity: 0.,
             from_picker: None,
             identity_display: identity::Display::default(),
             status: "".into(),
@@ -1381,6 +1388,8 @@ impl ComposeView {
         self.motion = next;
         if !next.enabled() {
             self.quote_reveal = None;
+            self.palette_arrival = None;
+            self.palette_exit = None;
         }
         true
     }
@@ -1697,6 +1706,9 @@ impl ComposeView {
         self.send_check = None;
         self.send_panel = SendPanel::Summary;
         self.palette = None;
+        self.palette_arrival = None;
+        self.palette_exit = None;
+        self.palette_drawn_opacity = 0.;
         self.from_picker = None;
         self.identity_display = identity::Display::default();
         self.leader = None;
@@ -2296,7 +2308,7 @@ impl ComposeView {
             if self.palette.is_some() {
                 self.palette_key(key, crate::view::key_from(&event.keystroke), typed, cx);
             } else if key == ":" || palette_shortcut {
-                self.palette = Some(String::new());
+                self.open_palette();
             } else if self.leader.is_some() {
                 self.leader_key(key, cx);
             } else if leader && lock == SendLock::MaybeSent {
@@ -2356,7 +2368,7 @@ impl ComposeView {
             if key == "f" && event.keystroke.modifiers.control {
                 self.open_identity_picker();
             } else if palette_shortcut {
-                self.palette = Some(String::new());
+                self.open_palette();
             } else if let Some(paste) = Paste::from_key(key, &event.keystroke.modifiers) {
                 self.paste(paste, Put::Caret, cx);
             } else if !self.recipient_key(key, &event.keystroke.modifiers) {
@@ -2381,7 +2393,7 @@ impl ComposeView {
         match (self.editor.mode, paste) {
             (_, Some(paste)) => self.paste(paste, Put::Caret, cx),
             (Mode::Insert, None) => self.insert_key(key, typed),
-            (Mode::Normal, None) if palette_shortcut => self.palette = Some(String::new()),
+            (Mode::Normal, None) if palette_shortcut => self.open_palette(),
             (Mode::Normal, None)
                 if self.quote_capped
                     && !self.preview
@@ -2412,6 +2424,9 @@ impl ComposeView {
         let Some(query) = self.palette.as_mut() else {
             return;
         };
+        if !matches!(key, "escape" | "enter") {
+            self.palette_arrival = None;
+        }
         // As in the inbox's palette: Control alone, no Alt or Super.
         match id {
             Some(crate::keymap::KeyId::Ctrl('u')) => return query.clear(),
@@ -2423,10 +2438,10 @@ impl ComposeView {
             _ => {}
         }
         match key {
-            "escape" => self.palette = None,
+            "escape" => self.close_palette(),
             "enter" => {
                 let query = query.clone();
-                self.palette = None;
+                self.close_palette();
                 self.run_palette(&query, cx);
             }
             "backspace" => {
@@ -2438,6 +2453,50 @@ impl ComposeView {
                 }
             }
         }
+    }
+
+    fn open_palette(&mut self) {
+        self.palette = Some(String::new());
+        self.palette_arrival = OpacityFade::start(
+            self.motion,
+            self.palette_drawn_opacity,
+            motion::FADE,
+            Instant::now(),
+        );
+        self.palette_exit = None;
+    }
+
+    fn close_palette(&mut self) {
+        let query = self.palette.take();
+        self.palette_exit = query.zip(OpacityFade::start(
+            self.motion,
+            self.palette_drawn_opacity,
+            motion::FADE,
+            Instant::now(),
+        ));
+    }
+
+    fn palette_opacity(&mut self, window: &Window) -> Option<f32> {
+        let now = Instant::now();
+        let opacity = if self.palette.is_some() {
+            Some(self.palette_arrival.map_or(1., |fade| {
+                if fade.running(now) {
+                    window.request_animation_frame();
+                }
+                fade.arriving(now)
+            }))
+        } else {
+            self.palette_exit = self
+                .palette_exit
+                .take()
+                .filter(|(_, fade)| fade.running(now));
+            self.palette_exit.as_ref().map(|(_, fade)| {
+                window.request_animation_frame();
+                fade.leaving(now)
+            })
+        };
+        self.palette_drawn_opacity = opacity.unwrap_or(0.);
+        opacity
     }
 
     fn run_palette(&mut self, query: &str, cx: &mut Context<Self>) {
@@ -3140,7 +3199,7 @@ impl ComposeView {
         let requested_count = std::mem::take(&mut self.editor.count);
         let count = requested_count.max(1);
         match key {
-            ":" => self.palette = Some(String::new()),
+            ":" => self.open_palette(),
             "i" => {
                 self.editor.mode = Mode::Insert;
                 self.status = "insert".into();
@@ -3275,6 +3334,7 @@ impl Render for ComposeView {
             self.refresh_send_availability(cx);
         }
         let which = self.which_frame(window);
+        let palette_opacity = self.palette_opacity(window);
         window.focus(&self.focus);
         let motion = self.motion;
         let display = &mut self.identity_display;
@@ -3497,22 +3557,70 @@ impl Render for ComposeView {
             can_pick_from,
         );
         let from_picker = self.identity_picker_view(recipient_theme, &ui_family, window, cx);
-        let from_backdrop = self
+        let from_active = self
             .from_picker
             .as_ref()
-            .filter(|picker| picker.active())
-            .map(|_| {
-                div().absolute().inset_0().occlude().on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.close_identity_picker();
-                        cx.notify();
-                    }),
-                )
+            .is_some_and(identity::Picker::active);
+        let palette = palette_opacity.and_then(|opacity| {
+            let query = self
+                .palette
+                .as_deref()
+                .or_else(|| self.palette_exit.as_ref().map(|(query, _)| query.as_str()))?;
+            let panel = palette_view(
+                query,
+                palette_help,
+                matches!(lock, None | Some(SendLock::MaybeSent)),
+                can_pick_from,
+                colors,
+            )
+            .when(self.recipients.has_matches(), |panel| {
+                panel.child(div().text_sm().child("Complete recipient"))
             });
+            Some(
+                deferred(elevation::panel(panel, recipient_theme).opacity(opacity))
+                    .with_priority(3),
+            )
+        });
+        // Draw one backdrop during handoffs even when the outgoing panel
+        // is still fading. The incoming panel paints above the outgoing one.
+        let picker_opacity = from_picker.as_ref().map(|(_, opacity)| *opacity);
+        let modal_opacity = picker_opacity.unwrap_or(0.) + palette_opacity.unwrap_or(0.);
+        let unlocking = self.send_panel == SendPanel::ConfirmUnlock;
+        // Preview and Unlock already cover the editor with their backdrop.
+        let modal_backdrop = (modal_opacity > 0. && !self.preview && !unlocking).then(|| {
+            deferred(elevation::backdrop(recipient_theme, modal_opacity)).with_priority(2)
+        });
+        let from_backdrop = from_active.then(|| {
+            div().absolute().inset_0().occlude().on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_identity_picker();
+                    cx.notify();
+                }),
+            )
+        });
         let feedback = feedback.map(|feedback| {
             send_feedback_view(feedback, self.send_panel, &self.send_detail_scroll, colors)
+                .shadow(vec![elevation::shadow(recipient_theme, 1.)])
         });
+        let unlock_backdrop = unlocking.then(|| elevation::backdrop(recipient_theme, 1.));
+        let preview = self
+            .preview
+            .then(|| preview_panel(&snap, colors, self.ui_px, recipient_theme));
+        let preview_backdrop =
+            (self.preview && !unlocking).then(|| elevation::backdrop(recipient_theme, 1.));
+        let which = which.map(|(group, opacity)| {
+            let panel = which_key(
+                colors,
+                window.viewport_size().width,
+                self.preview,
+                group,
+                &self.keymap,
+            );
+            deferred(elevation::panel(panel, recipient_theme).opacity(opacity)).with_priority(1)
+        });
+        let notice_shadow =
+            notice_opacity.map(|opacity| elevation::shadow(recipient_theme, opacity));
         let body = self.body_view(&snap, colors, &ui_family, cx);
         let frame = self
             .matches_send_snapshot(&snap)
@@ -3621,26 +3729,14 @@ impl Render for ComposeView {
                         self.quote_view(&snap, colors, window, now, cx)
                             .map(|quote| quote.flex_shrink_0()),
                     )
-                    .children(
-                        self.preview
-                            .then(|| preview_panel(&snap, colors, self.ui_px)),
-                    )
-                    .children(from_picker.map(deferred))
-                    .children(which.map(|(group, opacity)| {
-                        deferred(
-                            which_key(
-                                colors,
-                                window.viewport_size().width,
-                                self.preview,
-                                group,
-                                &self.keymap,
-                            )
-                            .opacity(opacity),
-                        )
-                        .with_priority(1)
-                    })),
+                    .children(preview)
+                    .children(from_picker.map(|(panel, _)| {
+                        deferred(panel).with_priority(if from_active { 4 } else { 3 })
+                    }))
+                    .children(which),
             )
             .child(attachment_row(&snap, colors, wide).flex_shrink_0())
+            .children(unlock_backdrop)
             .children(feedback)
             .children(show_status.then(|| {
                 status_bar(
@@ -3667,22 +3763,13 @@ impl Render for ComposeView {
                     },
                 )
                 .flex_shrink_0()
+                .when_some(notice_shadow, |bar, shadow| bar.shadow(vec![shadow]))
                 .when_some(mono, |bar, family| bar.font_family(family))
             }))
-            .children(self.palette.as_ref().map(|query| {
-                palette_view(
-                    query,
-                    palette_help,
-                    matches!(lock, None | Some(SendLock::MaybeSent)),
-                    can_pick_from,
-                    colors,
-                )
-                .when(self.recipients.has_matches(), |panel| {
-                    panel.child(div().text_sm().child("Complete recipient"))
-                })
-            }))
-            .children(self.preview.then(|| preview_scrim(colors)))
+            .children(preview_backdrop)
             .children(from_backdrop)
+            .children(modal_backdrop)
+            .children(palette)
             .when_some(self.frames.clone(), |root, frames| {
                 frames.borrow_mut().built(std::time::Instant::now());
                 let prepaint = frames.clone();
@@ -8746,7 +8833,6 @@ fn which_key(
         .bg(rgb(colors.panel))
         .border_1()
         .border_color(rgb(colors.selection))
-        .rounded_md()
         .p_3()
         .text_sm()
         .child(
@@ -8841,23 +8927,16 @@ fn palette_view(
         )
 }
 
-/// A scrim of page colour over the whole window, so the draft behind the
-/// HTML preview recedes. The panel itself paints above it.
-fn preview_scrim(colors: Palette) -> gpui::Div {
-    div()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left_0()
-        .right_0()
-        .bg(rgba((colors.bg << 8) | SCRIM_ALPHA))
-}
-
 /// The HTML preview before send. It covers the fields and the body, from
 /// under the header to the Attachments divider, inset 12px on every side.
 /// Deferred,
 /// so it paints over the scrim that dims the rest of the window.
-fn preview_panel(snap: &Snapshot, colors: Palette, text_px: f32) -> impl IntoElement {
+fn preview_panel(
+    snap: &Snapshot,
+    colors: Palette,
+    text_px: f32,
+    theme: &crate::theme::Theme,
+) -> gpui::Deferred {
     let doc = markdown_to_doc(&snap.body);
     deferred(
         div()
@@ -8871,6 +8950,8 @@ fn preview_panel(snap: &Snapshot, colors: Palette, text_px: f32) -> impl IntoEle
                     .size_full()
                     .border_1()
                     .border_color(rgb(colors.accent))
+                    .bg(rgb(colors.bg))
+                    .map(|panel| elevation::panel(panel, theme))
                     .p_4()
                     .overflow_y_scroll()
                     // 4px over the line leading: an 8px gap to the first line.
@@ -8892,9 +8973,6 @@ fn preview_panel(snap: &Snapshot, colors: Palette, text_px: f32) -> impl IntoEle
 }
 
 const PREVIEW_INSET: f32 = 12.;
-
-/// How much of the page colour the scrim behind an overlay lays down.
-const SCRIM_ALPHA: u32 = 0x99;
 
 fn join_addrs(addresses: &[fell_core::compose::AddressView]) -> String {
     addresses

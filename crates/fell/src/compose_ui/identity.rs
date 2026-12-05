@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use fell_core::{Identity, compose::DraftSession};
@@ -429,7 +430,8 @@ pub(super) struct Picker {
     query: String,
     selected: usize,
     scroll: ScrollHandle,
-    transition: Option<motion::Transition>,
+    transition: Option<motion::OpacityFade>,
+    drawn_opacity: Cell<f32>,
     closing: bool,
 }
 
@@ -502,6 +504,10 @@ impl ComposeView {
         let scroll = ScrollHandle::new();
         scroll.scroll_to_item(selected);
         self.dismiss_recipient_menu();
+        let opacity = self
+            .from_picker
+            .as_ref()
+            .map_or(0., |picker| picker.drawn_opacity.get());
         self.from_picker = Some(Picker {
             choices,
             current,
@@ -509,15 +515,26 @@ impl ComposeView {
             selected,
             scroll,
             query: String::new(),
-            transition: self.motion.start(motion::FADE, Instant::now()),
+            transition: motion::OpacityFade::start(
+                self.motion,
+                opacity,
+                motion::FADE,
+                Instant::now(),
+            ),
+            drawn_opacity: Cell::new(opacity),
             closing: false,
         });
     }
 
     pub(super) fn close_identity_picker(&mut self) {
-        if let Some(picker) = self.from_picker.as_mut() {
+        if let Some(picker) = self.from_picker.as_mut().filter(|picker| picker.active()) {
             picker.closing = true;
-            picker.transition = self.motion.start(motion::FADE, Instant::now());
+            picker.transition = motion::OpacityFade::start(
+                self.motion,
+                picker.drawn_opacity.get(),
+                motion::FADE,
+                Instant::now(),
+            );
         }
     }
 
@@ -594,15 +611,16 @@ impl ComposeView {
         family: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
+    ) -> Option<(gpui::Div, f32)> {
         let picker = self.from_picker.as_ref()?;
         let now = Instant::now();
         let transition = picker.transition.filter(|_| self.motion.enabled());
         let progress = if picker.active() {
-            motion::progress(transition.as_ref(), now)
+            transition.map_or(1., |fade| fade.arriving(now))
         } else {
-            transition.as_ref()?.remaining(now)
+            transition.map_or(0., |fade| fade.leaving(now))
         };
+        picker.drawn_opacity.set(progress);
         if picker.closing && progress <= 0. {
             return None;
         }
@@ -628,8 +646,7 @@ impl ComposeView {
                 .bg(rgb(theme.surface))
                 .border(px(PICKER_BORDER))
                 .border_color(rgb(theme.border))
-                .rounded_md()
-                .shadow_lg()
+                .map(|card| crate::elevation::panel(card, theme))
                 .overflow_hidden()
                 .when(picker.active(), |card| {
                     card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -738,7 +755,7 @@ impl ComposeView {
                                 })
                         })),
                 );
-        Some(
+        Some((
             div()
                 .absolute()
                 .inset_0()
@@ -756,7 +773,8 @@ impl ComposeView {
                         .max_h(px(348.))
                         .child(card),
                 ),
-        )
+            progress,
+        ))
     }
 }
 

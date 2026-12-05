@@ -21,6 +21,11 @@ Decided with Jon on 2026-11-16. This is the bar the UX judges score against (eve
 - Show a key only where it is the answer to a question the user has right now and they could not guess it: a fix for an error, a pending agent suggestion, a destructive confirm. Discovery lives in which-key and the `:` palette.
 - One message at a time in the status bar. A replacement notice starts fading in after the old notice fades out. Notices also fade out on their own.
 
+## Overlays
+
+- The command palette, settings, help, and modal pickers sit above the rest of the window with a soft shadow and a backdrop tinted with the theme background. The backdrop follows the panel's fade. Closing during entry or reopening during exit continues from the opacity already on screen. In the inbox, a left click outside the panel closes it.
+- Which-key, completion menus, and status notices cast a shadow while leaving the content behind them undimmed. A permanent-delete confirmation keeps its place in the status bar and dims the mail behind it as the question fades.
+
 ## Layout: two panes
 - Left: the thread list for the current folder (or search results).
 - Right: the open conversation.
