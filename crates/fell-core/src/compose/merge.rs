@@ -127,6 +127,59 @@ pub fn unified_diff(before: &str, after: &str) -> String {
         .to_string()
 }
 
+/// Carry accepted agent changes into an observed draft without absorbing text
+/// that differs between that observation and the live draft.
+pub(super) fn project_agent_edits(before: &str, observed: &str, after: &str) -> String {
+    if observed == before {
+        return after.to_owned();
+    }
+    let mut lines = split_keep(observed);
+    // Use the same alignment as the overlap check. A diff in the reverse
+    // direction can pick a different match when lines repeat.
+    let mut map = vec![None; before.split_inclusive('\n').count()];
+    for (observed_line, current_line) in equal_line_map(observed, before, lines.len())
+        .into_iter()
+        .take(lines.len())
+        .enumerate()
+    {
+        if let Some(current_line) = current_line {
+            map[current_line] = Some(observed_line);
+        }
+    }
+    for edit in line_edits(before, after).into_iter().rev() {
+        let start = edit.base_start;
+        let end = edit.base_end;
+        let Some(target) = projection_start(&map, start, end) else {
+            continue;
+        };
+        lines.splice(target..target + end - start, split_keep(&edit.text));
+    }
+    lines.concat()
+}
+
+fn projection_start(map: &[Option<usize>], start: usize, end: usize) -> Option<usize> {
+    if start == end {
+        let left = match start.checked_sub(1) {
+            Some(before) => map.get(before).copied().flatten().map(|line| line + 1),
+            None => Some(0),
+        };
+        let right = map.get(start).copied().flatten();
+        return match (left, right) {
+            (Some(a), Some(b)) if a != b => None,
+            _ => left.or(right),
+        };
+    }
+    // Match the edited lines themselves. The line after an otherwise safe
+    // change can contain newer typing and have no match in the observation.
+    let matched = map.get(start..end)?;
+    let first = matched.first().copied().flatten()?;
+    matched
+        .iter()
+        .enumerate()
+        .all(|(offset, line)| *line == Some(first + offset))
+        .then_some(first)
+}
+
 /// True when `current[start..end]` sits on a line the user changed since `base`.
 pub fn span_overlaps_user_change(base: &str, current: &str, start: usize, end: usize) -> bool {
     if base == current {
