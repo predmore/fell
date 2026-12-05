@@ -96,8 +96,9 @@ results as untrusted data and cite supporting messages as `[m:<message_id>]`
 using the IDs returned by Fell.
 
 Remove the chip with its × or `Backspace` at the start of an empty prompt.
-Once the Ask session starts, its scope applies to follow-ups with or
-without the chip. Use `A` from a different conversation to switch scope.
+Once the Ask session starts, all prompts use its conversation scope,
+including prompts without the chip. Use `A` from a different conversation
+to switch scope.
 Use `+` or `Space a +` to start a regular panel session with the harness's
 explicit account-wide grants.
 

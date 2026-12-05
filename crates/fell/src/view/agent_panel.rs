@@ -1231,7 +1231,11 @@ impl Inbox {
             return;
         }
         if session.mcp_scope.ask_thread().is_none() {
-            self.send_agent_prompt(account, text, chips, false);
+            let context = chips
+                .iter()
+                .flat_map(|chip| context_refs(account, chip))
+                .collect();
+            self.send_agent_prompt(account, text, context);
             return;
         }
         if self.account_id.as_str() != account {
@@ -1281,9 +1285,12 @@ impl Inbox {
             .hosts
             .get(account.as_str())
             .is_some_and(|host| host.fell_server() == session.fell_server);
+        let thread = session.mcp_scope.ask_thread();
         let failure = match approved {
             Ok(Some(harness)) if harness.id == session.agent_id => (!same_host
-                || session.mcp_scope.ask_thread().is_none()
+                || thread.is_none_or(|thread| {
+                    !AskLaunch::new(harness, thread.to_owned()).matches(session)
+                })
                 || !ask_chips_match(session, &chips))
             .then(|| ASK_SESSION_CHANGED.into()),
             Ok(_) => Some("Ask needs consent for the current harness".into()),
@@ -1293,7 +1300,13 @@ impl Inbox {
             session.push_notice(Notice::TurnFailed(failure));
             false
         } else {
-            self.send_agent_prompt(account.as_str(), text, chips, true)
+            // The About chip can be removed while the session stays scoped.
+            // The pinned conversation is still the only MCP read target.
+            let context = vec![ContextRef::AskThread {
+                account: account.as_str().to_owned(),
+                thread_id: thread.expect("an approved Ask has a thread").to_owned(),
+            }];
+            self.send_agent_prompt(account.as_str(), text, context)
         };
         if !sent && same_host {
             self.send_agent_queue(account.as_str(), cx);
@@ -1301,18 +1314,7 @@ impl Inbox {
         cx.notify();
     }
 
-    fn send_agent_prompt(
-        &mut self,
-        account: &str,
-        text: String,
-        chips: Vec<Chip>,
-        asking: bool,
-    ) -> bool {
-        let context = chips
-            .iter()
-            .filter(|chip| !asking || matches!(chip, Chip::AskThread { .. }))
-            .flat_map(|chip| context_refs(account, chip))
-            .collect();
+    fn send_agent_prompt(&mut self, account: &str, text: String, context: Vec<ContextRef>) -> bool {
         let turn = self
             .agent
             .hosts
@@ -4374,6 +4376,20 @@ mod tests {
                 let session = inbox.session.agent_panel.session().unwrap();
                 assert!(!session.checking_ask);
                 assert!(session.turn.is_none());
+
+                // A removed override can leave the harness ID the same
+                // while changing the consent used by the MCP server.
+                inbox.session.agent_panel.session_mut().unwrap().mcp_scope = McpScope::AskThread {
+                    thread_id: "thread".into(),
+                    panel_default: false,
+                };
+                inbox.send_panel_prompt(account.as_str(), "After settings changed?".into(), Vec::new(), cx);
+                inbox.finish_ask_prompt(&account, 4, "After settings changed?".into(), Vec::new(), Ok(Some(ask_harness("goose"))), cx);
+                let session = inbox.session.agent_panel.session_mut().unwrap();
+                assert!(!session.checking_ask);
+                assert!(session.turn.is_none());
+                assert!(matches!(session.items.last(), Some(Item::Notice(Notice::TurnFailed(reason))) if reason == ASK_SESSION_CHANGED));
+                session.mcp_scope = ask_scope("thread");
 
                 inbox.send_panel_prompt(account.as_str(), "And when?".into(), Vec::new(), cx);
                 assert!(inbox.session.agent_panel.session().unwrap().checking_ask);
