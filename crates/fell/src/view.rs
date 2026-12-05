@@ -6568,9 +6568,7 @@ impl Inbox {
     /// The wheel can move the viewport without moving the message cursor.
     /// Keys that act on the visible message resolve their target here.
     fn message_cursor_for_key(&self, key: KeyId) -> usize {
-        let cursor = self.session.message_cursor;
-        if self.session.messages.is_empty()
-            || key == self.session.keymap.leader
+        if key == self.session.keymap.leader
             || !should_follow_visible(
                 &self.session.overlay,
                 self.session.chord.is_empty(),
@@ -6578,10 +6576,22 @@ impl Inbox {
                 key,
             )
         {
+            return self.session.message_cursor;
+        }
+        self.reader_command_cursor()
+    }
+
+    /// The message cue and reader commands share the target of a settled scroll.
+    fn reader_command_cursor(&self) -> usize {
+        let cursor = self.session.message_cursor;
+        if self.session.messages.is_empty()
+            || !self.search_conversation_live()
+            || self.session.focused_attachment().is_some()
+        {
             return cursor;
         }
-        // A key settles an in-flight scroll before it acts. The menu
-        // predicts that same destination while the reader is still moving.
+        // A key settles an in-flight scroll before it acts. The cue
+        // predicts that destination while the reader is still moving.
         let offset = self
             .motion
             .conv_glide
@@ -6597,18 +6607,9 @@ impl Inbox {
         {
             return cursor;
         }
-        self.visible_message_at(offset).unwrap_or(cursor)
-    }
-
-    /// The first visible message is a key target only in the live reader
-    /// while focus is on a message, rather than one of its files.
-    fn visible_message_at(&self, offset: Pixels) -> Option<usize> {
-        if !self.search_conversation_live() || self.session.focused_attachment().is_some() {
-            return None;
-        }
         ScrollAnchor::capture_at(&self.conv_scroll, self.conv_message_start, offset)
             .filter(|anchor| anchor.index < self.session.messages.len())
-            .map(|anchor| anchor.index)
+            .map_or(cursor, |anchor| anchor.index)
     }
 
     /// The conversation viewport is scrolled to its end (or does not scroll).
@@ -7329,11 +7330,6 @@ impl Render for Inbox {
         self.motion.observe_layout(&self.session, panes, now);
         let reflow = self.motion.reading_reflow(now);
         let reading = self.motion.reading_progress(now);
-        // Paging and wheel scrolling retarget reader commands to the first
-        // visible message. Draw the focus cue with that same message.
-        let visible_cursor = (!self.message_selected())
-            .then(|| self.visible_message_at(self.conv_scroll.offset().y))
-            .flatten();
         let reader = ReaderLayout {
             columns: ReaderColumns::new(
                 width,
@@ -7840,7 +7836,7 @@ impl Render for Inbox {
             pin,
             note_details_only,
             note_expanded_in_band: !self.session.agent_notes.collapsed,
-            visible_cursor,
+            mark_cursor: (reader.focus > 0.).then(|| self.reader_command_cursor()),
             return_glide: returning.map(|(_, glide)| glide),
             card_alphas: self.motion.card_alphas(now),
             regroup: self.regroup_motion.as_ref().map(|motion| motion.frame(now)),
@@ -8531,7 +8527,7 @@ struct ConvFrame {
     pin: Option<agent_notes::PinnedFrame>,
     note_details_only: bool,
     note_expanded_in_band: bool,
-    visible_cursor: Option<usize>,
+    mark_cursor: Option<usize>,
     return_glide: Option<LandingGlide>,
     syncing: bool,
     missing_fade: Option<f32>,
@@ -13033,7 +13029,7 @@ fn conversation(
         },
     );
     let mark_cursor = if leaving.is_none() {
-        frame.visible_cursor.unwrap_or(message_cursor)
+        frame.mark_cursor.unwrap_or(message_cursor)
     } else {
         message_cursor
     };
@@ -20727,6 +20723,74 @@ mod tests {
             })
             .unwrap();
         (app, inbox)
+    }
+
+    #[test]
+    fn reader_focus_cue_and_reply_follow_the_glide_destination() {
+        use gpui::{AnyWindowHandle, Context, Render, ScrollHandle, Window, point, prelude::*, px};
+
+        struct Cards(ScrollHandle);
+        impl Render for Cards {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("reader-focus-glide-test")
+                    .size(px(100.))
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.0)
+                    .children((0..3).map(|_| div().flex_none().h(px(100.))))
+            }
+        }
+
+        let (mut app, reader) = pending_inbox();
+        let scroll = ScrollHandle::new();
+        let cards: AnyWindowHandle = app.add_window(|_, _| Cards(scroll.clone())).into();
+        cards
+            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        reader
+            .update(&mut app, |inbox, _, _| {
+                let message = inbox.session.messages[0].clone();
+                inbox.session.set_messages(
+                    (0..3)
+                        .map(|index| {
+                            let mut message = message.clone();
+                            message.id = index.to_string();
+                            message
+                        })
+                        .collect(),
+                );
+                inbox.session.pane = Pane::Conversation;
+                inbox.session.message_cursor = 0;
+                inbox.conv_scroll = scroll;
+                inbox.conv_message_start = 0;
+                let reply = KeyId::Char('r');
+                for selected in [false, true] {
+                    inbox.reveal = super::Reveal::Reading { selected };
+                    inbox.conv_scroll.set_offset(point(px(0.), px(0.)));
+                    assert_eq!(inbox.reader_command_cursor(), 0);
+
+                    inbox.motion.conv_glide = motion::Glide::start(
+                        &inbox.motion.motion,
+                        0.,
+                        -200.,
+                        0.,
+                        motion::SLIDE,
+                        inbox.motion.clock.now(),
+                    );
+                    assert!(inbox.motion.conv_glide.is_some());
+                    assert_eq!(inbox.conv_scroll.offset().y, px(0.));
+                    let marked = inbox.reader_command_cursor();
+                    assert_eq!(marked, 2);
+                    assert_eq!(inbox.message_cursor_for_key(reply), marked);
+
+                    inbox.settle_motion();
+                    assert!(inbox.motion.conv_glide.is_none());
+                    assert_eq!(inbox.message_cursor_for_key(reply), marked);
+                }
+            })
+            .unwrap();
     }
 
     #[test]
