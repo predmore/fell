@@ -14,5 +14,6 @@ Fell demo on the private Sway display. The desktop window pairs show the same co
 - [Agent focused](agent-focused.png) and [reader focused beside the agent panel](agent-inactive.png)
 - [Search field focused](search-editing.png) and [search results focused](search-results.png)
 - [Web reader focused](web-reader.png) and [scrolled beyond its sender header](web-reader-scrolled.png)
+- [Reader after `Ctrl-w l`](ctrl-w-reader.png), [list after `Ctrl-w p`](ctrl-w-previous.png), and [Enter and Esc with reduced motion](reduce-motion.mp4)
 - [Divider after dragging](drag-divider.png)
 - [Before the change](../before/)
