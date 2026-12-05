@@ -43,7 +43,7 @@ pub(super) struct SearchView {
     rows_previews: u64,
     rows_were_current: bool,
     arrival: Option<motion::Transition>,
-    pub(super) image_key_fade: Option<motion::Transition>,
+    pub(super) reader_action_fade: Option<motion::Transition>,
     settling_reply: Option<SearchReply>,
     pub(super) refresh_open_after_reply: bool,
     quiet_preview: Option<u64>,
@@ -114,7 +114,6 @@ impl CachedPreview {
             preview_current: true,
             match_line: inbox.search_view.match_frame.clone(),
             web: inbox.search_view.preview_html.clone(),
-            reply_bar: inbox.reply_bar_frame(false),
             ..ConvFrame::default()
         }
     }
@@ -161,7 +160,9 @@ impl SearchView {
         self.arrival
             .as_ref()
             .is_some_and(|arrival| arrival.running(now))
-            || self.image_key_fade.is_some_and(|fade| fade.running(now))
+            || self
+                .reader_action_fade
+                .is_some_and(|fade| fade.running(now))
     }
 
     pub(super) fn defer_folder_read(&mut self, intent: ReadIntent) {
@@ -2536,7 +2537,9 @@ mod tests {
                     .is_some()
             );
 
-            let frame = CachedPreview::frame(inbox).match_line;
+            let frame = CachedPreview::frame(inbox);
+            assert!(frame.reply_bar.is_none());
+            let frame = frame.match_line;
             assert_eq!(
                 frame.current.map(|line| (line.position, line.total)),
                 Some((1, Some(1)))
