@@ -7497,7 +7497,7 @@ fn render_structured_quote(
     let column = BlockColumn::reading(
         (width, 0.0),
         (measure, 0.0, measure),
-        (width, 0.0),
+        0.0,
         (width, width),
         colors.bg,
     );

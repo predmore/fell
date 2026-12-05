@@ -288,6 +288,7 @@ pub struct InboxMotion {
     pub list_glide: Option<Glide>,
     /// The conversation gliding to a page or a message.
     pub conv_glide: Option<Glide>,
+    subject_rule: (bool, Option<(f32, Transition)>),
     last_worker_outage: Option<Worker>,
     sync_in: Option<Transition>,
     /// Sync and notices share a cell in a narrow status bar.
@@ -454,6 +455,7 @@ impl InboxMotion {
             list: None,
             list_glide: None,
             conv_glide: None,
+            subject_rule: (false, None),
             last_worker_outage: None,
             sync_in: None,
             narrow_status: false,
@@ -796,6 +798,29 @@ impl InboxMotion {
         self.reading_slide.is_some() || self.reading_reflow.is_some()
     }
 
+    pub fn subject_rule(&mut self, scrolled: bool, now: Instant) -> (f32, bool) {
+        let (shown, fade) = &mut self.subject_rule;
+        let opacity = |shown, fade: Option<(f32, Transition)>| {
+            let target = f32::from(shown);
+            fade.map_or(target, |(from, fade)| {
+                motion::lerp(from, target, fade.progress(now))
+            })
+        };
+        if !self.motion.enabled() {
+            *fade = None;
+            *shown = scrolled;
+        } else if scrolled != *shown {
+            let from = opacity(*shown, *fade);
+            *fade = self
+                .motion
+                .start(motion::FADE, now)
+                .map(|fade| (from, fade));
+            *shown = scrolled;
+        }
+        *fade = fade.take().filter(|(_, fade)| fade.running(now));
+        (opacity(*shown, *fade), fade.is_some())
+    }
+
     pub fn reading_reflow(&self, now: Instant) -> Option<motion::ReadingReflow> {
         let (from, fade) = self.reading_reflow?;
         if !fade.running(now) {
@@ -843,6 +868,7 @@ impl InboxMotion {
         fade: Duration,
     ) {
         session.set_messages(messages);
+        self.subject_rule = (false, None);
         self.arrival = None;
         self.arrival_pending = Some(fade);
         self.arrival_held = false;
@@ -1953,6 +1979,32 @@ mod tests {
         let mut reduced = InboxMotion::new(Motion::new(false));
         reduced.fade_label_marks(now);
         assert_eq!(reduced.label_marks(now), 1.0);
+    }
+
+    #[test]
+    fn the_subject_rule_fades_and_continues_from_its_current_opacity() {
+        let now = Instant::now();
+        let mut state = InboxMotion::new(Motion::new(true));
+        assert_eq!(state.subject_rule(false, now), (0., false));
+        assert_eq!(state.subject_rule(true, now), (0., true));
+        let halfway = now + motion::FADE / 2;
+        let (alpha, _) = state.subject_rule(true, halfway);
+        assert!((0. ..1.).contains(&alpha));
+        assert_eq!(state.subject_rule(false, halfway), (alpha, true));
+        assert_eq!(
+            state.subject_rule(false, halfway + motion::FADE),
+            (0., false)
+        );
+
+        let next = halfway + motion::FADE;
+        state.subject_rule(true, next);
+        assert_eq!(state.subject_rule(true, next + motion::FADE), (1., false));
+        state.show_thread(&mut session(), Vec::new(), motion::QUICK);
+        assert_eq!(state.subject_rule(false, next + motion::FADE), (0., false));
+
+        let mut reduced = InboxMotion::new(Motion::new(false));
+        assert_eq!(reduced.subject_rule(true, now), (1., false));
+        assert_eq!(reduced.subject_rule(false, now), (0., false));
     }
 
     #[test]

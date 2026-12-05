@@ -3041,7 +3041,7 @@ fn render_item(
             let column = crate::render::BlockColumn::reading(
                 (measure, 0.0),
                 (measure, 0.0, measure),
-                (measure, 0.0),
+                0.0,
                 (measure, measure),
                 theme.background,
             );

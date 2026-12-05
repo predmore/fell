@@ -25,6 +25,17 @@ use crate::render::webview::{self, RenderError, Snapshot, WebOutput, WebRequest}
 use crate::scroll_anchor::ScrollAnchor;
 use crate::settings::ReadingDefaults;
 
+pub(super) fn paper_width(body: &HtmlBody, frame: f32, ui_px: f32, wide: bool) -> f32 {
+    if wide {
+        return frame;
+    }
+    let width = body
+        .web
+        .paper_width(frame, ui_px, body.suggested == RenderMode::Web)
+        .unwrap_or_else(|| crate::render::reading_measure(ui_px));
+    width.min(frame).max(1.)
+}
+
 mod image_downloads;
 mod native_images;
 
@@ -42,7 +53,7 @@ const RETRY_MINIMUM: Duration = Duration::from_millis(300);
 const MEASURED_HEIGHTS: usize = 4 * CACHE_SIZE;
 const PROMPT_HEIGHT: f32 = 30.;
 const PROMPT_GAP: f32 = 8.;
-const COMPACT_PROMPT_WIDTH: f32 = 420.;
+pub(super) const COMPACT_PROMPT_WIDTH: f32 = 420.;
 const COMPACT_FAILURE_WIDTH: f32 = 480.;
 const CONTINUATION_BATCH: usize = 12;
 const MAX_PREFETCH_BLOCKS: usize = 512;
@@ -1093,7 +1104,7 @@ pub(super) struct Frame {
     pub(super) pan_focused: bool,
     panning: bool,
     offer_wide: bool,
-    selected_wide: bool,
+    pub(super) selected_wide: bool,
     pub outgoing: Option<Body>,
     pub body_alpha: [f32; 2],
     pub height_progress: f32,
@@ -1471,11 +1482,12 @@ impl Reader {
         let scheme = if theme.is_light() { "light" } else { "dark" };
         let (scheme, background) = body.web.appearance(scheme, theme.surface);
         let background = body.web.has_author_colors().then_some(background);
+        let wide = self.showing_wide(&message.id, body);
         Key {
             id: message.id.clone(),
             sender,
             mail: body.web.clone(),
-            width,
+            width: paper_width(body, width as f32, theme.ui_px, wide).round() as i32,
             scheme,
             background,
             text: (!body.web.has_author_colors()).then(|| WebTextStyle {
@@ -1492,7 +1504,7 @@ impl Reader {
             }),
             images,
             output: WebOutput {
-                wide: self.showing_wide(&message.id, body),
+                wide,
                 scale: self.device_scale.max(1.),
             },
             folds_open: background.is_none() && folds_open && body.folded.has_folds(),
@@ -2259,7 +2271,7 @@ impl Reader {
                 } else {
                     Some(
                         key.mail
-                            .snapshot_height(width as f32, key.text.as_ref())
+                            .snapshot_height(key.width as f32, key.text.as_ref())
                             .map(|height| {
                                 if height >= webview::SNAPSHOT_HEIGHT_LIMIT as f32 {
                                     height + crate::render::CLIP_NOTICE_HEIGHT
@@ -2588,6 +2600,7 @@ impl Reader {
             }
             let mut frame = shown.frame(now);
             if let Body::Web(picture) = &frame.body {
+                let paper = paper_width(body, card_width, theme.ui_px, picture.wide);
                 if key.mail.has_remote_images() {
                     let position = shown.web_position.get_or_insert_with(Default::default);
                     frame.web_probes = Some(
@@ -2598,13 +2611,13 @@ impl Reader {
                                     Body::Web(picture) => Some(picture),
                                     _ => None,
                                 }),
-                                card_width,
+                                paper,
                                 image_replacement,
                                 frame.height_progress,
                             )
                             .with_reader_line(key.text.as_ref().map(|text| {
                                 px(fell_render::reader_line_height(text.size)
-                                    * picture.display_width(card_width)
+                                    * picture.display_width(paper)
                                     / picture.css_width)
                             }))
                             .with_revocation(shown.revoke_scroll.clone()),
@@ -3427,6 +3440,16 @@ fn prompt_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fluid_web_mail_keeps_the_reading_measure_even_with_author_colors() {
+        let fluid = crate::mail_body::prepare_html("<p style='color:#333'>Story</p>", &[]);
+        assert!(fluid.web.has_author_colors());
+        assert_eq!(paper_width(&fluid, 765., 15., false), 600.);
+        assert_eq!(paper_width(&fluid, 1080., 15., false), 600.);
+        assert_eq!(paper_width(&fluid, 450., 15., false), 450.);
+        assert_eq!(paper_width(&fluid, 1080., 15., true), 1080.);
+    }
 
     fn malformed_native_image() -> remote_images::UnavailableImages {
         let download: Arc<remote_images::Download> = Arc::default();
@@ -5022,13 +5045,25 @@ mod tests {
             // Exercise cache identity independently of the animation gate.
             let mut web = HashMap::from([("newer".into(), opening)]);
             let (opening_revision, _) = inbox
-                .search_preview_for((true, true), false, "Subject", &web)
+                .search_preview_for(
+                    (true, true),
+                    false,
+                    "Subject",
+                    (super::super::ReaderColumns::split(800., 15.), 0.),
+                    &web,
+                )
                 .unwrap();
 
             shown.finish_body_fade();
             web.insert("newer".into(), shown.frame(now));
             let (settled_revision, _) = inbox
-                .search_preview_for((true, true), false, "Subject", &web)
+                .search_preview_for(
+                    (true, true),
+                    false,
+                    "Subject",
+                    (super::super::ReaderColumns::split(800., 15.), 0.),
+                    &web,
+                )
                 .unwrap();
             assert_ne!(opening_revision, settled_revision);
         });
@@ -5055,12 +5090,24 @@ mod tests {
             assert_eq!(settled.prompt.as_ref().unwrap().height, 1.);
             let mut web = HashMap::from([("newer".into(), opening)]);
             let (opening_revision, _) = inbox
-                .search_preview_for((true, true), false, "Subject", &web)
+                .search_preview_for(
+                    (true, true),
+                    false,
+                    "Subject",
+                    (super::super::ReaderColumns::split(800., 15.), 0.),
+                    &web,
+                )
                 .unwrap();
 
             web.insert("newer".into(), settled);
             let (settled_revision, _) = inbox
-                .search_preview_for((true, true), false, "Subject", &web)
+                .search_preview_for(
+                    (true, true),
+                    false,
+                    "Subject",
+                    (super::super::ReaderColumns::split(800., 15.), 0.),
+                    &web,
+                )
                 .unwrap();
             assert_ne!(opening_revision, settled_revision);
         });
@@ -5120,7 +5167,7 @@ mod tests {
                 .web_mail
                 .key(message, body, &inbox.theme, width, false);
             key.images = images;
-            let mut picture = snapshot_with_size(width as u32, height);
+            let mut picture = snapshot_with_size(key.width as u32, height);
             let y = if images { 100. + line_growth } else { 100. };
             picture.scroll_anchors = Arc::new([webview::WebAnchor {
                 text: true,
@@ -5347,7 +5394,7 @@ mod tests {
                 } else {
                     f32::from(height).ceil() as u32 + 160
                 };
-                let picture = snapshot_with_size(width as u32, picture_height);
+                let picture = snapshot_with_size(key.width as u32, picture_height);
                 let snapshot_id = picture.image.id;
                 inbox.web_mail.cache.push_back(Cached {
                     key,

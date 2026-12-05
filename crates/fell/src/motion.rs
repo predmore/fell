@@ -53,7 +53,7 @@ const READING_HANDOFF: Duration = Duration::from_millis(60);
 const READING_SLIDE: Duration = Duration::from_millis(96);
 const READING_SHRINK: Duration = Duration::from_millis(76);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct ReadingReflow {
     /// Opacity of the split and reading layouts, respectively.
     pub alpha: [f32; 2],

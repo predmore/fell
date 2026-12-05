@@ -336,6 +336,11 @@ impl WebMail {
         self.layout.height(width, Self::image_height_limit(width))
     }
 
+    /// A fixed or max-width paper inside the document's outer wrappers.
+    pub fn paper_width(&self, available: f32, ui_px: f32, inset: bool) -> Option<f32> {
+        self.layout.paper_width(available.max(1.), ui_px, inset)
+    }
+
     /// Returns no web height when the snapshot would clip columns or exceed its width budget.
     pub fn estimated_height_with_style(
         &self,

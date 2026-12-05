@@ -218,6 +218,53 @@ impl Estimate {
         .unwrap_or(MAX_ESTIMATED_HEIGHT)
     }
 
+    pub(super) fn paper_width(&self, width: f32, font_size: f32, inset: bool) -> Option<f32> {
+        let viewport = width.round() as i32;
+        let index = self.layouts.partition_point(|(min, _)| *min <= viewport);
+        let mut layout = self.layouts[index - 1].1.as_ref()?;
+        let style = MeasureStyle {
+            viewport: width,
+            image_limit: f32::INFINITY,
+            font_scale: if self.author_colors {
+                1.
+            } else {
+                font_size / BODY_FONT_SIZE
+            },
+            body_inset: self.native_body_inset && (self.author_colors || inset),
+            native_line_height: None,
+            root_decimal_digits: 0,
+        };
+        let mut available = width;
+        let mut outer = 0.;
+        // Newsletters often use a full-width table and cell to center a narrower
+        // paper. Follow that single wrapper chain to its first bounded box.
+        while let Layout::Flow(flow) = layout {
+            let absolute = |hint| matches!(hint, BoxWidth::Length(Length::Px(_) | Length::Em(_)));
+            let fills = |hint| matches!(hint, BoxWidth::Length(Length::Percent(100.)));
+            let (preferred, _, edges) = flow.horizontal_size(available, style);
+            if flow.width.is_some_and(absolute)
+                || flow.width.is_none_or(fills) && flow.max_width.is_some_and(absolute)
+            {
+                return Some(outer + preferred + edges);
+            }
+            let [child] = flow.children.as_slice() else {
+                break;
+            };
+            if !flow.width.is_none_or(fills) {
+                break;
+            }
+            let spacing = if flow.kind == FlowKind::Table {
+                2. * flow.gap[1].resolve(preferred, flow.border.font_size(style))
+            } else {
+                0.
+            };
+            outer += edges + spacing;
+            available = (preferred - spacing).max(1.);
+            layout = child;
+        }
+        None
+    }
+
     pub(super) fn height_at_size(
         &self,
         width: f32,
@@ -3329,6 +3376,24 @@ fn logical_border_shorthand_resolves_em_on_both_edges() {
     let wide = WebMail::prepare("<div style='width:40em;height:120px'>Story</div>");
     assert!(wide.estimated_height_with_style(440., None).is_some());
     assert_eq!(wide.estimated_height_with_style(440., Some(&style)), None);
+}
+
+#[cfg(test)]
+#[test]
+fn the_newsletter_paper_width_comes_from_its_inner_wrapper() {
+    let mail = WebMail::prepare(concat!(
+        "<body style='margin:0'><table width='100%' cellspacing='0' cellpadding='0'>",
+        "<tr><td align='center' style='padding:0'><table width='560' style='width:100%;max-width:560px'>",
+        "<tr><td>Story</td></tr></table></td></tr></table></body>",
+    ));
+    assert_eq!(mail.paper_width(1080., 15., true), Some(560.));
+    assert_eq!(mail.paper_width(430., 15., true), Some(430.));
+    assert_eq!(
+        WebMail::prepare("<p>Story</p>").paper_width(1080., 15., true),
+        None
+    );
+    let relative = WebMail::prepare("<div style='max-width:25em'>Story</div>");
+    assert_eq!(relative.paper_width(1080., 20., false), Some(500.));
 }
 
 #[cfg(test)]
