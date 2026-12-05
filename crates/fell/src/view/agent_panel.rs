@@ -31,7 +31,6 @@ use crate::agent_panel::{
 use crate::keymap::{self, Action, KeyId};
 use crate::model::agents::Control;
 use crate::motion::{self, Glide, Transition};
-use crate::present::one_line;
 use crate::render::{ReaderSelection, SelectionScope, VisualStart};
 use crate::store_actor::AskHarnessError;
 use crate::theme::Theme;
