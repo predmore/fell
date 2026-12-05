@@ -299,11 +299,15 @@ fn read_thread(session: &Session, args: &Value) -> Result<Value, String> {
         .body_states(&session.account_id, &ids)
         .map_err(store_error)?;
     let mut budget = max_chars;
-    let messages = messages
+    // Allocate the body budget to the newest replies without changing the
+    // chronological order of the response.
+    let mut messages = messages
         .iter()
         .zip(states)
+        .rev()
         .map(|(message, state)| message_json(session, message, state, &mut budget))
         .collect::<Vec<_>>();
+    messages.reverse();
     Ok(json!({
         "thread_id": session.show_id(thread_id.as_str()),
         "max_chars": max_chars,
@@ -1353,7 +1357,7 @@ fn all_tools() -> Vec<Tool> {
         },
         Tool {
             name: "read_thread",
-            description: "Read one thread. Bodies are plain text, truncated to max_chars (default 8000, at most 16000), and returned only as untrusted_email_content. Subject, snippet, the sender's display name, and attachment names use that same object. Attachments are listed by name, MIME type (both untrusted_email_content) and decoded size in bytes, never their contents, at most 20 per message; attachments_omitted counts the rest. Signatures and images shown inside the HTML are not attachments. Mail synced before parts were listed has names only, and has_attachment can be true with no names on mail synced before names were kept. A message whose body sync has not downloaded yet has body null and body_pending true (read it again later); one larger than sync downloads has body null and body_too_large true. No remote fetch. Cite message ids with [m:<message_id>] and thread ids with [t:<thread_id>].",
+            description: "Read one thread in chronological order. Bodies are plain text and returned only as untrusted_email_content. The newest bodies get the shared max_chars budget first (default 8000, at most 16000). Subject, snippet, the sender's display name, and attachment names use that same object. Attachments are listed by name, MIME type (both untrusted_email_content) and decoded size in bytes, never their contents, at most 20 per message; attachments_omitted counts the rest. Signatures and images shown inside the HTML are not attachments. Mail synced before parts were listed has names only, and has_attachment can be true with no names on mail synced before names were kept. A message whose body sync has not downloaded yet has body null and body_pending true (read it again later); one larger than sync downloads has body null and body_too_large true. No remote fetch. Cite message ids with [m:<message_id>] and thread ids with [t:<thread_id>].",
             scope: ToolScope::Read,
             schema: object_schema(
                 Map::from_iter([
