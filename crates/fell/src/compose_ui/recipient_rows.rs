@@ -12,17 +12,8 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{LABEL_PX, Palette};
+use super::{FieldLayout, Palette};
 use crate::motion::{self, Glide, Motion, Transition};
-
-pub(super) const FIELDS_PADDING: f32 = 16.;
-pub(super) const FIELD_GAP: f32 = 12.;
-pub(super) const FIELD_INDENT: f32 = 4.;
-pub(super) const FIELD_RULE: f32 = 2.;
-
-pub(super) fn label_width(window: &Window) -> Pixels {
-    px(LABEL_PX).min(window.viewport_size().width / 4.)
-}
 
 pub(super) fn line_height(ui_px: f32) -> Pixels {
     // Whole pixels keep the overflow marker and the wrapped lines on the same grid.
@@ -54,9 +45,8 @@ impl RowMetrics {
     }
 }
 
-fn content_width(viewport: Pixels) -> Pixels {
-    let chrome = 2. * FIELDS_PADDING + FIELD_RULE + FIELD_INDENT + FIELD_GAP + 4.;
-    (viewport - px(chrome) - px(LABEL_PX).min(viewport / 4.) - CARET_WIDTH).max(px(1.))
+fn content_width(viewport: Pixels, ui_px: f32) -> Pixels {
+    (FieldLayout::new(viewport, ui_px).value_width(viewport) - CARET_WIDTH).max(px(1.))
 }
 
 pub(super) fn matches_saved(line: &str, addresses: &[AddressView]) -> bool {
@@ -177,14 +167,14 @@ enum SpanKind {
     Invalid,
     SelectedInvalid,
     Note { color: u32, slot: usize },
-    Placeholder(u32),
+    Placeholder(f32),
 }
 
 pub(super) struct RecipientLine<'a> {
     pub value: &'a str,
     pub saved: &'a [AddressView],
     pub redirects: &'a HashSet<String>,
-    pub placeholder: (&'a str, u32),
+    pub placeholder_opacity: f32,
     pub selection: Option<Range<usize>>,
     pub show_errors: bool,
 }
@@ -194,7 +184,7 @@ fn display_line(line: RecipientLine<'_>, colors: Palette, wide: bool) -> Display
         value,
         saved,
         redirects,
-        placeholder,
+        placeholder_opacity,
         selection,
         show_errors,
     } = line;
@@ -312,17 +302,16 @@ fn display_line(line: RecipientLine<'_>, colors: Palette, wide: bool) -> Display
         }
     }
     if shown.text.is_empty() {
-        let (words, color) = placeholder;
         if selection.is_some() {
             shown.caret = Some(0);
-            shown.text.push_str("  ");
         }
-        if selection.is_none() || words != "none" {
+        if selection.is_some() || placeholder_opacity > 0. {
+            shown.text.push_str("  ");
             let start = shown.text.len();
-            shown.text.push_str(words);
+            shown.text.push_str("Add recipients");
             shown.spans.push(Span {
                 bytes: start..shown.text.len(),
-                kind: SpanKind::Placeholder(color),
+                kind: SpanKind::Placeholder(placeholder_opacity),
             });
         }
     }
@@ -567,7 +556,9 @@ pub(super) fn value_view(
                 .into();
                 run.font_style = FontStyle::Italic;
             }
-            SpanKind::Placeholder(color) => run.color = rgb(color).into(),
+            SpanKind::Placeholder(opacity) => {
+                run.color = rgb(motion::mix(colors.panel, colors.muted, opacity)).into();
+            }
         }
         runs.push(run.to_run(span.bytes.len()));
         at = span.bytes.end;
@@ -577,7 +568,7 @@ pub(super) fn value_view(
     }
     row.notes = notes;
     let viewport = window.viewport_size();
-    let width = content_width(viewport.width);
+    let width = content_width(viewport.width, ui_px);
     let shape = |text: &str, runs: &[TextRun], wrap| {
         window
             .text_system()
@@ -943,7 +934,7 @@ mod tests {
                         value: &value,
                         saved: &addresses,
                         redirects: &HashSet::new(),
-                        placeholder: ("none", colors.dim),
+                        placeholder_opacity: 0.,
                         selection: None,
                         show_errors: false,
                     },
@@ -965,6 +956,34 @@ mod tests {
     use crate::compose_ui::{ThemeKind, palette};
 
     #[test]
+    fn empty_recipient_rows_only_show_the_prompt_during_focus() {
+        let colors = palette(ThemeKind::Dark);
+        let shown = |selection, opacity| {
+            display_line(
+                RecipientLine {
+                    value: "",
+                    saved: &[],
+                    redirects: &HashSet::new(),
+                    placeholder_opacity: opacity,
+                    selection,
+                    show_errors: false,
+                },
+                colors,
+                false,
+            )
+        };
+        let resting = shown(None, 0.);
+        assert!(resting.text.is_empty() && resting.spans.is_empty());
+        let active = shown(Some(0..0), 1.);
+        assert_eq!(active.caret, Some(0));
+        assert_eq!(active.text.trim(), "Add recipients");
+        let leaving = shown(None, 0.5);
+        assert_eq!(leaving.text, active.text);
+        assert!(leaving.caret.is_none());
+        assert!(matches!(leaving.spans[0].kind, SpanKind::Placeholder(alpha) if alpha == 0.5));
+    }
+
+    #[test]
     fn focusing_leaves_wrap_points_and_notes_in_place() {
         let raw = r#""Vale, Ari" <ari@example.test>, Avery Park <avery@example.test>, r"#;
         let saved = [AddressView {
@@ -974,7 +993,6 @@ mod tests {
         }];
         let colors = palette(ThemeKind::Dark);
         let redirects = HashSet::new();
-        let placeholder = ("none", colors.dim);
         let error = first_invalid(raw).unwrap();
         assert_eq!(&raw[error.clone()], "r");
 
@@ -985,7 +1003,7 @@ mod tests {
                         value: raw,
                         saved: &saved,
                         redirects: &redirects,
-                        placeholder,
+                        placeholder_opacity: 0.,
                         selection,
                         show_errors: true,
                     },
@@ -1060,7 +1078,7 @@ mod tests {
                         value: raw,
                         saved: &[],
                         redirects: &redirects,
-                        placeholder: ("none", colors.dim),
+                        placeholder_opacity: 0.,
                         selection,
                         show_errors: false,
                     },
@@ -1134,7 +1152,7 @@ mod tests {
         app.add_window_view(|window, _| {
             let metrics = RowMetrics::new(15., false);
             let pitch = metrics.line;
-            let width = content_width(px(900.));
+            let width = content_width(px(900.), 15.);
             let style = window.text_style();
             let measure = |text: &str| {
                 let run = style.to_run(text.len());
@@ -1174,7 +1192,7 @@ mod tests {
                             fresh: !comma_wraps,
                         }],
                         redirects: &HashSet::new(),
-                        placeholder: ("none", colors.dim),
+                        placeholder_opacity: 0.,
                         selection: None,
                         show_errors: false,
                     },
@@ -1261,7 +1279,7 @@ mod tests {
                     value,
                     saved: &[],
                     redirects: &redirects,
-                    placeholder: ("none", colors.dim),
+                    placeholder_opacity: 0.,
                     selection,
                     show_errors: true,
                 },
