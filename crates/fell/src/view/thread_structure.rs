@@ -1,9 +1,10 @@
 //! Animate changes to message rows while holding the reader's scroll anchor.
 
-use std::time::Instant;
+use std::{collections::HashMap, rc::Rc, time::Instant};
 
 use gpui::{Pixels, ScrollHandle, px};
 
+use super::web_mail;
 use crate::model::thread_structure::{MessageRow, visible_slot};
 use crate::motion::{self, Motion, Transition};
 use crate::scroll_anchor::ScrollAnchor;
@@ -16,15 +17,19 @@ pub(super) struct FoldMotion {
 
 struct Change {
     rows: Vec<Option<(MessageRow, f32)>>,
+    web: Rc<HashMap<String, web_mail::Frame>>,
     slide: Option<Transition>,
     anchor: Option<ScrollAnchor>,
     starting_y: Pixels,
+    old_cursor: usize,
 }
 
 pub(super) struct FoldFrame {
     pub rows: Vec<Option<(MessageRow, f32)>>,
+    pub web: Rc<HashMap<String, web_mail::Frame>>,
     pub anchor: Option<ScrollAnchor>,
     pub progress: f32,
+    pub old_cursor: usize,
 }
 
 impl FoldMotion {
@@ -34,8 +39,8 @@ impl FoldMotion {
         (old_cursor, cursor): (usize, usize),
         scroll: &ScrollHandle,
         (start, painted_offset): (usize, Pixels),
-        motion: Motion,
-        now: Instant,
+        (motion, now): (Motion, Instant),
+        web: impl FnOnce() -> HashMap<String, web_mail::Frame>,
     ) {
         if rows.len() != self.painted.len() || rows == self.painted && self.change.is_none() {
             return;
@@ -68,6 +73,9 @@ impl FoldMotion {
             });
         let (anchor, starting_y) = match captured {
             Some((mut anchor, index)) => {
+                // A replacement fold row can start well above the old
+                // cursor. Start from its drawn position to avoid moving the
+                // whole viewport before the rows begin to slide.
                 let starting_y = scroll
                     .bounds_for_item(start + index)
                     .map_or(anchor.y, |bounds| {
@@ -83,11 +91,19 @@ impl FoldMotion {
             }
             None => (None, px(0.)),
         };
+        let slide = motion.start(motion::SLIDE, now);
+        let mut held_web = previous.map_or_else(Rc::default, |change| change.web);
+        if slide.is_some() {
+            Rc::make_mut(&mut held_web)
+                .extend(web().into_iter().map(|(id, frame)| (id, frame.retained())));
+        }
         self.change = Some(Change {
             rows: changed,
-            slide: motion.start(motion::SLIDE, now),
+            web: held_web,
+            slide,
             anchor,
             starting_y,
+            old_cursor,
         });
     }
 
@@ -127,8 +143,10 @@ impl FoldMotion {
                 } else {
                     Vec::new()
                 },
+                web: change.web.clone(),
                 anchor,
                 progress,
+                old_cursor: change.old_cursor,
             }
         });
         self.painted.clear();

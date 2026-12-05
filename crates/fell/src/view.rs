@@ -6679,8 +6679,8 @@ impl Inbox {
             (before, self.session.message_cursor),
             &self.conv_scroll,
             (self.conv_message_start, px(from)),
-            self.motion.motion,
-            self.motion.clock.now(),
+            (self.motion.motion, self.motion.clock.now()),
+            || self.web_mail.previous_frames(self.frame_now),
         );
     }
 
@@ -7051,6 +7051,8 @@ impl Inbox {
             .flatten()
             .filter(|item| item.size.height > px(0.))
         else {
+            // A counted jump may have just revealed this slot. Land with
+            // the new layout when the previous frame knew it only as hidden.
             self.scroll_conversation();
             return;
         };
@@ -7854,6 +7856,13 @@ impl Render for Inbox {
             })
             .flatten();
         let fold_anchor = folds.as_ref().and_then(|folds| folds.anchor);
+        let mark_cursor = (reader.focus > 0.).then(|| {
+            if folds.is_some() {
+                self.session.message_cursor
+            } else {
+                self.reader_command_cursor()
+            }
+        });
         let opening_title = self.active_opening_reader();
         // The pane transition already provides the narrow reader's title fade.
         let animate_title = width >= present::NARROW_WIDTH && animate;
@@ -7935,7 +7944,7 @@ impl Render for Inbox {
             pin,
             note_details_only,
             note_expanded_in_band: !self.session.agent_notes.collapsed,
-            mark_cursor: (reader.focus > 0.).then(|| self.reader_command_cursor()),
+            mark_cursor,
             return_glide: returning.map(|(_, glide)| glide),
             card_alphas: self.motion.card_alphas(now),
             regroup: self.regroup_motion.as_ref().map(|motion| motion.frame(now)),
@@ -13530,7 +13539,19 @@ fn conversation(
             ))
         });
         if let Some(message) = shown.get(index) {
-            let cursor = if mark_cursor == index { focus } else { 0. };
+            let cursor = if let Some(fold) =
+                folds.filter(|fold| fold.anchor.is_some() && fold.old_cursor != mark_cursor)
+            {
+                // zM can hide the selected message. Keep its cue on the
+                // departing card while the fold row takes over the cue.
+                if index == fold.old_cursor {
+                    focus * (1. - fold.progress)
+                } else {
+                    f32::from(mark_cursor == index) * focus * fold.progress
+                }
+            } else {
+                f32::from(mark_cursor == index) * focus
+            };
             // Retain link focus when regrouping shifts the card's position.
             let id = ElementId::from((ElementId::from("message"), message.id.clone()));
             let separator = if index == 0 {
@@ -15371,10 +15392,14 @@ fn message_body(
 
 impl ConvFrame {
     fn web_frame(&self, id: &str) -> Option<&web_mail::Frame> {
-        self.leaving
-            .as_ref()
-            .map_or(&self.web, |(reader, _)| &reader.web)
+        if let Some((reader, _)) = &self.leaving {
+            return reader.web.get(id);
+        }
+        // Closing the message drops it from the live renderer immediately.
+        // Its departing card keeps the same body until it has slid closed.
+        self.web
             .get(id)
+            .or_else(|| self.folds.as_ref()?.web.get(id))
     }
 
     fn body_labels(&self, message: &ConvMessage) -> (f32, Option<String>) {
