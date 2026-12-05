@@ -26,7 +26,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// A colour or focus change (a pane's focus edge), or content that
+/// A quick colour change, or content that
 /// arrives in place from [`ARRIVE_FROM`]: another thread's messages,
 /// another folder's rows.
 pub const QUICK: Duration = Duration::from_millis(80);

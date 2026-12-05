@@ -33,6 +33,7 @@ pub struct Theme {
     pub dimmed: u32,
     pub accent: u32,
     pub selection: u32,
+    pub inactive_selection: u32,
     pub on_selection: u32,
     /// Snippet and meta on a selected row. Dimmer than `on_selection`, still AA on `selection`.
     pub on_selection_dim: u32,
@@ -236,6 +237,16 @@ fn map_palette(
     let on_selection_raw = color(raw, &["selection_foreground"]).unwrap_or(foreground);
     let (on_selection, on_selection_dim) = text_pair(on_selection_raw, on_selection_raw, selection);
     let accent = ensure_all(accent_raw, &[background, surface], TEXT_CONTRAST);
+    let row_fills = [background, surface, selection];
+    let star = ensure_all(star_raw, &row_fills, TEXT_CONTRAST);
+    let draft_pending_mark = ensure_all(star_raw, &row_fills, MARK_CONTRAST);
+    let draft_failure_mark = ensure_all(error_raw, &row_fills, MARK_CONTRAST);
+    let inactive_selection = quiet_selection(
+        selection,
+        background,
+        [foreground, dimmed, accent, star],
+        [draft_pending_mark, draft_failure_mark],
+    );
     let recipient_fill = if dark {
         mix(selection, accent, 0.14)
     } else {
@@ -275,6 +286,7 @@ fn map_palette(
         dimmed,
         accent,
         selection,
+        inactive_selection,
         on_selection,
         on_selection_dim,
         on_selection_accent,
@@ -299,9 +311,9 @@ fn map_palette(
             MARK_CONTRAST,
         ),
         // The star shows on the selected row too, so it meets AA there.
-        star: ensure_all(star_raw, &[background, surface, selection], TEXT_CONTRAST),
-        draft_pending_mark: ensure_all(star_raw, &[background, surface, selection], MARK_CONTRAST),
-        draft_failure_mark: ensure_all(error_raw, &[background, surface, selection], MARK_CONTRAST),
+        star,
+        draft_pending_mark,
+        draft_failure_mark,
         ui_family: fonts.ui_family.clone(),
         ui_px: fonts.ui_px,
         mono_family: fonts.mono_family.clone(),
@@ -382,10 +394,18 @@ pub fn contrast_ok(theme: &Theme) -> bool {
     [theme.draft_pending_mark, theme.draft_failure_mark]
         .into_iter()
         .all(|mark| {
-            [theme.background, theme.surface, theme.selection]
-                .into_iter()
-                .all(|bg| contrast(mark, bg) >= MARK_CONTRAST)
+            [
+                theme.background,
+                theme.surface,
+                theme.selection,
+                theme.inactive_selection,
+            ]
+            .into_iter()
+            .all(|bg| contrast(mark, bg) >= MARK_CONTRAST)
         })
+        && [theme.foreground, theme.dimmed, theme.accent, theme.star]
+            .into_iter()
+            .all(|ink| contrast(ink, theme.inactive_selection) >= TEXT_CONTRAST)
         && [theme.search_match, theme.selected_search_match]
             .into_iter()
             .all(|(fg, fill)| contrast(fg, fill) >= TEXT_CONTRAST)
@@ -408,6 +428,35 @@ pub fn contrast_ok(theme: &Theme) -> bool {
             contrast(note_text(color, theme.background), theme.background) >= NOTE_TEXT_CONTRAST
         })
         && contrast(strong_border(theme), theme.background) >= MARK_CONTRAST
+}
+
+/// Keep the list's usual ink readable even on palettes with a strong selection.
+fn quiet_selection(selection: u32, background: u32, inks: [u32; 4], marks: [u32; 2]) -> u32 {
+    let readable = |fill| {
+        inks.into_iter()
+            .all(|ink| contrast(ink, fill) >= TEXT_CONTRAST)
+            && marks
+                .into_iter()
+                .all(|mark| contrast(mark, fill) >= MARK_CONTRAST)
+    };
+    let half = mix(background, selection, 0.5);
+    if readable(half) {
+        return half;
+    }
+    let mut lo = 0.0;
+    let mut hi = 0.5;
+    let mut best = background;
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        let fill = mix(background, selection, mid);
+        if readable(fill) {
+            best = fill;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    best
 }
 
 /// A thread watching Fell settings, the Omarchy theme, GTK, and Alacritty.

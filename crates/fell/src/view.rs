@@ -2855,6 +2855,8 @@ impl Inbox {
                                     let look = RowLook {
                                         content_only: false,
                                         selected: false,
+                                        focus: 0.,
+                                        marked: false,
                                         fading: None,
                                         ghost: true,
                                         date_slot: None,
@@ -3059,6 +3061,7 @@ impl Inbox {
                         top,
                         slot,
                         selected: highlighted.contains(&row.id),
+                        primary: self.session.cursor_id.as_ref() == Some(&row.id),
                         row: row.clone(),
                     }
                 })
@@ -3138,6 +3141,7 @@ impl Inbox {
             .map(|old| {
                 let ghost = ThreadGhost {
                     row: old.row.clone(),
+                    primary: old.primary,
                     selected: old.selected
                         && !self
                             .regroup_selection
@@ -3273,6 +3277,7 @@ impl Inbox {
                 let ghost = ThreadGhost {
                     row: old.row,
                     selected: !replace && old.selected,
+                    primary: old.primary,
                 };
                 (ghost, top)
             })
@@ -6566,8 +6571,6 @@ impl Inbox {
         let cursor = self.session.message_cursor;
         if self.session.messages.is_empty()
             || key == self.session.keymap.leader
-            || !self.search_conversation_live()
-            || self.session.focused_attachment().is_some()
             || !should_follow_visible(
                 &self.session.overlay,
                 self.session.chord.is_empty(),
@@ -6577,14 +6580,13 @@ impl Inbox {
         {
             return cursor;
         }
-        let scrolled = self.reveal == (Reveal::Reading { selected: false });
         // A key settles an in-flight scroll before it acts. The menu
         // predicts that same destination while the reader is still moving.
         let offset = self
             .motion
             .conv_glide
             .map_or_else(|| self.conv_scroll.offset().y, |glide| px(glide.to));
-        if !scrolled
+        if self.message_selected()
             && ScrollAnchor::capture_message_at(
                 &self.conv_scroll,
                 cursor,
@@ -6595,9 +6597,18 @@ impl Inbox {
         {
             return cursor;
         }
+        self.visible_message_at(offset).unwrap_or(cursor)
+    }
+
+    /// The first visible message is a key target only in the live reader
+    /// while focus is on a message, rather than one of its files.
+    fn visible_message_at(&self, offset: Pixels) -> Option<usize> {
+        if !self.search_conversation_live() || self.session.focused_attachment().is_some() {
+            return None;
+        }
         ScrollAnchor::capture_at(&self.conv_scroll, self.conv_message_start, offset)
             .filter(|anchor| anchor.index < self.session.messages.len())
-            .map_or(cursor, |anchor| anchor.index)
+            .map(|anchor| anchor.index)
     }
 
     /// The conversation viewport is scrolled to its end (or does not scroll).
@@ -7212,6 +7223,7 @@ impl Render for Inbox {
         );
         let mail_shift = self.agent_mail_shift(now);
         let panel_dx = self.agent_panel_dx(now);
+        self.motion.observe_focus(&self.session, now);
         let agent_panel =
             self.agent_panel_element(agent_arrangement, window_width, now, window, cx);
         // Beside the mail panes the panel takes its slot; alone, or while it
@@ -7317,6 +7329,11 @@ impl Render for Inbox {
         self.motion.observe_layout(&self.session, panes, now);
         let reflow = self.motion.reading_reflow(now);
         let reading = self.motion.reading_progress(now);
+        // Paging and wheel scrolling retarget reader commands to the first
+        // visible message. Draw the focus cue with that same message.
+        let visible_cursor = (!self.message_selected())
+            .then(|| self.visible_message_at(self.conv_scroll.offset().y))
+            .flatten();
         let reader = ReaderLayout {
             columns: ReaderColumns::new(
                 width,
@@ -7328,7 +7345,9 @@ impl Render for Inbox {
                 reflow,
             ),
             left: ReaderColumns::pane_left(split_width, reading, scale),
-            focus: self.motion.focus_edge(self.session.pane, now),
+            focus: self
+                .motion
+                .pane_focus(agent_layout::Focus::Conversation, now),
             message_cursor: self.session.message_cursor,
         };
         if !picker_holds_reader {
@@ -7821,7 +7840,7 @@ impl Render for Inbox {
             pin,
             note_details_only,
             note_expanded_in_band: !self.session.agent_notes.collapsed,
-            hide_message_cursor: self.note_pin.eligible() && !self.message_selected(),
+            visible_cursor,
             return_glide: returning.map(|(_, glide)| glide),
             card_alphas: self.motion.card_alphas(now),
             regroup: self.regroup_motion.as_ref().map(|motion| motion.frame(now)),
@@ -8348,6 +8367,7 @@ impl Render for Inbox {
 struct Drawn {
     row: ThreadRow,
     selected: bool,
+    primary: bool,
     /// Its top in the viewport, as painted (in flight or not).
     top: f32,
     /// The top of its slot then.
@@ -8511,7 +8531,7 @@ struct ConvFrame {
     pin: Option<agent_notes::PinnedFrame>,
     note_details_only: bool,
     note_expanded_in_band: bool,
-    hide_message_cursor: bool,
+    visible_cursor: Option<usize>,
     return_glide: Option<LandingGlide>,
     syncing: bool,
     missing_fade: Option<f32>,
@@ -9862,6 +9882,10 @@ fn thread_list(
                     inbox.row_widths.keep_date_slot(list_width, measured)
                 });
                 let frame_now = inbox.frame_now;
+                let focus = inbox
+                    .motion
+                    .pane_focus(agent_layout::Focus::List, frame_now);
+                let cursor = inbox.session.cursor_id.as_deref();
                 let now = inbox
                     .motion
                     .list
@@ -9904,6 +9928,17 @@ fn thread_list(
                     .motion
                     .leaving_selection(frame_now)
                     .map(|(id, fill)| (id.to_owned(), fill));
+                let row_focus = |id: &str, selected: bool| {
+                    // Only the cursor row and its outgoing tint carry the
+                    // strong fill. Restored marks keep their quieter tint.
+                    let leaving_cursor =
+                        !selected && leaving_selection.as_ref().is_some_and(|(old, _)| old == id);
+                    if cursor == Some(id) || leaving_cursor {
+                        focus
+                    } else {
+                        0.
+                    }
+                };
                 let selection_fill =
                     |id: &str, selected, shift: Option<&ListShift<ThreadGhost>>| {
                         if selected {
@@ -9949,6 +9984,8 @@ fn thread_list(
                         let mut look = RowLook {
                             content_only: regroup.is_some(),
                             selected: selected && fill == 1.0,
+                            focus: row_focus(&row.id, selected),
+                            marked: inbox.session.picked.contains_key(&row.id),
                             fading: (!selected || fill < 1.0)
                                 .then_some(fill)
                                 .filter(|&fill| fill > 0.0),
@@ -10030,6 +10067,8 @@ fn thread_list(
                                     let look = RowLook {
                                         content_only: false,
                                         selected: selected && fill == 1.0,
+                                        focus: row_focus(&row.id, selected),
+                                        marked: inbox.session.picked.contains_key(&row.id),
                                         fading: (!selected || fill < 1.0)
                                             .then_some(fill)
                                             .filter(|&fill| fill > 0.0),
@@ -10079,6 +10118,7 @@ fn thread_list(
                                 .as_ref()
                                 .is_some_and(|shift| shift.in_place_arrival(&row.id));
                         look.content_only |= batch_arrival;
+                        let selection = list_selection_fill(&theme_for_rows, look.focus);
                         let element = (folder_arriving > 0.0).then(|| {
                             thread_row(&theme_for_rows, &row, index, &look, layout, window, cx)
                         });
@@ -10127,7 +10167,7 @@ fn thread_list(
                                     &theme_for_rows,
                                     ghost,
                                     layout,
-                                    (inbox.session.list_label.clone(), date_slot, metrics),
+                                    (inbox.session.list_label.clone(), date_slot, metrics, focus),
                                     GhostLayer::Row { cover: batch },
                                     window,
                                     cx,
@@ -10145,6 +10185,8 @@ fn thread_list(
                             let old_look = RowLook {
                                 content_only: true,
                                 selected: true,
+                                focus: look.focus,
+                                marked: look.marked,
                                 fading: None,
                                 ghost: true,
                                 date_slot,
@@ -10160,7 +10202,7 @@ fn thread_list(
                                 rows: metrics,
                             };
                             slot_layer(0.0, 1.0, row_px)
-                                .bg(rgb(theme_for_rows.selection))
+                                .bg(rgb(selection))
                                 .child(slot_layer(0.0, 1.0 - progress, row_px).child(thread_row(
                                     &theme_for_rows,
                                     previous,
@@ -10184,7 +10226,7 @@ fn thread_list(
                                 Some(element)
                             };
                             batch_arrival_layer(
-                                &theme_for_rows,
+                                (theme_for_rows.background, selection),
                                 moving.opacity,
                                 fill,
                                 row_px,
@@ -10195,7 +10237,7 @@ fn thread_list(
                                 (index as f32 - slider_slot.unwrap_or(index) as f32) * row_px,
                                 moving,
                                 (
-                                    look.selected.then_some(theme_for_rows.selection),
+                                    look.selected.then_some(selection),
                                     batch.then_some(theme_for_rows.background),
                                 ),
                                 row_px,
@@ -10233,9 +10275,11 @@ fn thread_list(
                                     batch_layers
                                         .iter()
                                         .flat_map(BatchLayers::departure_bands)
-                                        .map(|(top, opacity)| {
-                                            slot_layer(top - anchor, opacity, row_px)
-                                                .bg(rgb(theme_for_rows.selection))
+                                        .map(|(top, opacity, primary)| {
+                                            let focus = if primary { focus } else { 0. };
+                                            slot_layer(top - anchor, opacity, row_px).bg(rgb(
+                                                list_selection_fill(&theme_for_rows, focus),
+                                            ))
                                         }),
                                 );
                                 let ink = batch_layers.iter_mut().flat_map(|layers| {
@@ -10258,7 +10302,12 @@ fn thread_list(
                                             &theme_for_rows,
                                             (ghost, top - anchor, alpha),
                                             layout,
-                                            (inbox.session.list_label.clone(), date_slot, metrics),
+                                            (
+                                                inbox.session.list_label.clone(),
+                                                date_slot,
+                                                metrics,
+                                                focus,
+                                            ),
                                             GhostLayer::Ink { over_slider },
                                             window,
                                             cx,
@@ -10388,11 +10437,11 @@ impl BatchLayers<ThreadGhost> {
         Self { slides, ink, rows }
     }
 
-    fn departure_bands(&self) -> impl Iterator<Item = (f32, f32)> {
+    fn departure_bands(&self) -> impl Iterator<Item = (f32, f32, bool)> {
         self.ink
             .iter()
             .filter(|(ghost, _, _)| ghost.selected)
-            .map(|(_, top, alpha)| (*top, *alpha))
+            .map(|(ghost, top, alpha)| (*top, *alpha, ghost.primary))
     }
 }
 
@@ -10514,7 +10563,11 @@ fn leaving_list_rows(
                         Some(moving_row_layer(
                             frame.top,
                             frame.motion,
-                            (look.selected.then_some(theme.selection), None),
+                            (
+                                look.selected
+                                    .then(|| list_selection_fill(&theme, look.focus)),
+                                None,
+                            ),
                             look.rows.height,
                             element,
                             window,
@@ -10613,19 +10666,18 @@ fn fading_row_layer(
 
 /// Fade the text and its selection fill together inside the restored slot.
 fn batch_arrival_layer(
-    theme: &Theme,
+    (background, selection): (u32, u32),
     opacity: f32,
     fill: f32,
     height: f32,
     element: Option<gpui::AnyElement>,
 ) -> gpui::Div {
-    let selection = rgb(theme.selection);
     let fill = fill * opacity;
     slot_layer(0.0, 1.0, height)
-        .bg(rgb(theme.background))
+        .bg(rgb(background))
         .overflow_hidden()
         .when(fill > 0.0, |layer| {
-            layer.child(slot_layer(0.0, fill, height).bg(selection))
+            layer.child(slot_layer(0.0, fill, height).bg(rgb(selection)))
         })
         // Opacity does not affect hit testing in GPUI.
         .children(
@@ -10643,9 +10695,17 @@ enum GhostLayer {
 /// Paint a row that left, at its last position and with no input handlers.
 fn ghost_row(
     theme: &Theme,
-    (ThreadGhost { row, selected }, top, opacity): (ThreadGhost, f32, f32),
+    (
+        ThreadGhost {
+            row,
+            selected,
+            primary,
+        },
+        top,
+        opacity,
+    ): (ThreadGhost, f32, f32),
     layout: ThreadRowLayout,
-    (label_scope, date_slot, rows): (Option<String>, Option<f32>, Rows),
+    (label_scope, date_slot, rows, focus): (Option<String>, Option<f32>, Rows, f32),
     layer: GhostLayer,
     window: &Window,
     cx: &mut Context<Inbox>,
@@ -10661,6 +10721,8 @@ fn ghost_row(
     let look = RowLook {
         content_only: matches!(layer, GhostLayer::Ink { .. }),
         selected,
+        focus: if primary { focus } else { 0. },
+        marked: false,
         fading: None,
         ghost: true,
         date_slot,
@@ -10721,6 +10783,8 @@ struct StepBefore {
 struct RowLook {
     content_only: bool,
     selected: bool,
+    focus: f32,
+    marked: bool,
     /// The selection just left this row: how much of its highlight shows.
     fading: Option<f32>,
     /// A row that left the list, fading where it was. Not clickable.
@@ -10766,6 +10830,34 @@ impl ThreadRowLayout {
     }
 }
 
+fn list_selection_fill(theme: &Theme, focus: f32) -> u32 {
+    motion::mix(theme.inactive_selection, theme.selection, focus)
+}
+
+fn picked_mark(color: u32, top: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(4.))
+        .top(px(top))
+        .size(px(8.))
+        .child(
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let mut check = gpui::PathBuilder::stroke(px(1.25));
+                    let at = |x, y| bounds.origin + point(px(x), px(y));
+                    check.move_to(at(1., 4.));
+                    check.line_to(at(3., 6.));
+                    check.line_to(at(7., 2.));
+                    if let Ok(path) = check.build() {
+                        window.paint_path(path, rgb(color));
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
 fn thread_row(
     theme: &Theme,
     row: &ThreadRow,
@@ -10775,7 +10867,7 @@ fn thread_row(
     window: &Window,
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
-    let selected = look.selected;
+    let ink_focus = if look.selected { look.focus } else { 0. };
     let frame = look.frame;
     let id = row.id.clone();
     let element_id = if look.ghost {
@@ -10784,10 +10876,16 @@ fn thread_row(
         gpui::ElementId::named_usize("thread", index)
     };
     let background = match look.fading {
-        _ if selected => theme.selection,
-        Some(left) => motion::mix(theme.background, theme.selection, left),
+        _ if look.selected => list_selection_fill(theme, look.focus),
+        Some(left) => motion::mix(
+            theme.background,
+            list_selection_fill(theme, look.focus),
+            left,
+        ),
         None => theme.background,
     };
+    let accent = motion::mix(theme.accent, theme.on_selection_accent, ink_focus);
+    let first_line_center = (look.rows.height - THREAD_LINE_PX - look.rows.gap) / 2.0;
     div()
         .id(element_id)
         .relative()
@@ -10798,11 +10896,17 @@ fn thread_row(
         .items_center()
         .overflow_hidden()
         .when(!look.content_only, |row| row.bg(rgb(background)))
-        .text_color(rgb(if selected {
-            theme.on_selection
-        } else {
-            theme.foreground
-        }))
+        .text_color(rgb(motion::mix(
+            theme.foreground,
+            theme.on_selection,
+            ink_focus,
+        )))
+        .when(look.marked, |row| {
+            row.child(picked_mark(
+                accent,
+                (look.rows.height - first_line_center - 4.).round(),
+            ))
+        })
         .when(!look.ghost, |row| {
             row.on_mouse_down(
                 MouseButton::Left,
@@ -10814,12 +10918,6 @@ fn thread_row(
             )
         })
         .when(frame.unread > 0.0 && layout.dot_size > 0.0, |row| {
-            let fill = if selected {
-                theme.on_selection_accent
-            } else {
-                theme.accent
-            };
-            let first_line_center = (look.rows.height - THREAD_LINE_PX - look.rows.gap) / 2.0;
             row.child(
                 div()
                     .absolute()
@@ -10827,7 +10925,7 @@ fn thread_row(
                     .top(px((first_line_center - layout.dot_size / 2.0).round()))
                     .size(px(layout.dot_size))
                     .rounded_full()
-                    .bg(rgb(fill))
+                    .bg(rgb(accent))
                     .opacity(frame.unread),
             )
         })
@@ -10846,7 +10944,7 @@ fn thread_row(
                     theme,
                     row,
                     (frame, background),
-                    selected,
+                    ink_focus,
                     layout.text_width,
                     look,
                     window,
@@ -10855,7 +10953,7 @@ fn thread_row(
                     theme,
                     row,
                     (frame, background),
-                    selected,
+                    ink_focus,
                     layout.text_width,
                     window,
                 )),
@@ -10928,16 +11026,12 @@ fn thread_line_one(
     theme: &Theme,
     row: &ThreadRow,
     (frame, background): (RowFrame, u32),
-    selected: bool,
+    ink_focus: f32,
     text_width: f32,
     look: &RowLook,
     window: &Window,
 ) -> gpui::Div {
-    let dim = if selected {
-        theme.on_selection
-    } else {
-        theme.dimmed
-    };
+    let dim = motion::mix(theme.dimmed, theme.on_selection, ink_focus);
     let count = (row.message_count > 1).then(|| row.message_count.to_string());
     let date = thread_date(row, now_unix());
     let size = theme.ui_px - 1.0;
@@ -11015,7 +11109,7 @@ fn thread_line_one(
         theme,
         row,
         frame,
-        selected,
+        ink_focus,
         (room - label_space).floor(),
         window,
     );
@@ -11058,7 +11152,10 @@ fn thread_line_one(
                 .children(labels.map(|(group, _)| group)),
         )
         .when(look.unread_note, |line| {
-            line.child(agent_notes::marker(theme, selected).mr(px(-THREAD_LINE_GAP)))
+            line.child(
+                agent_notes::marker(motion::mix(theme.accent, theme.on_selection, ink_focus))
+                    .mr(px(-THREAD_LINE_GAP)),
+            )
         })
         // A fixed slot every row keeps, so starring never moves the line.
         // The star fades in as it grows to full size, and out as it shrinks.
@@ -11330,15 +11427,11 @@ fn names(
     theme: &Theme,
     row: &ThreadRow,
     frame: RowFrame,
-    selected: bool,
+    ink_focus: f32,
     limit: f32,
     window: &Window,
 ) -> gpui::Div {
-    let dim = if selected {
-        theme.on_selection
-    } else {
-        theme.dimmed
-    };
+    let dim = motion::mix(theme.dimmed, theme.on_selection, ink_focus);
     let spans = &row.spans;
     let extra = row.extra;
     let parts = |bold: bool| -> Vec<(String, FontWeight)> {
@@ -11381,11 +11474,11 @@ fn names(
         .max(drawn_width)
         .ceil();
     let drawn_parts = if frame.bold { bold_parts } else { read_parts };
-    let text_color = if selected {
-        theme.on_selection
-    } else {
-        unselected_row_text(theme, frame.bold)
-    };
+    let text_color = motion::mix(
+        unselected_row_text(theme, frame.bold),
+        theme.on_selection,
+        ink_focus,
+    );
     let mut line = div().flex().flex_row().whitespace_nowrap();
     let width = if width > limit {
         let names: String = drawn_parts
@@ -11441,20 +11534,16 @@ fn thread_line_two(
     theme: &Theme,
     row: &ThreadRow,
     (frame, background): (RowFrame, u32),
-    selected: bool,
+    ink_focus: f32,
     text_width: f32,
     window: &Window,
 ) -> gpui::Div {
-    let snippet_color = if selected {
-        theme.on_selection_dim
-    } else {
-        theme.dimmed
-    };
-    let subject_color = if selected {
-        theme.on_selection
-    } else {
-        unselected_row_text(theme, frame.bold)
-    };
+    let snippet_color = motion::mix(theme.dimmed, theme.on_selection_dim, ink_focus);
+    let subject_color = motion::mix(
+        unselected_row_text(theme, frame.bold),
+        theme.on_selection,
+        ink_focus,
+    );
     // Cap long subjects to keep room for the preview in a narrow split.
     let max_subject = row_widths::SUBJECT_MAX.min((text_width * 0.5).floor());
     let box_w = frame.subject_w.min(max_subject);
@@ -12007,7 +12096,7 @@ fn splitter(theme: &Theme, cx: &mut Context<Inbox>) -> impl IntoElement {
         .child(div().w(px(1.)).h_full().bg(rgb(theme.border)))
 }
 
-const CONVERSATION_RULE_PX: f32 = 2.;
+const CONVERSATION_LEFT_GUTTER_PX: f32 = 2.;
 const CONVERSATION_PAD_PX: f32 = 20.;
 const CONVERSATION_TOP_PX: f32 = 6.;
 const CONVERSATION_BOTTOM_PX: f32 = 28.;
@@ -12018,7 +12107,7 @@ const COLLAPSED_NARROW_GAP_PX: f32 = 8.;
 const COLLAPSED_SENDER_PX: f32 = 140.;
 
 fn message_content_width(conv_width: f32) -> f32 {
-    (conv_width - CONVERSATION_RULE_PX - 2. * (CONVERSATION_PAD_PX + MESSAGE_PAD_PX)).max(0.)
+    (conv_width - CONVERSATION_LEFT_GUTTER_PX - 2. * (CONVERSATION_PAD_PX + MESSAGE_PAD_PX)).max(0.)
 }
 
 const READING_WIDE_PX: f32 = 1040.;
@@ -12911,14 +13000,12 @@ fn conversation(
     window: &Window,
     cx: &mut Context<Inbox>,
 ) -> gpui::Stateful<gpui::Div> {
-    // The card under the cursor shows it as much as the pane is focused,
-    // so on Enter and Esc its background turns with the focus edge.
     let leaving = frame.leaving.as_ref();
     let (columns, focus, message_cursor) = leaving.map_or_else(
         || {
             (
                 columns,
-                motion.focus_edge(session.pane, now),
+                motion.pane_focus(agent_layout::Focus::Conversation, now),
                 session.message_cursor,
             )
         },
@@ -12930,6 +13017,11 @@ fn conversation(
             )
         },
     );
+    let mark_cursor = if leaving.is_none() {
+        frame.visible_cursor.unwrap_or(message_cursor)
+    } else {
+        message_cursor
+    };
     let (subject, shown, opacity) = match leaving {
         Some((reader, exit)) => (reader.subject.clone(), reader.messages.as_slice(), *exit),
         None => (subject, session.messages.as_slice(), 1.0),
@@ -13116,8 +13208,7 @@ fn conversation(
             ))
         });
         if let Some(message) = shown.get(index) {
-            let focused = !frame.hide_message_cursor && message_cursor == index;
-            let cursor = if focused { focus } else { 0. };
+            let cursor = if mark_cursor == index { focus } else { 0. };
             // Retain link focus when regrouping shifts the card's position.
             let id = ElementId::from((ElementId::from("message"), message.id.clone()));
             let separator = if index == 0 {
@@ -13405,12 +13496,7 @@ fn conversation(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .border_l(px(CONVERSATION_RULE_PX))
-        .border_color(rgb(motion::mix(
-            theme.background,
-            theme.accent,
-            focus * (1.0 - columns.progress),
-        )))
+        .pl(px(CONVERSATION_LEFT_GUTTER_PX))
         .child(content)
         .children(reply_bar)
         .when(retained, |pane| {
@@ -13472,14 +13558,32 @@ fn copy_button_colors(theme: &Theme) -> crate::render::CopyColors {
 }
 
 fn message_cursor_mark(theme: &Theme, cursor: f32, inset: f32, top: f32) -> gpui::Div {
+    let accent = rgb(theme.accent);
     div()
         .absolute()
         .left(px(inset))
-        .top(px(top))
+        .top_0()
+        .bottom_0()
         .w(px(2.))
-        .h(px(16.))
-        .bg(rgb(theme.accent))
         .opacity(cursor)
+        .child(
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    // Keep the mark with the focused card when its header
+                    // has scrolled away, including inside a tall web message.
+                    let visible = bounds.intersect(&window.content_mask().bounds);
+                    let inset = px(4.).min(visible.size.height / 2.);
+                    let top = (bounds.top() + px(top)).max(visible.top() + inset);
+                    let height = px(16.).min(visible.bottom() - top);
+                    if height > px(0.) {
+                        let mark = Bounds::new(point(bounds.left(), top), size(px(2.), height));
+                        window.paint_quad(gpui::fill(mark, accent));
+                    }
+                },
+            )
+            .size_full(),
+        )
 }
 
 enum BodyLanding {
@@ -14363,9 +14467,6 @@ fn expanded_message(
         .py(px(10.))
         .mb(px(MESSAGE_GAP_PX))
         .relative()
-        .when(cursor > 0., |message| {
-            message.child(message_cursor_mark(theme, cursor, columns.card.inset, 12.))
-        })
         .when(live.0, |card| {
             card.on_mouse_down(
                 MouseButton::Left,
@@ -14552,6 +14653,9 @@ fn expanded_message(
                 )
             },
         )
+        .when(cursor > 0., |card| {
+            card.child(message_cursor_mark(theme, cursor, columns.card.inset, 12.))
+        })
         .into_any_element();
     crate::render::selection_group(message.id.clone(), card).into_any_element()
 }
@@ -15433,7 +15537,7 @@ pub(crate) fn gmail_reply_geometry(
     let (mut app, inbox) = tests::pending_inbox();
     let entity = inbox.root(&mut app).unwrap();
     let mut app = VisualTestContext::from_window(*inbox, &app);
-    let width = card + CONVERSATION_RULE_PX + 2. * (CONVERSATION_PAD_PX + MESSAGE_PAD_PX);
+    let width = card + CONVERSATION_LEFT_GUTTER_PX + 2. * (CONVERSATION_PAD_PX + MESSAGE_PAD_PX);
     let columns = ReaderColumns::split(width, 15.);
     [false, true].map(|web| {
         let measured = Rc::new(Cell::new(None));
@@ -18279,6 +18383,7 @@ mod tests {
         let ghost = |id| ThreadGhost {
             row: row(id),
             selected: false,
+            primary: false,
         };
         let mut shift = ListShift::start(
             &motion::Motion::new(true),
@@ -18338,6 +18443,7 @@ mod tests {
                     ThreadGhost {
                         row: row("leaving"),
                         selected: true,
+                        primary: true,
                     },
                     h,
                 )],
@@ -18356,7 +18462,7 @@ mod tests {
                 start,
                 (1.0, crate::view::TEST_ROWS),
             );
-            assert_eq!(layers.departure_bands().next(), Some((h, 1.0)));
+            assert_eq!(layers.departure_bands().next(), Some((h, 1.0, true)));
             layers.cover_ink(h);
             assert!(layers.ink.is_empty());
             assert!(layers.departure_bands().next().is_none());
@@ -18377,7 +18483,7 @@ mod tests {
                     layers
                         .departure_bands()
                         .next()
-                        .map_or(0.0, |(_, alpha)| alpha),
+                        .map_or(0.0, |(_, alpha, _)| alpha),
                     opacity,
                     "the old selection follows its text at {ms} ms"
                 );
@@ -18924,12 +19030,13 @@ mod tests {
                 _: &mut gpui::Context<Self>,
             ) -> impl IntoElement {
                 let clicked = self.clicked.clone();
+                let theme = crate::theme::load();
                 div()
                     .relative()
                     .w(px(300.))
                     .h(px(super::ROW_PX))
                     .child(super::batch_arrival_layer(
-                        &crate::theme::load(),
+                        (theme.background, theme.selection),
                         self.opacity,
                         1.0,
                         crate::view::ROW_PX,
@@ -19184,6 +19291,7 @@ mod tests {
                     .map(|(i, row)| Drawn {
                         row: row.clone(),
                         selected: leaves(i),
+                        primary: i == 0,
                         top: i as f32 * ROW_PX,
                         slot: i as f32 * ROW_PX,
                     })
@@ -19235,6 +19343,7 @@ mod tests {
                         ThreadGhost {
                             row: row.clone(),
                             selected: true,
+                            primary: true,
                         },
                         index as f32 * h,
                     )
@@ -19266,6 +19375,7 @@ mod tests {
                     vec![Drawn {
                         row: old[2].clone(),
                         selected: true,
+                        primary: true,
                         top: 2.0 * h,
                         slot: 0.0,
                     }],

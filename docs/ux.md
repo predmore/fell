@@ -28,7 +28,7 @@ Decided with Jon on 2026-11-16. This is the bar the UX judges score against (eve
 - A one-line header above the list shows the account, the current folder, and the unread count; a one-line status bar at the bottom shows mode, sync state and, after the leader, which-key hints. It shows no key hints at rest; a count or a chord's prefix shows while it is typed.
 - Pane split is resizable and remembered. The list defaults to 42% of the window in split view. Drag the divider, or set Pane split in Settings › Appearance; each follows the other. `Enter`/`o` focuses the conversation, `Esc`/`h` returns to the list. `Alt-h`/`Alt-l` move focus to the left or right pane as Vim moves between windows, and so do Vim's own `Ctrl-w h`/`Ctrl-w l`, Control held or not (`Ctrl-w w` for the other pane, `Ctrl-w p` for the previous one). They work in visual mode too and keep marks, a range and any text selection; `Esc` in the list lets go of the selection. `Alt-j` moves from a message into its files and `Alt-k` back out. From the search field, `Alt-h`/`Alt-l` leave it with the query kept. In text fields such as search, the `:` palette and the pickers, `Ctrl-w` deletes one Vim word and the blanks immediately before the caret. Letters, digits and underscores form one word class. Punctuation forms another. `Ctrl-u` clears the field. A key toggles a full-width conversation for long mail.
 - Narrow windows (Hyprland tiles): below a width threshold show one pane at a time with the same keys, never a cramped split.
-- The agent panel (`Space a p`) is a third pane to the right of the conversation, in the same pane keys; with less room the window shows two panes or one by focus. See docs/agents.md, "The agent panel".
+- The agent panel (`Space a p`) is a third pane to the right of the conversation, in the same pane keys; with less room the window shows two panes or one by focus. The panel’s current row or cursor cue softens when focus leaves. See docs/agents.md, "The agent panel".
 
 ## Folders and threads
 - One inbox, no automatic splits or tabs.
@@ -44,7 +44,7 @@ Decided with Jon on 2026-11-16. This is the bar the UX judges score against (eve
 - Line 1: participants (you shown as "me", latest sender emphasized), message count when > 1, attachment and star markers, relative date right-aligned.
 - Line 2: subject, then a dimmed snippet of the latest message, truncated on one line.
 - Unread threads use bold, higher-contrast text and a small accent dot. Read threads use quieter text.
-- Selection is a full-row highlight; visual-range selection highlights every selected row.
+- Selection is a full-row highlight. The focused list gives its cursor row the strongest highlight and uses a quieter tint for the rest of a selection. The cursor eases to the quieter tint with normal row text when focus moves to the reader, agent panel or search field. A small check identifies rows marked with `x`.
 - Stable height rows, no layout shift while syncing; new mail slides in without moving the selection.
 - Density (Settings › Appearance, `Space t d`) is Compact, Comfortable (the default) or Spacious. It changes only row height and the space around the two lines, never the text. Rows resize over a short slide while the selected row stays where it is on screen; a list scrolled to the top stays at the top while the selection still fits, so cycling never leaves it scrolled.
 

@@ -20,12 +20,7 @@ use crate::theme::{self, Theme};
 
 pub(super) const MARKER_SLOT: f32 = 12.0;
 
-pub(super) fn marker(theme: &Theme, selected: bool) -> gpui::Div {
-    let color = if selected {
-        theme.on_selection
-    } else {
-        theme.accent
-    };
+pub(super) fn marker(color: u32) -> gpui::Div {
     div()
         .w(px(MARKER_SLOT))
         .flex_none()
@@ -345,10 +340,6 @@ impl NotePin {
 
     pub(super) fn matches(&self, note: Option<&ThreadNote>) -> bool {
         self.id.is_some() && self.id == note.map(|note| note.id)
-    }
-
-    pub(super) fn eligible(&self) -> bool {
-        self.id.is_some()
     }
 
     pub(super) fn arriving(&self) -> bool {

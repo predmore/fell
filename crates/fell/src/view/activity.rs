@@ -994,7 +994,7 @@ fn row(
                 .items_center()
                 .gap(px(6.))
                 .when(activity.filter.is_none(), |line| {
-                    line.child(super::agent_notes::marker(theme, false))
+                    line.child(super::agent_notes::marker(theme.accent))
                         .child(
                             div()
                                 .min_w_0()
