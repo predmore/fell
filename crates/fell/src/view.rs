@@ -7355,6 +7355,13 @@ impl Render for Inbox {
             })
             .flatten();
         let banner = self.motion.list_banner(banner, now);
+        let search_banner = self
+            .session
+            .search
+            .as_ref()
+            .filter(|_| self.session.threads.is_empty())
+            .and_then(search::empty_banner);
+        let banner = banner.or(self.motion.search_banner(search_banner, now));
         let (folder_leaving, folder_arriving) = self.motion.folder_list_opacities(now);
         if folder_leaving == 0.0 {
             self.folder_leaving_rows = None;
@@ -9036,6 +9043,10 @@ fn shell(
                         && !conv.picker_holds_reader
                         && (departing.is_none() || empty_list_pane == 1.0),
                     |row| {
+                        // The new preview joins its rows once the empty folder leaves.
+                        if motion.leaving_empty_folder(now) {
+                            return row.child(div().flex_1().min_w_0().bg(rgb(theme.background)));
+                        }
                         if let Some((revision, preview)) = cached_preview {
                             let pane = div()
                                 .id(("cached-search-conversation", revision))
@@ -9748,9 +9759,16 @@ fn thread_list(
     };
     if let Some(search) = &session.search {
         let count = session.threads.len();
-        pane = pane.child(search::feedback(theme, search, count, cx));
+        pane = pane
+            .relative()
+            .child(search::feedback(theme, search, count, cx));
         return if count == 0 {
-            pane.child(search::empty(search))
+            pane.children(content.banner.map(|(banner, opacity)| {
+                empty_state(theme, banner, None)
+                    .absolute()
+                    .inset_0()
+                    .opacity(opacity)
+            }))
         } else if let Some((revision, cached)) = content.cached_results {
             pane.child(
                 div()
@@ -9766,7 +9784,7 @@ fn thread_list(
         };
     }
     let leaving_banner = content.leaving_banner.map(|(banner, opacity)| {
-        empty_state(theme, banner)
+        empty_state(theme, banner, None)
             .absolute()
             .inset_0()
             .opacity(opacity)
@@ -9818,9 +9836,7 @@ fn thread_list(
                     banner.hint.clear();
                     settings::legacy_account_actions(theme, focus, cx)
                 });
-                empty_state(theme, banner)
-                    .children(actions)
-                    .opacity(opacity)
+                empty_state(theme, banner, actions).opacity(opacity)
             }))
             .children(leaving_banner)
             .children(leaving_rows)
@@ -11982,19 +11998,39 @@ fn bar_px(window: &Window, text: &str, size: f32, family: Option<&String>) -> f3
     f32::from(line.width)
 }
 
-fn empty_state(theme: &Theme, banner: Banner) -> gpui::Div {
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(6.))
-        .px(px(24.))
-        .child(div().text_color(rgb(theme.foreground)).child(banner.title))
-        .when(!banner.hint.is_empty(), |pane| {
-            pane.child(div().text_color(rgb(theme.dimmed)).child(banner.hint))
-        })
+fn empty_state(theme: &Theme, banner: Banner, actions: Option<gpui::Div>) -> gpui::Div {
+    div().flex_1().relative().child(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            // Center the group at 38% of the list's content area.
+            .h(gpui::relative(0.76))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(4.))
+            .px(px(24.))
+            .text_center()
+            .child(
+                div()
+                    .max_w_full()
+                    .text_color(rgb(theme.foreground))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(banner.title),
+            )
+            .when(!banner.hint.is_empty(), |group| {
+                group.child(
+                    div()
+                        .max_w_full()
+                        .text_color(rgb(theme.dimmed))
+                        .child(banner.hint),
+                )
+            })
+            .children(actions),
+    )
 }
 
 const SPLITTER_PX: f32 = 7.;
@@ -13404,11 +13440,12 @@ fn conversation(
     };
     // Below the scrolling messages, so it stays in view and a press on it
     // leaves the reader's selection for the reply to quote.
+    let bar_alpha = if shown.is_empty() { 0. } else { arrival };
     let reply_bar = leaving
         .map_or(frame.reply_bar.as_ref(), |(reader, _)| {
             reader.reply_bar.as_ref()
         })
-        .map(|bar| reply_bar::render(theme, session, columns, bar, arrival, live, window, cx));
+        .map(|bar| reply_bar::render(theme, session, columns, bar, bar_alpha, live, window, cx));
     div()
         .id("conversation")
         .relative()

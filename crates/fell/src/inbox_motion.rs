@@ -36,7 +36,7 @@ pub struct ThreadGhost {
 pub struct FolderHeaderFade {
     pub folder: String,
     pub unread: Option<usize>,
-    banner: Option<Banner>,
+    banner: Option<(Banner, f32)>,
     fade: Transition,
     folder_from: f32,
     /// The account name and email can keep different opacities.
@@ -63,6 +63,15 @@ impl FolderHeaderFade {
         } else {
             (0.0, motion::lerp(motion::ARRIVE_FROM, 1.0, opacity))
         }
+    }
+
+    fn leaving_banner(&self, now: Instant) -> Option<(Banner, f32)> {
+        let (leaving, progress) = self.phase(now);
+        let (banner, opacity) = self.banner.as_ref()?;
+        leaving.then(|| {
+            let fade = motion::lerp(motion::ARRIVE_FROM, 1.0, progress);
+            (banner.clone(), opacity * fade)
+        })
     }
 
     fn account_opacities(&self, leaving: bool, opacity: f32) -> [f32; 2] {
@@ -355,7 +364,11 @@ pub struct InboxMotion {
     /// A label scope changes its heading in the same frame as its rows.
     label_header_in: Option<Transition>,
     last_banner: Option<Banner>,
-    banner_out: Option<(Banner, Transition)>,
+    banner_opacity: f32,
+    banner_in: Option<(f32, Transition)>,
+    banner_out: Option<((Banner, f32), Transition)>,
+    last_search_banner: Option<Banner>,
+    search_banner_in: Option<Transition>,
     /// The rows and reader leave before the empty message comes in.
     empty_list: Option<EmptyList>,
     label_marks: Option<Transition>,
@@ -492,7 +505,11 @@ impl InboxMotion {
             folder_out: None,
             label_header_in: None,
             last_banner: None,
+            banner_opacity: 1.0,
+            banner_in: None,
             banner_out: None,
+            last_search_banner: None,
+            search_banner_in: None,
             empty_list: None,
             label_marks: None,
         }
@@ -873,7 +890,9 @@ impl InboxMotion {
         self.unread_fade = motion::NumberFade::default();
         self.settle_folder_switch();
         self.label_header_in = None;
+        self.banner_in = None;
         self.banner_out = None;
+        self.search_banner_in = None;
         Settled {
             list: list.map(|glide| glide.to),
             conversation: conversation.map(|glide| glide.to),
@@ -970,7 +989,9 @@ impl InboxMotion {
             self.folder_out = None;
         }
         running |= self.folder_out.is_some();
+        running |= keep_with(&mut self.banner_in, now);
         running |= keep_with(&mut self.banner_out, now);
+        running |= keep(&mut self.search_banner_in, now);
         running |= keep(&mut self.label_header_in, now);
         running |= keep(&mut self.label_marks, now);
         if self
@@ -1083,7 +1104,10 @@ impl InboxMotion {
                 let mut next = FolderHeaderFade {
                     folder: old_folder,
                     unread: *count,
-                    banner: self.last_banner.clone(),
+                    banner: self
+                        .last_banner
+                        .clone()
+                        .map(|banner| (banner, self.banner_opacity)),
                     fade,
                     folder_from: 1.0,
                     account_from: [1.0; 2],
@@ -1095,9 +1119,9 @@ impl InboxMotion {
                     let (outgoing, incoming) = old.label_opacities(now);
                     next.folder_from = outgoing.max(incoming);
                     if leaving {
+                        next.banner = old.leaving_banner(now);
                         next.folder = old.folder;
                         next.unread = old.unread;
-                        next.banner = old.banner;
                     }
                 }
                 next
@@ -1119,8 +1143,16 @@ impl InboxMotion {
             .map_or((0.0, 1.0), |fade| fade.label_opacities(now))
     }
 
+    pub fn leaving_empty_folder(&self, now: Instant) -> bool {
+        self.folder_out
+            .as_ref()
+            .is_some_and(|folder| folder.banner.is_some() && folder.phase(now).0)
+    }
+
     pub fn settle_folder_switch(&mut self) {
-        self.folder_out = None;
+        if self.folder_out.take().is_some() {
+            self.banner_in = None;
+        }
     }
 
     pub fn label_header_opacity(&self, now: Instant) -> f32 {
@@ -1188,40 +1220,72 @@ impl InboxMotion {
                 .filter(|_| {
                     banner.is_some() && self.folder_out.is_none() && self.empty_list.is_none()
                 })
+                .map(|banner| (banner, self.banner_opacity))
                 .zip(self.motion.start(motion::FADE, now));
+            self.banner_in = None;
+            if banner.is_some() && self.empty_list.is_none() && self.banner_out.is_none() {
+                // The folder's first half is reserved for what is leaving.
+                let (from, start) = self.folder_out.as_ref().map_or((0., now), |folder| {
+                    (
+                        motion::ARRIVE_FROM,
+                        now.max(folder.fade.end() - motion::FADE / 2),
+                    )
+                });
+                self.banner_in = self
+                    .motion
+                    .start(motion::FADE, start)
+                    .map(|fade| (from, fade));
+            }
         }
         let banner = banner?;
-        if self.folder_out.is_some() {
-            return Some((banner, self.folder_list_opacities(now).1));
-        }
-        if let Some((_, fade)) = &self.banner_out {
-            return Some((
-                banner,
-                motion::lerp(motion::ARRIVE_FROM, 1., fade.progress(now)),
-            ));
-        }
-        Some((
-            banner,
+        let folder_arriving = self
+            .folder_out
+            .as_ref()
+            .map(|folder| folder.label_opacities(now).1);
+        self.banner_opacity = if folder_arriving == Some(0.0) {
+            0.0
+        } else if let Some((from, fade)) = self.banner_in {
+            motion::lerp(from, 1.0, fade.progress(now))
+        } else if let Some(opacity) = folder_arriving {
+            opacity
+        } else if let Some((_, fade)) = &self.banner_out {
+            motion::lerp(motion::ARRIVE_FROM, 1., fade.progress(now))
+        } else {
             self.empty_list
                 .as_ref()
                 .filter(|list| !list.replaces_reader)
                 .and_then(|list| list.enter)
-                .map_or(1.0, |enter| enter.progress(now)),
-        ))
+                .map_or(1.0, |enter| enter.progress(now))
+        };
+        Some((banner, self.banner_opacity))
+    }
+
+    pub fn search_banner(&mut self, banner: Option<Banner>, now: Instant) -> Option<(Banner, f32)> {
+        if self.last_search_banner != banner {
+            self.search_banner_in = banner
+                .as_ref()
+                .and_then(|_| self.motion.start(motion::FADE, now));
+            self.last_search_banner.clone_from(&banner);
+        }
+        banner.map(|banner| {
+            (
+                banner,
+                motion::lerp(
+                    motion::ARRIVE_FROM,
+                    1.0,
+                    motion::progress(self.search_banner_in.as_ref(), now),
+                ),
+            )
+        })
     }
 
     pub fn leaving_banner(&self, now: Instant) -> Option<(Banner, f32)> {
         if let Some(folder) = &self.folder_out {
-            let opacity = folder.label_opacities(now).0;
-            return folder
-                .banner
-                .clone()
-                .filter(|_| opacity > 0.0)
-                .map(|banner| (banner, opacity));
+            return folder.leaving_banner(now);
         }
-        let (banner, fade) = self.banner_out.as_ref()?;
+        let ((banner, opacity), fade) = self.banner_out.as_ref()?;
         fade.running(now)
-            .then(|| (banner.clone(), 1. - fade.progress(now)))
+            .then(|| (banner.clone(), opacity * (1. - fade.progress(now))))
     }
 
     /// The header's unread count being replaced: the old count and how far
@@ -2034,19 +2098,89 @@ mod tests {
         };
         motion.observe_header("Sent", None, Some(0), now);
         motion.list_banner(Some(empty.clone()), now);
+        let now = now + motion::FADE;
+        motion.list_banner(Some(empty.clone()), now);
         motion.observe_header("INBOX", None, Some(4), now);
         assert!(motion.list_banner(None, now).is_none());
         assert_eq!(motion.leaving_banner(now), Some((empty, 1.0)));
+        assert!(motion.leaving_empty_folder(now));
         assert_eq!(motion.folder_list_opacities(now), (1.0, 0.0));
 
         let midpoint = now + motion::FADE / 2;
         assert!(motion.leaving_banner(midpoint).is_none());
+        assert!(!motion.leaving_empty_folder(midpoint));
         assert_eq!(
             motion.folder_list_opacities(midpoint),
             (0.0, motion::ARRIVE_FROM)
         );
         motion.settle(midpoint);
         assert_eq!(motion.folder_list_opacities(midpoint), (0.0, 1.0));
+    }
+
+    #[test]
+    fn interrupting_an_empty_banner_fades_from_its_last_painted_opacity() {
+        let now = Instant::now();
+        let banner = Banner {
+            title: "Inbox is empty".into(),
+            hint: "New mail arrives here.".into(),
+        };
+        let mut motions = InboxMotion::new(Motion::new(true));
+        motions.observe_header("Sent", None, Some(4), now);
+        motions.observe_header("INBOX", None, Some(0), now);
+        motions.list_banner(Some(banner.clone()), now);
+
+        let interrupted = now + motion::FADE * 3 / 4;
+        let (_, opacity) = motions
+            .list_banner(Some(banner.clone()), interrupted)
+            .unwrap();
+        assert!(opacity > 0.0 && opacity < 1.0);
+        motions.observe_header("Archive", None, Some(6), interrupted);
+        assert_eq!(motions.leaving_banner(interrupted), Some((banner, opacity)));
+    }
+
+    #[test]
+    fn an_empty_banner_fades_in_after_the_folder_lands_or_its_last_row_leaves() {
+        let now = Instant::now();
+        let banner = Banner {
+            title: "Inbox is empty".into(),
+            hint: "New mail arrives here.".into(),
+        };
+        for switching in [false, true] {
+            let mut motions = InboxMotion::new(Motion::new(true));
+            let start = if switching {
+                motions.observe_header("Sent", None, Some(4), now);
+                assert!(motions.list_banner(None, now).is_none());
+                motions.observe_header("INBOX", None, Some(0), now);
+                now + motion::FADE / 2
+            } else {
+                now
+            };
+            assert_eq!(
+                motions.list_banner(Some(banner.clone()), now).unwrap().1,
+                0.0
+            );
+            if switching {
+                assert_eq!(
+                    motions.list_banner(Some(banner.clone()), start).unwrap().1,
+                    motion::ARRIVE_FROM
+                );
+            }
+            let halfway = start + motion::FADE / 2;
+            assert!(motions.tick(halfway));
+            let opacity = motions
+                .list_banner(Some(banner.clone()), halfway)
+                .unwrap()
+                .1;
+            assert!(opacity > 0.0 && opacity < 1.0);
+            let done = start + motion::FADE;
+            assert!(!motions.tick(done));
+            assert_eq!(
+                motions.list_banner(Some(banner.clone()), done).unwrap().1,
+                1.0
+            );
+        }
+        let mut reduced = InboxMotion::new(Motion::new(false));
+        assert_eq!(reduced.list_banner(Some(banner), now).unwrap().1, 1.0);
     }
 
     #[test]

@@ -300,7 +300,6 @@ pub(super) fn render(
             .size_full()
             .flex()
             .items_center()
-            .when(alpha < 1., |row| row.opacity(alpha))
             .child(main)
             .children(rest.into_iter().flatten())
     });
@@ -311,6 +310,7 @@ pub(super) fn render(
     });
     div()
         .id(bar_id)
+        .when(alpha < 1., |bar| bar.opacity(alpha))
         .flex_none()
         .pt(px(6.))
         .pb(px(12.))
