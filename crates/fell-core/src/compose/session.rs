@@ -3,7 +3,7 @@
 //! Agent edits and `draft.md` writes share this merge. Neither path transmits.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -27,6 +27,9 @@ const DEBOUNCE_MS: u64 = 150;
 
 /// Leave room in the 256 KiB MCP result for metadata and error text.
 const DRAFT_RECOVERY_BYTES: usize = 192 * 1024;
+const AGENT_DRAFT_HISTORY_BYTES: usize = 4 * DRAFT_RECOVERY_BYTES;
+const AGENT_DRAFT_HISTORY_REVISIONS: usize = 8;
+const DRAFT_RECOVERY_TOO_LARGE: &str = "the current draft or unread user edits are too large to review through MCP. Open the draft in Compose";
 
 pub(super) fn draft_recovery_fits(text: &str) -> bool {
     text.len() <= DRAFT_RECOVERY_BYTES
@@ -247,13 +250,95 @@ impl SendLock {
 #[derive(Clone, Copy)]
 enum EditSource<'a> {
     Local,
-    CurrentAgent,
-    StaleAgent(&'a str),
+    Agent(Option<&'a str>),
 }
 
 struct AgentDraftRevision {
     revision: u64,
+    /// The reply at this revision, with later accepted agent edits applied.
     text: Arc<str>,
+}
+
+/// Live drafts have one agent owner. Keep recent replies and the last
+/// complete get_draft read used as the implicit base for legacy clients.
+#[derive(Default)]
+struct AgentDraftHistory {
+    revisions: VecDeque<AgentDraftRevision>,
+    implicit: Option<u64>,
+    omitted: Option<u64>,
+}
+
+impl AgentDraftHistory {
+    fn note(&mut self, revision: u64, text: &str, changes: Option<&str>, is_read: bool) {
+        if is_read {
+            self.implicit = Some(revision);
+        }
+        if self
+            .revisions
+            .iter()
+            .any(|draft| draft.revision == revision)
+        {
+            return;
+        }
+        // MCP keeps the user diff ahead of draft text when trimming. Budget
+        // for both so a reply with omitted text cannot establish a base.
+        let fits = changes.is_some_and(|changes| {
+            text.len().saturating_add(changes.len()) <= DRAFT_RECOVERY_BYTES
+                && serde_json::to_string(&[text, changes])
+                    .is_ok_and(|json| json.len() <= DRAFT_RECOVERY_BYTES)
+        });
+        if !fits {
+            self.omitted = Some(revision);
+            return;
+        }
+        self.revisions.push_back(AgentDraftRevision {
+            revision,
+            text: Arc::from(text),
+        });
+        self.trim();
+    }
+
+    fn base(&mut self, revision: u64) -> Option<Arc<str>> {
+        let index = self
+            .revisions
+            .iter()
+            .position(|draft| draft.revision == revision)?;
+        let draft = self.revisions.remove(index)?;
+        let text = Arc::clone(&draft.text);
+        self.revisions.push_back(draft);
+        Some(text)
+    }
+
+    fn project(&mut self, before: &str, after: &str) {
+        if before == after {
+            return;
+        }
+        let omitted = &mut self.omitted;
+        self.revisions.retain_mut(|draft| {
+            let text = merge::project_agent_edits(before, &draft.text, after);
+            if text.len() > DRAFT_RECOVERY_BYTES {
+                *omitted = Some(draft.revision);
+                return false;
+            }
+            draft.text = Arc::from(text);
+            true
+        });
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        let mut bytes: usize = self.revisions.iter().map(|draft| draft.text.len()).sum();
+        while self.revisions.len() > AGENT_DRAFT_HISTORY_REVISIONS
+            || bytes > AGENT_DRAFT_HISTORY_BYTES
+        {
+            let oldest = self
+                .revisions
+                .iter()
+                .position(|draft| Some(draft.revision) != self.implicit)
+                .expect("the implicit draft fits the history budget");
+            bytes -= self.revisions.remove(oldest).unwrap().text.len();
+        }
+    }
 }
 
 pub struct DraftSession {
@@ -314,10 +399,7 @@ pub struct DraftSession {
     managed_signature: Option<String>,
     owner: String,
     agent_seen: HashMap<String, String>,
-    /// A draft has one agent owner. Keep the revision it is editing and the
-    /// newest full reply it can start editing, each within the recovery budget.
-    agent_edit_base: Option<AgentDraftRevision>,
-    agent_draft_reply: Option<AgentDraftRevision>,
+    agent_drafts: AgentDraftHistory,
     /// References and the quoted original of a reply or forward. Fell sets
     /// these; the draft file does not carry them.
     reply: ReplyParts,
@@ -510,8 +592,7 @@ impl DraftSession {
             managed_signature: None,
             owner: String::new(),
             agent_seen: HashMap::new(),
-            agent_edit_base: None,
-            agent_draft_reply: None,
+            agent_drafts: AgentDraftHistory::default(),
             reply: ReplyParts::default(),
             structured_quote: None,
             quoted_excerpt_lines: None,
@@ -764,8 +845,7 @@ impl DraftSession {
         let owner = owner.into();
         if self.owner != owner {
             self.agent_seen.clear();
-            self.agent_edit_base = None;
-            self.agent_draft_reply = None;
+            self.agent_drafts = AgentDraftHistory::default();
             self.owner = owner;
         }
     }
@@ -1137,106 +1217,73 @@ impl DraftSession {
     }
 
     pub fn edit(&mut self, _base_revision: u64, old: &str, new: &str) -> Result<(), String> {
-        self.settled = self.apply_edit(old, new, EditSource::Local)?;
+        self.settled = self.apply_edit(&self.serialize(), old, new, EditSource::Local)?;
         Ok(())
     }
 
-    pub(crate) fn edit_as_agent(
+    pub(crate) fn edit_as_agent(&mut self, old: &str, new: &str) -> Result<(), String> {
+        self.settled = self.apply_edit(&self.serialize(), old, new, EditSource::Agent(None))?;
+        Ok(())
+    }
+
+    pub(super) fn note_agent_draft_reply(
         &mut self,
-        base_revision: u64,
-        old: &str,
-        new: &str,
-    ) -> Result<(), String> {
-        let baseline = (base_revision != self.revision).then(|| self.settled.clone());
-        let source = baseline
-            .as_deref()
-            .map_or(EditSource::CurrentAgent, EditSource::StaleAgent);
-        self.settled = self.apply_edit(old, new, source)?;
-        Ok(())
-    }
-
-    pub(super) fn note_agent_draft_reply(&mut self, text: &str, user_changes: &str) {
-        // The MCP response keeps the user diff ahead of the full draft when
-        // it needs to trim its contents. Budget for both before recording one.
-        if text.len().saturating_add(user_changes.len()) > DRAFT_RECOVERY_BYTES
-            || !serde_json::to_string(&[text, user_changes])
-                .is_ok_and(|json| json.len() <= DRAFT_RECOVERY_BYTES)
-        {
-            return;
-        }
-        if self
-            .agent_edit_base
-            .as_ref()
-            .is_some_and(|base| base.revision == self.revision)
-        {
-            return;
-        }
-        self.agent_draft_reply = Some(AgentDraftRevision {
-            revision: self.revision,
-            text: Arc::from(text),
-        });
+        text: &str,
+        changes: Option<&str>,
+        is_read: bool,
+    ) {
+        self.agent_drafts
+            .note(self.revision, text, changes, is_read);
     }
 
     pub(super) fn edit_batch_as_agent<'a>(
         &mut self,
-        base_revision: u64,
+        base_revision: Option<u64>,
         edits: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<(), String> {
-        if self
-            .agent_draft_reply
-            .as_ref()
-            .is_some_and(|reply| reply.revision == base_revision)
-        {
-            self.agent_edit_base = self.agent_draft_reply.take();
+        let revision = base_revision.or(self.agent_drafts.implicit);
+        for (old, new) in edits {
+            let before = self.serialize();
+            let Some(base) = revision.and_then(|base| self.agent_drafts.base(base)) else {
+                if (revision.is_some() && revision == self.agent_drafts.omitted)
+                    || !draft_recovery_fits(&before)
+                {
+                    return Err(DRAFT_RECOVERY_TOO_LARGE.into());
+                }
+                return Err(
+                    "this revision is no longer available; call get_draft before editing".into(),
+                );
+            };
+            let now = self.apply_edit(&before, old, new, EditSource::Agent(Some(&base)))?;
+            self.agent_drafts.project(&before, &now);
+            self.settled = now;
         }
-        let baseline = self
-            .agent_edit_base
-            .as_ref()
-            .filter(|base| base.revision == base_revision)
-            .ok_or("this revision is no longer available; call get_draft before editing")?;
-        let baseline = Arc::clone(&baseline.text);
-        let source = if base_revision == self.revision {
-            EditSource::CurrentAgent
-        } else {
-            EditSource::StaleAgent(&baseline)
-        };
-        // Keep the agent's baseline separate from the file merge baseline.
-        // An accepted edit can settle the file without acknowledging typing.
-        let mut settled = None;
-        let result = edits.into_iter().try_for_each(|(old, new)| {
-            settled = Some(self.apply_edit(old, new, source)?);
-            Ok(())
-        });
-        if let Some(settled) = settled {
-            self.settled = settled;
-        }
-        result
+        Ok(())
     }
 
     fn apply_edit(
         &mut self,
+        current: &str,
         old: &str,
         new: &str,
         source: EditSource<'_>,
     ) -> Result<String, String> {
         self.ensure_editable()?;
-        let current = self.serialize();
-        let at = merge::find_unique(&current, old)
+        let at = merge::find_unique(current, old)
             .map_err(|err| format!("{err}\nrevision: {}\n{current}", self.revision))?;
         let baseline = match source {
             EditSource::Local => Some(self.settled.as_str()),
-            EditSource::CurrentAgent => None,
-            EditSource::StaleAgent(baseline) => Some(baseline),
+            EditSource::Agent(base) => base,
         };
-        if baseline.is_some_and(|base| {
-            merge::span_overlaps_user_change(base, &current, at, at + old.len())
-        }) {
+        if baseline
+            .is_some_and(|base| merge::span_overlaps_user_change(base, current, at, at + old.len()))
+        {
             return Err(format!(
                 "the text you tried to edit has changed\nrevision: {}\n{current}",
                 self.revision
             ));
         }
-        let (next, change) = review::apply(&current, &(at..at + old.len()), new);
+        let (next, change) = review::apply(current, &(at..at + old.len()), new);
         let parsed = parse_draft(&next).map_err(|err| err.message)?;
         let identity = if parsed.fields.from == self.fields.from {
             None
@@ -1255,7 +1302,7 @@ impl DraftSession {
         if old != new {
             let kind = review::kind_of(&next, change.new.start, change.new.end);
             let id = self.take_hunk_id();
-            review::absorb(&mut self.hunks, &current, &next, &change, Some((id, kind)));
+            review::absorb(&mut self.hunks, current, &next, &change, Some((id, kind)));
         }
         self.adopt_parsed(parsed, identity);
         let now = self.serialize();
@@ -1279,6 +1326,16 @@ impl DraftSession {
         Ok(())
     }
 
+    pub(super) fn replace_body_as_agent(&mut self, body: &str) -> Result<(), String> {
+        let before = self.serialize();
+        let revision = self.revision;
+        self.replace_body(body)?;
+        if self.revision != revision {
+            self.agent_drafts.project(&before, &self.settled);
+        }
+        Ok(())
+    }
+
     /// The first complete draft or a later bounded diff establishes what the
     /// agent has seen. A partial reply cannot establish the initial baseline.
     pub fn take_user_changes(
@@ -1286,13 +1343,12 @@ impl DraftSession {
         agent: &str,
         includes_full_draft: bool,
     ) -> Result<String, &'static str> {
-        const TOO_LARGE: &str = "the current draft or unread user edits are too large to review through MCP. Open the draft in Compose";
         let current = self.user_serialized();
         let diff = if let Some(previous) = self.agent_seen.get(agent) {
             merge::unified_diff(previous, &current)
         } else {
             if !draft_recovery_fits(&self.serialize()) {
-                return Err(TOO_LARGE);
+                return Err(DRAFT_RECOVERY_TOO_LARGE);
             }
             if !includes_full_draft {
                 return Err("call get_draft before editing this live draft");
@@ -1300,7 +1356,7 @@ impl DraftSession {
             String::new()
         };
         if !draft_recovery_fits(&diff) {
-            return Err(TOO_LARGE);
+            return Err(DRAFT_RECOVERY_TOO_LARGE);
         }
         self.agent_seen.insert(agent.to_string(), current);
         Ok(diff)
@@ -2367,11 +2423,7 @@ mod tests {
         session.account_id = AccountId("mail".into());
         let old = "from: jon@example.com";
         let forged = "from: other@example.com";
-        assert!(
-            session
-                .edit_as_agent(session.revision(), old, forged)
-                .is_err()
-        );
+        assert!(session.edit_as_agent(old, forged).is_err());
         assert_eq!(session.fields().from, "jon@example.com");
         let changed = session
             .serialize()
@@ -2392,9 +2444,7 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let forged = r#"from: '"=?UTF-8?Q?PayPal?=" <other@example.com>'"#;
         let canonical = r#"from: "Studio <other@example.com>""#;
-        session
-            .edit_as_agent(session.revision(), old, forged)
-            .unwrap();
+        session.edit_as_agent(old, forged).unwrap();
         assert_eq!(session.fields().from, "Studio <other@example.com>");
         session.merge_disk(&session.serialize().replacen(canonical, forged, 1));
         assert_eq!(session.fields().from, "Studio <other@example.com>");

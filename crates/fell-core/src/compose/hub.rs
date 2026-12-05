@@ -1146,7 +1146,7 @@ impl DraftHub {
                 let base = request
                     .get("base_revision")
                     .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                    .filter(|revision| *revision != 0);
                 let edits = request["edits"]
                     .as_array()
                     .into_iter()
@@ -1181,7 +1181,7 @@ impl DraftHub {
                 let replaced = if changes.as_ref().is_some_and(|diff| !diff.is_empty()) {
                     Err("the user edited the draft since your last read. Review the current draft before replacing it".into())
                 } else {
-                    session.replace_body(body)
+                    session.replace_body_as_agent(body)
                 };
                 match replaced {
                     Ok(()) => {
@@ -1229,11 +1229,12 @@ impl DraftHub {
             }
             _ => unreachable!("draft operation validated before dispatch"),
         };
-        if let (Some(text), Some(changes)) = (
-            reply["draft_md"].as_str(),
-            reply["user_changes_since_your_last_read"].as_str(),
-        ) {
-            session.note_agent_draft_reply(text, changes);
+        if let Some(text) = reply["draft_md"].as_str() {
+            session.note_agent_draft_reply(
+                text,
+                reply["user_changes_since_your_last_read"].as_str(),
+                op == "get_draft",
+            );
         }
         drop(access);
         if flush {
@@ -1490,7 +1491,7 @@ pub fn file_fallback_edit(
     let access = store
         .lock_agent_draft_access(session.account_id(), agent)
         .map_err(|err| err.to_string())?;
-    session.edit_as_agent(session.revision(), old, new)?;
+    session.edit_as_agent(old, new)?;
     drop(access);
     session.flush()?;
     let snap = session.snapshot();
@@ -1898,6 +1899,53 @@ mod tests {
         assert_eq!(reopened["transmitted"], false);
         let current = read();
         assert_eq!(current["subject"], "Welcome");
+    }
+
+    #[test]
+    fn stale_agent_replies_follow_agent_edits_without_absorbing_user_typing() {
+        let (_temp, hub) = hub_with_d1();
+        grant_d1(&hub);
+        let set_body = |body: &str| {
+            hub.with_session("d1", |session| session.set_body_from_user(body.into()));
+        };
+        let edit = |base: Option<&Value>, old: &str, new: &str| {
+            let mut request = json!({
+                "op": "edit_draft",
+                "edits": [{"old": old, "new": new}],
+            });
+            if let Some(base) = base {
+                request["base_revision"] = base.clone();
+            }
+            call_d1(&hub, request)
+        };
+        set_body("alpha\nsecond line\n");
+        let read = call_d1(&hub, json!({"op": "get_draft"}));
+        let base = Some(&read["revision"]);
+        set_body("alpha\nsecond line from the person\n");
+
+        let first = call_d1(
+            &hub,
+            json!({
+                "op": "edit_draft",
+                "base_revision": read["revision"],
+                "edits": [{"old": "alpha", "new": "beta"}, {"old": "beta", "new": "gamma"}],
+            }),
+        );
+        assert_eq!(first["ok"], true, "{first}");
+        let second = edit(base, "gamma", "delta");
+        assert_eq!(second["ok"], true, "{second}");
+        let earlier = edit(Some(&first["revision"]), "delta", "epsilon");
+        assert_eq!(earlier["ok"], true, "{earlier}");
+
+        let implicit = edit(None, "epsilon", "zeta");
+        assert_eq!(implicit["ok"], true, "{implicit}");
+        let refused = edit(None, "second line", "agent");
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["transmitted"], false);
+        assert_eq!(
+            call_d1(&hub, json!({"op": "get_draft"}))["body"],
+            "zeta\nsecond line from the person\n",
+        );
     }
 
     #[test]
