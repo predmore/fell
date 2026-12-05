@@ -150,6 +150,21 @@ def collect(log, timeout, *, startup=False):
     return "timeout"
 
 
+def submit_smoke(pid, log):
+    key_input(pid, "-k", "Escape", "-s", "150", "-k", "i", "-s", "150",
+              "-M", "ctrl", "-k", "u", "-m", "ctrl", "-d", "8", SMOKE)
+    # A virtual keyboard can enter while the prompt is still processing
+    # the typed text. Verify the submission over ACP before waiting for it.
+    for _ in range(2):
+        key_input(pid, "-s", "250", "-k", "Return", "-s", "100")
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if '"event": "session/prompt"' in log.read_text(encoding="utf-8"):
+                return True
+            time.sleep(0.2)
+    return False
+
+
 def wait_for_window(process):
     deadline = time.monotonic() + 60
     while process.poll() is None and time.monotonic() < deadline:
@@ -333,10 +348,8 @@ def scenario(args, evidence, binary, profile, process, log, env):
         if status == "ready" and args.harness == "grok":
             status = "ACP session ready; Grok mail prompt skipped (see #917)"
         elif status == "ready":
-            key_input(process.pid, "-k", "Escape", "-s", "150", "-k", "i", "-s", "150",
-                      "-d", "8", SMOKE)
-            key_input(process.pid, "-k", "Return")
-            status = collect(log, args.timeout)
+            status = (collect(log, args.timeout) if submit_smoke(process.pid, log)
+                      else "the smoke prompt did not reach ACP")
             time.sleep(0.3)
         elif status == "timeout":
             status = "ACP session did not start"
