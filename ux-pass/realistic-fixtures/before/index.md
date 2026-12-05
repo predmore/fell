@@ -2,6 +2,8 @@
 
 Demo fixtures at `ef3bb7dfc32a2813534941f87f84b1950e426e6d` on `ux2/realistic-fixtures`. Captured in the isolated Fell Wayland session using the reader from `origin/main` at `30cdae03`.
 
+The 25 screenshots showing quote attributions and the keyboard recording were refreshed at `fba875c259252c2f76f37b1f7f5ab5c966b91e04` with full UTC dates.
+
 Start with `fell-dev demo`, wait for Inbox, and leave the default reader and image settings in place. Keys start in the Inbox list unless a row names an earlier reader state. Press `Esc` to return to the list before opening another fixture. Keep a short pause between key groups. The six new conversations follow the original eleven Inbox rows.
 
 | State | Keys | 1440 × 900 Tokyo Night | 1920 × 1080 Tokyo Night | 760 × 900 Tokyo Night | 1440 × 900 Catppuccin Latte |
