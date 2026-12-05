@@ -221,7 +221,7 @@ impl Estimate {
     pub(super) fn paper_width(&self, width: f32, font_size: f32, inset: bool) -> Option<f32> {
         let viewport = width.round() as i32;
         let index = self.layouts.partition_point(|(min, _)| *min <= viewport);
-        let mut layout = self.layouts[index - 1].1.as_ref()?;
+        let layout = self.layouts[index - 1].1.as_ref()?;
         let style = MeasureStyle {
             viewport: width,
             image_limit: f32::INFINITY,
@@ -234,40 +234,7 @@ impl Estimate {
             native_line_height: None,
             root_decimal_digits: 0,
         };
-        let mut available = width;
-        let mut outer = 0.;
-        // Newsletters often use a full-width table and cell to center a narrower
-        // paper. Follow that single wrapper chain to its first bounded box.
-        while let Layout::Flow(flow) = layout {
-            let absolute = |hint| matches!(hint, BoxWidth::Length(Length::Px(_) | Length::Em(_)));
-            let fills = |hint| matches!(hint, BoxWidth::Length(Length::Percent(100.)));
-            let (preferred, _, edges) = flow.horizontal_size(available, style);
-            if flow.width.is_some_and(absolute)
-                || flow.width.is_none_or(fills) && flow.max_width.is_some_and(absolute)
-            {
-                return Some(outer + preferred + edges);
-            }
-            // A tracking pixel alongside the wrapper does not set the paper width.
-            let mut children = flow
-                .children
-                .iter()
-                .filter(|child| !child.is_one_pixel_image(preferred, style));
-            let (Some(child), None) = (children.next(), children.next()) else {
-                break;
-            };
-            if !flow.width.is_none_or(fills) {
-                break;
-            }
-            let spacing = if flow.kind == FlowKind::Table {
-                2. * flow.gap[1].resolve(preferred, flow.border.font_size(style))
-            } else {
-                0.
-            };
-            outer += edges + spacing;
-            available = (preferred - spacing).max(1.);
-            layout = child;
-        }
-        None
+        layout.bounded_paper_width(width, style)
     }
 
     pub(super) fn height_at_size(
@@ -1860,10 +1827,18 @@ enum ReaderMarginTop {
     ParagraphGap,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PaperWidth {
+    Bounded,
+    Wrapper,
+    Unknown,
+}
+
 #[derive(Debug)]
 struct Flow {
     children: Vec<Layout>,
     kind: FlowKind,
+    paper_width: PaperWidth,
     width: Option<BoxWidth>,
     min_width: Option<BoxWidth>,
     max_width: Option<BoxWidth>,
@@ -2705,9 +2680,27 @@ impl Layout {
         } else {
             [ZERO; 2]
         };
+        let max_width = html::declared_value(&style, "max-width").and_then(BoxWidth::parse);
+        let absolute = |hint| matches!(hint, BoxWidth::Length(Length::Px(_) | Length::Em(_)));
+        let fills_parent = authored_width
+            .is_none_or(|hint| matches!(hint, BoxWidth::Length(Length::Percent(100.))));
+        let paper_width = if authored_width.is_some_and(absolute)
+            || fills_parent && max_width.is_some_and(absolute)
+        {
+            PaperWidth::Bounded
+        } else if fills_parent
+            && children.iter().any(|child| {
+                matches!(child, Self::Flow(flow) if !matches!(flow.paper_width, PaperWidth::Unknown))
+            })
+        {
+            PaperWidth::Wrapper
+        } else {
+            PaperWidth::Unknown
+        };
         Some(Self::Flow(Box::new(Flow {
             children,
             kind,
+            paper_width,
             width: authored_width,
             // Fixed columns use the table width and column hints. WebKit
             // ignores a cell's min-width when assigning it a column.
@@ -2716,7 +2709,7 @@ impl Layout {
             } else {
                 html::declared_value(&style, "min-width").and_then(BoxWidth::parse)
             },
-            max_width: html::declared_value(&style, "max-width").and_then(BoxWidth::parse),
+            max_width,
             padding,
             default_body_padding,
             margin,
@@ -2732,6 +2725,82 @@ impl Layout {
             reader_paragraph_bottom,
             reader_list_indent,
         })))
+    }
+
+    fn bounded_paper_width(&self, width: f32, style: MeasureStyle) -> Option<f32> {
+        let Self::Flow(flow) = self else {
+            return None;
+        };
+        if matches!(flow.paper_width, PaperWidth::Unknown) {
+            return None;
+        }
+        let (preferred, _, edges) = flow.horizontal_size(width, style);
+        if matches!(flow.paper_width, PaperWidth::Bounded) {
+            return Some(preferred + edges);
+        }
+        let spacing = if flow.kind == FlowKind::Table {
+            2. * flow.gap[1].resolve(preferred, flow.border.font_size(style))
+        } else {
+            0.
+        };
+        let available = (preferred - spacing).max(1.);
+        // Follow the widest bounded child through full-width wrappers. A
+        // footer can share the paper if it fits without rewrapping.
+        let (index, paper) = flow
+            .children
+            .iter()
+            .enumerate()
+            .filter_map(|(index, child)| {
+                Some((index, child.bounded_paper_width(available, style)?))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))?;
+        let side_by_side = matches!(flow.kind, FlowKind::Row | FlowKind::TableRow);
+        flow.children
+            .iter()
+            .enumerate()
+            .all(|(sibling, child)| {
+                sibling == index || child.fits_beside_paper(paper, available, style, side_by_side)
+            })
+            .then_some(paper + edges + spacing)
+    }
+
+    fn fits_beside_paper(
+        &self,
+        paper: f32,
+        available: f32,
+        style: MeasureStyle,
+        side_by_side: bool,
+    ) -> bool {
+        if self.is_one_pixel_image(available, style) {
+            return true;
+        }
+        let limit = paper + FIT_ROUNDING_ALLOWANCE;
+        if self.overflow_width(paper, style) > limit {
+            return false;
+        }
+        if let Self::Image {
+            width,
+            width_percent,
+            padding,
+            margin,
+            border,
+            ..
+        } = self
+        {
+            let font = border.font_size(style);
+            let [_, right, _, left] = insets(*padding, border.pixels(style), available, font);
+            let margins = margin[1].resolve(available, font) + margin[3].resolve(available, font);
+            return !side_by_side
+                && width_percent.map_or(*width, |share| available * share)
+                    + left
+                    + right
+                    + margins
+                    <= limit;
+        }
+        let height = self.measure(available, style).outer_height();
+        height <= 1.
+            || !side_by_side
+                && self.measure(paper, style).outer_height() <= height + FIT_ROUNDING_ALLOWANCE
     }
 
     fn overflow_width(&self, width: f32, style: MeasureStyle) -> f32 {
@@ -3431,6 +3500,24 @@ fn the_newsletter_paper_width_comes_from_its_inner_wrapper() {
 fn a_tracking_pixel_does_not_hide_the_newsletter_paper_width() {
     let mail = WebMail::prepare(include_str!("../../fixtures/corpus/esp-marketing.html"));
     assert_eq!(mail.paper_width(1080., 15., true), Some(624.));
+}
+
+#[cfg(test)]
+#[test]
+fn a_footer_table_can_share_the_newsletter_paper() {
+    let paper = concat!(
+        "<table width='100%' cellspacing='0'><tr><td align='center' style='padding:0'>",
+        "<table style='width:100%;max-width:620px' cellspacing='0'>",
+        "<tr><td>Newsletter</td></tr></table></td></tr></table>",
+    );
+    let footer = "<table width='100%' cellspacing='0'><tr><td>Unsubscribe</td></tr></table>";
+    for html in [format!("{paper}{footer}"), format!("{footer}{paper}")] {
+        let mail = WebMail::prepare(&html);
+        assert_eq!(mail.paper_width(1000., 13., false), Some(620.));
+    }
+    let article = "A separate paragraph keeps going. ".repeat(12);
+    let mail = WebMail::prepare(&format!("{paper}<p>{article}</p>"));
+    assert_eq!(mail.paper_width(1000., 13., false), None);
 }
 
 #[cfg(test)]

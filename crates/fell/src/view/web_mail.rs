@@ -47,14 +47,14 @@ pub(super) fn paper_column(
     if wide {
         return frame;
     }
-    let authored = body
-        .web
-        .paper_width(frame.width, ui_px, body.suggested == RenderMode::Web);
-    let width = authored
-        .unwrap_or_else(|| crate::render::reading_measure(ui_px))
-        .min(frame.width)
-        .max(1.);
-    let inset = frame.inset + authored.map_or(0., |_| (frame.width - width).max(0.) / 2.);
+    let Some(authored) =
+        body.web
+            .paper_width(frame.width, ui_px, body.suggested == RenderMode::Web)
+    else {
+        return frame;
+    };
+    let width = authored.min(frame.width).max(1.);
+    let inset = frame.inset + (frame.width - width).max(0.) / 2.;
     ReaderColumn { width, inset }
 }
 
@@ -3477,18 +3477,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fluid_web_mail_keeps_the_reading_measure_even_with_author_colors() {
-        let fluid = crate::mail_body::prepare_html("<p style='color:#333'>Story</p>", &[]);
-        assert!(fluid.web.has_author_colors());
-        assert_eq!(paper_width(&fluid, 765., 15., false), 600.);
-        assert_eq!(paper_width(&fluid, 1080., 15., false), 600.);
-        assert_eq!(paper_width(&fluid, 450., 15., false), 450.);
-        assert_eq!(paper_width(&fluid, 1080., 15., true), 1080.);
-        let frame = ReaderColumn {
-            width: 1080.,
-            inset: 32.,
-        };
-        assert_eq!(paper_column(&fluid, frame, 15., false).inset, frame.inset);
+    fn web_mail_without_a_bounded_paper_uses_the_reader_frame() {
+        for source in ["<p>Story</p>", "<p style='color:#333'>Story</p>"] {
+            let fluid = crate::mail_body::prepare_html(source, &[]);
+            let frame = ReaderColumn {
+                width: 1080.,
+                inset: 32.,
+            };
+            let paper = paper_column(&fluid, frame, 13., false);
+            assert_eq!((paper.width, paper.inset), (frame.width, frame.inset));
+        }
     }
 
     #[test]

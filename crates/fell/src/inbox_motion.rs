@@ -8,7 +8,9 @@
 //! positions from before the change.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{Pixels, Size};
@@ -288,6 +290,7 @@ pub struct InboxMotion {
     pub list_glide: Option<Glide>,
     /// The conversation gliding to a page or a message.
     pub conv_glide: Option<Glide>,
+    subject_rule_scroll: Rc<Cell<bool>>,
     subject_rule: (bool, Option<(f32, Transition)>),
     last_worker_outage: Option<Worker>,
     sync_in: Option<Transition>,
@@ -455,6 +458,7 @@ impl InboxMotion {
             list: None,
             list_glide: None,
             conv_glide: None,
+            subject_rule_scroll: Rc::default(),
             subject_rule: (false, None),
             last_worker_outage: None,
             sync_in: None,
@@ -798,7 +802,12 @@ impl InboxMotion {
         self.reading_slide.is_some() || self.reading_reflow.is_some()
     }
 
-    pub fn subject_rule(&mut self, scrolled: bool, now: Instant) -> (f32, bool) {
+    pub fn subject_rule_scroll(&self) -> Rc<Cell<bool>> {
+        self.subject_rule_scroll.clone()
+    }
+
+    pub fn subject_rule(&mut self, reader_visible: bool, now: Instant) -> (f32, bool) {
+        let scrolled = reader_visible && self.subject_rule_scroll.get();
         let (shown, fade) = &mut self.subject_rule;
         let opacity = |shown, fade: Option<(f32, Transition)>| {
             let target = f32::from(shown);
@@ -868,6 +877,7 @@ impl InboxMotion {
         fade: Duration,
     ) {
         session.set_messages(messages);
+        self.subject_rule_scroll = Rc::default();
         self.subject_rule = (false, None);
         self.arrival = None;
         self.arrival_pending = Some(fade);
@@ -1985,26 +1995,46 @@ mod tests {
     fn the_subject_rule_fades_and_continues_from_its_current_opacity() {
         let now = Instant::now();
         let mut state = InboxMotion::new(Motion::new(true));
-        assert_eq!(state.subject_rule(false, now), (0., false));
+        let scroll = state.subject_rule_scroll();
+        assert_eq!(state.subject_rule(true, now), (0., false));
+        scroll.set(true);
         assert_eq!(state.subject_rule(true, now), (0., true));
         let halfway = now + motion::FADE / 2;
         let (alpha, _) = state.subject_rule(true, halfway);
         assert!((0. ..1.).contains(&alpha));
-        assert_eq!(state.subject_rule(false, halfway), (alpha, true));
+        scroll.set(false);
+        assert_eq!(state.subject_rule(true, halfway), (alpha, true));
         assert_eq!(
-            state.subject_rule(false, halfway + motion::FADE),
+            state.subject_rule(true, halfway + motion::FADE),
             (0., false)
         );
 
-        let next = halfway + motion::FADE;
-        state.subject_rule(true, next);
-        assert_eq!(state.subject_rule(true, next + motion::FADE), (1., false));
-        state.show_thread(&mut session(), Vec::new(), motion::QUICK);
-        assert_eq!(state.subject_rule(false, next + motion::FADE), (0., false));
-
         let mut reduced = InboxMotion::new(Motion::new(false));
+        let scroll = reduced.subject_rule_scroll();
+        scroll.set(true);
         assert_eq!(reduced.subject_rule(true, now), (1., false));
-        assert_eq!(reduced.subject_rule(false, now), (0., false));
+        scroll.set(false);
+        assert_eq!(reduced.subject_rule(true, now), (0., false));
+    }
+
+    #[test]
+    fn a_new_subject_waits_for_its_own_scroll_measurement() {
+        let now = Instant::now();
+        let mut state = InboxMotion::new(Motion::new(true));
+        let previous_scroll = state.subject_rule_scroll();
+        previous_scroll.set(true);
+        assert_eq!(state.subject_rule(true, now), (0., true));
+        let opened = now + motion::FADE;
+        assert_eq!(state.subject_rule(true, opened), (1., false));
+
+        state.show_thread(&mut session(), Vec::new(), motion::QUICK);
+        previous_scroll.set(true);
+        assert_eq!(state.subject_rule(true, opened), (0., false));
+        let current_scroll = state.subject_rule_scroll();
+        current_scroll.set(false);
+        assert_eq!(state.subject_rule(true, opened + motion::FADE), (0., false));
+        current_scroll.set(true);
+        assert_eq!(state.subject_rule(true, opened + motion::FADE), (0., true));
     }
 
     #[test]

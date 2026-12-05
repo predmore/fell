@@ -129,6 +129,7 @@ impl CachedPreview {
                 .preview_key
                 .as_ref()
                 .map_or(0., |key| key.subject_rule),
+            subject_rule_scroll: Some(inbox.motion.subject_rule_scroll()),
             // The outer pane owns the shield when the preview is stale.
             preview_current: true,
             match_line: inbox.search_view.match_frame.clone(),
@@ -2454,6 +2455,63 @@ mod tests {
             assert_eq!(frame.height, 1.);
             assert!(frame.outgoing.is_none());
         });
+    }
+
+    #[test]
+    fn the_subject_rule_fade_keeps_the_search_preview_cached() {
+        let (mut app, handle) = super::super::tests::pending_inbox();
+        app.simulate_window_resize(handle.into(), size(px(1440.), px(900.)));
+        handle
+            .update(&mut app, |inbox, _, cx| {
+                inbox.motion.motion = motion::Motion::new(false);
+                inbox.first_preview = FirstPreview::Off;
+                inbox.settle_pending_bodies();
+                inbox.session.pane = Pane::List;
+                let thread = inbox.session.threads[0].id.clone();
+                inbox.session.message_cursor = inbox.session.messages.len() - 1;
+                let message = inbox.session.messages.last_mut().unwrap();
+                message.expanded = true;
+                message.rich = Rich::Plain;
+                message.body.blocks = vec![BodyBlock::Text("Reader text".into()); 80];
+                let message = MessageId::new(&message.id);
+                let search = inbox.session.search.insert(Search::default());
+                search.editing = true;
+                search.hits.insert(
+                    thread,
+                    crate::model::search::Hit {
+                        message,
+                        related: false,
+                        preview: None,
+                        folder: None,
+                    },
+                );
+                inbox.settle_motion();
+                cx.notify();
+            })
+            .unwrap();
+        let window: gpui::AnyWindowHandle = handle.into();
+        window
+            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        handle
+            .update(&mut app, |inbox, _, cx| {
+                assert!(inbox.search_view.preview_key.is_some());
+                inbox.motion.motion = motion::Motion::new(true);
+                inbox.release_landing();
+                inbox.conv_scroll.set_offset(point(px(0.), px(-40.)));
+                inbox.motion.subject_rule_scroll().set(true);
+                cx.notify();
+            })
+            .unwrap();
+        window
+            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        handle
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.motion.subject_rule(true, inbox.frame_now).1);
+                assert!(inbox.search_view.preview_key.is_some());
+            })
+            .unwrap();
     }
 
     #[test]

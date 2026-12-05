@@ -3101,7 +3101,10 @@ mod tests {
         let prepare = |html| {
             crate::mail_body::prepare_html(html, &[("Subject".into(), "Re: Pier map".into())])
         };
-        let body = prepare(html);
+        // Give the Web paper its own bound so both readers wrap at the
+        // same measure even when the structural frame is wider.
+        let bounded = format!("<style>body {{ max-width:600px }}</style>{html}");
+        let body = prepare(&bounded);
         assert!(body.web.mapped_history());
         let style = fell_render::WebTextStyle {
             // GPUI's test shaper advances ASCII by 0.6 em. Use a WebKit face

@@ -7775,7 +7775,7 @@ impl Render for Inbox {
         self.conv_message_start = usize::from(note_slot) + usize::from(summary.is_some());
         let (subject_rule, subject_rule_animating) = self
             .motion
-            .subject_rule(panes.1 && clamped_offset(&self.conv_scroll) < px(-0.5), now);
+            .subject_rule(panes.1 && !picker_holds_reader, now);
         let opening_title = self.active_opening_reader();
         // The pane transition already provides the narrow reader's title fade.
         let animate_title = width >= present::NARROW_WIDTH && animate;
@@ -7845,6 +7845,8 @@ impl Render for Inbox {
             continuation_key,
             syncing: self.pending_bodies.downloading(&self.session.sync),
             subject_rule,
+            subject_rule_scroll: (panes.1 && !picker_holds_reader)
+                .then(|| self.motion.subject_rule_scroll()),
             missing_fade: self.pending_bodies.fade(now),
             feedback,
             agent_note,
@@ -7990,7 +7992,6 @@ impl Render for Inbox {
         let (merge_feedback, merge_animating) = self.merge_feedback(real);
         self.account_arrival = self.account_arrival.filter(|fade| fade.running(now));
         let animating = self.motion.tick(now)
-            | subject_rule_animating
             | opening_title_animating
             | (opening_pending && opening_notice.is_some_and(|progress| progress < 1.))
             | frame_readout.as_ref().is_some_and(|frame| frame.animating)
@@ -8039,7 +8040,7 @@ impl Render for Inbox {
             | self.search_view.animating(now)
             | (self.session.overlay == Overlay::Help && self.help_scroll.running(now))
             | self.reader_selection.animating(now);
-        if animating || guarding_switch {
+        if animating || guarding_switch || subject_rule_animating {
             window.request_animation_frame();
         } else {
             self.motion.clock.idle();
@@ -8585,6 +8586,7 @@ struct ConvFrame {
     opening_card: Option<OpeningCard>,
     title_opacity: Option<f32>,
     subject_rule: f32,
+    subject_rule_scroll: Option<Rc<Cell<bool>>>,
     preview_current: bool,
     quiet_preview: bool,
     match_line: search::MatchLineFrame,
@@ -13662,12 +13664,15 @@ fn conversation(
             }
         })
         .when_some(
-            scroll.clone().filter(|_| leaving.is_none()),
-            |content, scroll| {
-                let scrolled = clamped_offset(&scroll) < px(-0.5);
+            scroll
+                .clone()
+                .filter(|_| leaving.is_none())
+                .zip(frame.subject_rule_scroll.clone()),
+            |content, (scroll, shown)| {
                 content.on_children_prepainted(move |_, window, _| {
-                    // Landing and viewport clamping may move the scroll handle in prepaint.
-                    if scrolled != (clamped_offset(&scroll) < px(-0.5)) {
+                    // The scrollport has landed and clamped this thread's offset.
+                    let scrolled = clamped_offset(&scroll) < px(-0.5);
+                    if shown.replace(scrolled) != scrolled {
                         window.request_animation_frame();
                     }
                 })
@@ -25836,7 +25841,7 @@ mod tests {
         for (window, inset, frame_width) in
             [(1440., 32., 775.), (1920., 32., 1080.), (760., 24., 712.)]
         {
-            let split = if window < present::NARROW_WIDTH {
+            let split = if window < crate::present::NARROW_WIDTH {
                 0.
             } else {
                 super::list_width(window, None) + super::SPLITTER_PX
