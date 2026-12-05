@@ -32,3 +32,10 @@ At 1920 × 1080, the automatic list is 600 px wide. The reader frame starts 32 p
 
 - [Offsite thread at the top](after-rebase/1920-thread12-top.png)
 - [Centered Silt & Spindle newsletter](after-rebase/1920-newsletter.png)
+
+## Full-width reading mode
+
+Open the Q1 offsite thread with `subject:"Q1 offsite"`, focus the reader, and press `z`. At both widths the reader starts 32 px from the window edge and the frame is 1080 px wide.
+
+- [Offsite thread in reading mode at 1920 × 1080](reading-mode/1920-offsite.png)
+- [Offsite thread in reading mode at 1440 × 900](reading-mode/1440-offsite.png)
