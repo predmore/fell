@@ -8085,6 +8085,7 @@ impl Render for Inbox {
         self.account_arrival = self.account_arrival.filter(|fade| fade.running(now));
         let animating = self.motion.tick(now)
             | (panes.1 && !picker_holds_reader && self.message_folds.running())
+            | conv.reply_bar.as_ref().is_some_and(|bar| bar.fading(now))
             | opening_title_animating
             | (opening_pending && opening_notice.is_some_and(|progress| progress < 1.))
             | frame_readout.as_ref().is_some_and(|frame| frame.animating)
@@ -13933,7 +13934,18 @@ fn conversation(
         .map_or(frame.reply_bar.as_ref(), |(reader, _)| {
             reader.reply_bar.as_ref()
         })
-        .map(|bar| reply_bar::render(theme, session, columns, bar, bar_alpha, live, window, cx));
+        .map(|bar| {
+            reply_bar::render(
+                theme,
+                session,
+                columns,
+                bar,
+                (bar_alpha, now),
+                live,
+                window,
+                cx,
+            )
+        });
     div()
         .id("conversation")
         .relative()

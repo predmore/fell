@@ -7,6 +7,8 @@
 //! counts and chord prefixes stay Vim's in the reader, so the reply key is
 //! the keyboard's way in and the bar is its hint and pointer target.
 
+use std::time::Instant;
+
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -15,6 +17,7 @@ use gpui::{
 
 use crate::keymap::{self, Action, Binding, SeqMatch};
 use crate::model::{Overlay, Session};
+use crate::present::Pane;
 use crate::ui_scale::space;
 
 use super::{
@@ -33,6 +36,8 @@ pub(super) struct ReplyBar {
     /// still catching up with the selection or shows a stale search
     /// preview: the field stays, empty, so nothing shifts.
     target: Option<ReplyTarget>,
+    on_fold: bool,
+    field_fade: Option<(f32, motion::Transition)>,
     keys_active: bool,
     reply_key_claimed: bool,
 }
@@ -42,6 +47,19 @@ struct ReplyTarget {
     thread: String,
     id: String,
     sender: String,
+}
+
+impl ReplyBar {
+    fn field_opacity(&self, now: Instant) -> f32 {
+        let target = 1. - f32::from(self.on_fold);
+        self.field_fade.map_or(target, |(from, fade)| {
+            motion::lerp(from, target, fade.progress(now))
+        })
+    }
+
+    pub(super) fn fading(&self, now: Instant) -> bool {
+        self.field_fade.is_some_and(|(_, fade)| fade.running(now))
+    }
 }
 
 impl Inbox {
@@ -59,17 +77,38 @@ impl Inbox {
         self.session
             .cursor_thread()
             .filter(|row| row.draft.is_none())?;
-        let target = self
+        let current = self
             .open_thread
             .as_ref()
-            .filter(|thread| preview_current && Some(*thread) == self.session.cursor_id.as_ref())
-            .and_then(|thread| {
-                let message = self.session.reply_target_at(self.reply_bar_cursor())?;
-                Some(ReplyTarget {
-                    thread: thread.clone(),
-                    id: message.id.clone(),
-                    sender: message.sender.clone(),
-                })
+            .filter(|thread| preview_current && Some(*thread) == self.session.cursor_id.as_ref());
+        let cursor = self.reply_bar_cursor();
+        let target = current.and_then(|thread| {
+            let message = self.session.reply_target_at(cursor)?;
+            Some(ReplyTarget {
+                thread: thread.clone(),
+                id: message.id.clone(),
+                sender: message.sender.clone(),
+            })
+        });
+        // A fold row has no reply target. Keep the viewport height while
+        // taking away the field, so it never looks like an empty input.
+        let on_fold = current.is_some()
+            && self.session.pane == Pane::Conversation
+            && target.is_none()
+            && self.session.messages.get(cursor).is_some();
+        let now = self.frame_now;
+        let field_fade = self
+            .painted_reply_bar
+            .as_ref()
+            .filter(|_| self.motion.motion.enabled())
+            .and_then(|previous| {
+                if previous.on_fold == on_fold {
+                    return previous.field_fade.filter(|(_, fade)| fade.running(now));
+                }
+                self.motion
+                    .motion
+                    .start(motion::FADE, now)
+                    .map(|fade| (previous.field_opacity(now), fade))
             });
         let keys_active = target.is_some()
             && self.session.overlay == Overlay::None
@@ -86,6 +125,8 @@ impl Inbox {
             });
         Some(ReplyBar {
             target,
+            on_fold,
+            field_fade,
             keys_active,
             reply_key_claimed,
         })
@@ -177,7 +218,7 @@ pub(super) fn render(
     session: &Session,
     columns: ReaderColumns,
     bar: &ReplyBar,
-    alpha: f32,
+    (alpha, now): (f32, Instant),
     live: Live,
     window: &Window,
     cx: &mut Context<Inbox>,
@@ -317,6 +358,7 @@ pub(super) fn render(
     let bar_id = target.map_or(bar_id.clone(), |target| {
         ElementId::from((bar_id, target.thread.clone()))
     });
+    let field_opacity = bar.field_opacity(now);
     div()
         .id(bar_id)
         .when(alpha < 1., |bar| bar.opacity(alpha))
@@ -337,6 +379,7 @@ pub(super) fn render(
                 .bg(rgb(fill))
                 .text_size(px(text_px))
                 .overflow_hidden()
+                .when(field_opacity < 1., |field| field.opacity(field_opacity))
                 .when(clickable, |field| {
                     field.hover(|style| {
                         style.border_color(rgb(motion::mix(theme.border, theme.accent, 0.6)))
