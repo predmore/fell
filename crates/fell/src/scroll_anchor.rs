@@ -931,15 +931,15 @@ impl WebBodyPosition {
         &self,
         picture: &crate::render::webview::Snapshot,
         outgoing: Option<&crate::render::webview::Snapshot>,
-        card: f32,
+        frame: f32,
         replacement: bool,
         progress: f32,
     ) -> WebBodyProbes {
         WebBodyProbes {
             previous: self.clone(),
             body: LayoutSlot::default(),
-            raster: Rc::new(WebRasterGeometry::new(picture, card)),
-            outgoing: outgoing.map(|picture| Rc::new(WebRasterGeometry::new(picture, card))),
+            raster: Rc::new(WebRasterGeometry::new(picture, frame)),
+            outgoing: outgoing.map(|picture| Rc::new(WebRasterGeometry::new(picture, frame))),
             replacement,
             progress,
             revoked: None,
@@ -1082,7 +1082,8 @@ impl WebBodyProbes {
 }
 
 impl WebRasterGeometry {
-    fn new(picture: &crate::render::webview::Snapshot, card: f32) -> Self {
+    fn new(picture: &crate::render::webview::Snapshot, frame: f32) -> Self {
+        let card = picture.slot_width(frame);
         Self {
             image: Arc::downgrade(&picture.image),
             anchors: picture.scroll_anchors.clone(),

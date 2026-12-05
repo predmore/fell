@@ -58,6 +58,14 @@ pub(super) fn paper_column(
     ReaderColumn { width, inset }
 }
 
+pub(super) fn snapshot_column(picture: &Snapshot, frame: ReaderColumn) -> ReaderColumn {
+    // The paper estimate sizes the loading placeholder. The capture can
+    // include content extending beyond the authored box.
+    let width = picture.slot_width(frame.width);
+    let inset = frame.inset + (frame.width - width) / 2.;
+    ReaderColumn { width, inset }
+}
+
 mod image_downloads;
 mod native_images;
 
@@ -1180,8 +1188,7 @@ impl Frame {
         }
         match &self.body {
             Body::Web(picture)
-                if !picture.clipped
-                    && (picture.wide || picture.display_width(width) < 0.8 * picture.css_width) =>
+                if !picture.clipped && (picture.wide || width < 0.8 * picture.css_width) =>
             {
                 Some(SIMPLE_VIEW)
             }
@@ -2207,7 +2214,8 @@ impl Reader {
             if let (Some(key), Body::Web(picture), None) =
                 (&shown.picture_key, &shown.body, shown.fade)
             {
-                let height = picture.display_height(key.width as f32)
+                let width = picture.slot_width(key.viewport_width() as f32);
+                let height = picture.display_height(width)
                     + if picture.clipped {
                         crate::render::CLIP_NOTICE_HEIGHT
                     } else {
@@ -2635,7 +2643,6 @@ impl Reader {
             }
             let mut frame = shown.frame(now);
             if let Body::Web(picture) = &frame.body {
-                let paper = paper_width(body, card_width, theme.ui_px, picture.wide);
                 if key.mail.has_remote_images() {
                     let position = shown.web_position.get_or_insert_with(Default::default);
                     frame.web_probes = Some(
@@ -2646,13 +2653,14 @@ impl Reader {
                                     Body::Web(picture) => Some(picture),
                                     _ => None,
                                 }),
-                                paper,
+                                card_width,
                                 image_replacement,
                                 frame.height_progress,
                             )
                             .with_reader_line(key.text.as_ref().map(|text| {
+                                let width = picture.slot_width(card_width);
                                 px(fell_render::reader_line_height(text.size)
-                                    * picture.display_width(paper)
+                                    * picture.display_width(width)
                                     / picture.css_width)
                             }))
                             .with_revocation(shown.revoke_scroll.clone()),
@@ -3516,6 +3524,109 @@ mod tests {
             let wide = paper_column(&bounded, frame, 15., true);
             assert_eq!((wide.width, wide.inset), (frame.width, frame.inset));
         }
+    }
+
+    #[test]
+    fn overflowing_html_paper_draws_and_hits_links_at_the_captured_width() {
+        use gpui::{TestAppContext, VisualTestContext, size};
+
+        struct Preview {
+            picture: Snapshot,
+            frame: ReaderColumn,
+        }
+
+        impl gpui::Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let column = snapshot_column(&self.picture, self.frame);
+                div().child(column.place(crate::render::web_snapshot(
+                    &self.picture,
+                    column.width,
+                    0xffffff,
+                    0x444444,
+                    Some(("overflowing-paper", 0x2244cc)),
+                    None,
+                    (0., None),
+                )))
+            }
+        }
+
+        webview::run_webkit_test(
+            "view::web_mail::tests::overflowing_html_paper_draws_and_hits_links_at_the_captured_width",
+            || {
+                let body = crate::mail_body::prepare_html(
+                    concat!(
+                        "<body style='margin:0;padding:0'><div style='width:600px;background:white'>",
+                        "<img width='800' height='60' style='display:block;max-width:none' src='data:image/png;base64,",
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPocdQCAAJUAPgArc2MAAAAAElFTkSuQmCC'>",
+                        "<a style='margin-left:480px' href='https://example.test/story'>Story</a></div></body>",
+                    ),
+                    &[],
+                );
+                for (width, wide) in [(1000, false), (700, false), (700, true)] {
+                    let frame = ReaderColumn {
+                        width: width as f32,
+                        inset: 32.,
+                    };
+                    assert_eq!(paper_width(&body, frame.width, 15., false), 600.);
+                    let paper = paper_width(&body, frame.width, 15., wide) as i32;
+                    let picture = futures::executor::block_on(webview::render(WebRequest {
+                        html: body.web.page("light", |_| None),
+                        width: paper,
+                        viewport_width: (paper != width).then_some(width),
+                        background: Some(0xffffff),
+                        output: WebOutput { wide, scale: 1. },
+                    }))
+                    .unwrap()
+                    .expect("WebKit painted the overflowing paper");
+                    assert_eq!(picture.wide, wide);
+                    // The capture includes the 800 px image and WebKit's gutters.
+                    assert!(
+                        (800. ..=828.).contains(&picture.css_width),
+                        "{}",
+                        picture.css_width
+                    );
+                    let expected_width = picture.css_width.min(frame.width);
+                    let expected_inset = frame.inset + (frame.width - expected_width) / 2.;
+                    let column = snapshot_column(&picture, frame);
+                    assert_eq!(
+                        (column.width, column.inset),
+                        (expected_width, expected_inset)
+                    );
+                    assert!(
+                        (picture.display_height(column.width)
+                            - picture.height * expected_width / picture.width)
+                            .abs()
+                            < 0.01
+                    );
+
+                    let [link] = picture.links.as_ref() else {
+                        panic!("expected one captured link");
+                    };
+                    assert_eq!(link.href, "https://example.test/story");
+                    let [x, y, w, h] = link.rects[0];
+                    let scale = expected_width / picture.width;
+                    let mut app = TestAppContext::single();
+                    let preview = app.add_window(|_, _| Preview { picture, frame });
+                    let mut window = VisualTestContext::from_window(preview.into(), &app);
+                    window.simulate_resize(size(px(frame.width + 2. * frame.inset), px(300.)));
+                    window.update(|window, cx| window.draw(cx).clear());
+                    let hit = window
+                        .debug_bounds("mail-link-hit-0-0")
+                        .expect("the rendered link fragment has a hit rectangle");
+                    for (actual, expected) in [
+                        (hit.left(), expected_inset + x * scale),
+                        (hit.top(), y * scale),
+                        (hit.size.width, w * scale),
+                        (hit.size.height, h * scale),
+                    ] {
+                        assert!(
+                            (actual - px(expected)).abs() <= px(1.),
+                            "{width}px frame, Wide={wide}: expected {expected}px, got {hit:?}",
+                        );
+                    }
+                }
+            },
+        );
     }
 
     fn malformed_native_image() -> remote_images::UnavailableImages {

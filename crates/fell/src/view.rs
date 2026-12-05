@@ -14736,18 +14736,7 @@ fn expanded_message(
                     .web
                     .get(&message.id)
                     .filter(|_| live.0)
-                    .and_then(|frame| {
-                        let Rich::Html(body) = &message.rich else {
-                            return None;
-                        };
-                        let width = web_mail::paper_width(
-                            body,
-                            columns.card.width,
-                            theme.ui_px,
-                            frame.selected_wide,
-                        );
-                        frame.view_action(width)
-                    })
+                    .and_then(|frame| frame.view_action(columns.card.width))
                     .map(|label| WebHeaderAction {
                         label,
                         inbox: cx.entity().downgrade(),
@@ -15249,7 +15238,7 @@ fn web_message_body(
             }
         }
         Body::Web(picture) => {
-            let paper = web_mail::paper_column(body, folds.columns.card, theme.ui_px, picture.wide);
+            let paper = web_mail::snapshot_column(picture, folds.columns.card);
             let continuation = picture.clipped.then(|| {
                 let id = message.id.clone();
                 crate::render::web_continuation_row(
@@ -15822,12 +15811,7 @@ pub(crate) fn gmail_reply_geometry(
                     div()
                         .text_size(px(theme.ui_px))
                         .when(web, |reply| {
-                            let paper = web_mail::paper_column(
-                                body,
-                                columns.card,
-                                theme.ui_px,
-                                snapshot.wide,
-                            );
+                            let paper = web_mail::snapshot_column(snapshot, columns.card);
                             reply.child(paper.place(crate::render::web_snapshot(
                                 snapshot,
                                 paper.width,

@@ -50,6 +50,14 @@ pub(crate) fn wide_display_scale(card: f32, document: f32) -> f32 {
 }
 
 impl Snapshot {
+    pub(crate) fn slot_width(&self, frame: f32) -> f32 {
+        if self.wide {
+            frame
+        } else {
+            self.css_width.min(frame)
+        }
+    }
+
     pub fn display_width(&self, card: f32) -> f32 {
         if self.wide {
             self.css_width * wide_display_scale(card, self.css_width)
@@ -1284,6 +1292,9 @@ fn snapshot_links(
 }
 
 #[cfg(test)]
+pub(crate) use tests::run_webkit_test;
+
+#[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
     use std::net::{TcpListener, UdpSocket};
@@ -1900,7 +1911,7 @@ mod tests {
         );
     }
 
-    fn run_webkit_test(test: &str, check: fn()) {
+    pub(crate) fn run_webkit_test(test: &str, check: fn()) {
         use fell_core::test_support::skip_unless_available;
 
         const CHILD: &str = "FELL_WEBKIT_CORPUS_CHILD";
