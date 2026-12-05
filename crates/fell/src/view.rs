@@ -7325,8 +7325,7 @@ impl Render for Inbox {
             0.0
         };
         let scale = window.scale_factor();
-        self.motion.reading_slide_limit =
-            ReaderColumns::reading_slide_limit(width, split_width, scale, self.theme.ui_px);
+        self.motion.reading_slide_limit = ReaderColumns::reading_slide_limit(split_width, scale);
         self.motion.observe_layout(&self.session, panes, now);
         let reflow = self.motion.reading_reflow(now);
         let reading = self.motion.reading_progress(now);
@@ -12353,15 +12352,14 @@ impl ReaderColumns {
         motion::snap(split * (1.0 - progress), scale)
     }
 
-    fn reading_slide_limit(window: f32, split_left: f32, scale: f32, ui_px: f32) -> f32 {
+    fn reading_slide_limit(split_left: f32, scale: f32) -> f32 {
         if split_left == 0.0 {
             return 0.0;
         }
-        let full = message_content_width(window, reader_inset(window));
-        let width = full.min(STRUCTURAL_MEASURE_EM * ui_px);
-        // Reserve half a device pixel for the snapped pane edge.
-        let spare = full - width - 0.5 / scale;
-        (1.0 - spare.max(0.0) / split_left).max(0.0)
+        // The frame reaches the window inset once the snapped pane edge is
+        // inside the splitter's grab area.
+        let grab = (SPLITTER_GRAB_PX * scale).floor() / scale;
+        (1.0 - grab / split_left).max(0.0)
     }
 
     fn new(
@@ -25635,6 +25633,62 @@ mod tests {
     }
 
     #[test]
+    fn reading_slide_reaches_the_window_inset_before_the_reading_layer_appears() {
+        let mut session = crate::model::Session::new(
+            "Demo",
+            "demo@example.test",
+            SyncKind::FixtureOffline,
+            Default::default(),
+        );
+        session.pane = Pane::Conversation;
+        let now = Instant::now();
+        let ui_px = 15.;
+        for (width, scale) in [(1440., 1.), (1920., 1.), (1920., 1.25)] {
+            let split = super::list_width(width, None) + super::SPLITTER_PX;
+            let mut inbox_motion = super::InboxMotion::new(motion::Motion::new(true));
+            inbox_motion.reading_slide_limit = ReaderColumns::reading_slide_limit(split, scale);
+            session.full_width = false;
+            inbox_motion.observe_layout(&session, (true, true), now);
+            session.full_width = true;
+            inbox_motion.observe_layout(&session, (false, true), now);
+
+            assert_eq!(inbox_motion.reading_progress(now), 0.);
+            let mut reveals_reading_layer = false;
+            for ms in 1..motion::READING_REFLOW.as_millis() as u64 {
+                let at = now + Duration::from_millis(ms);
+                let reflow = inbox_motion.reading_reflow(at).unwrap();
+                if reflow.alpha[1] > 0. {
+                    reveals_reading_layer = true;
+                    let progress = inbox_motion.reading_progress(at);
+                    let pane_left = ReaderColumns::pane_left(split, progress, scale);
+                    let columns = ReaderColumns::new(
+                        width,
+                        split,
+                        true,
+                        progress,
+                        scale,
+                        ui_px,
+                        Some(reflow),
+                    );
+                    let inset = pane_left
+                        + columns.card.inset
+                        + super::CONVERSATION_PAD_PX
+                        + MESSAGE_PAD_PX;
+                    assert!(
+                        (inset - super::reader_inset(width)).abs() < 0.001,
+                        "{width}px at {ms}ms: reader inset {inset}px",
+                    );
+                }
+            }
+            assert!(reveals_reading_layer);
+            assert_eq!(
+                inbox_motion.reading_progress(now + motion::READING_REFLOW),
+                1.
+            );
+        }
+    }
+
+    #[test]
     fn visible_reading_measures_fit_the_card_and_pane_through_toggles_and_reversals() {
         let now = Instant::now();
         let duration = motion::READING_REFLOW;
@@ -25658,7 +25712,7 @@ mod tests {
                 } else {
                     super::list_width(width, Some(ratio)) + super::SPLITTER_PX
                 };
-                let limit = ReaderColumns::reading_slide_limit(width, split, scale, ui_px);
+                let limit = ReaderColumns::reading_slide_limit(split, scale);
                 let card_edges = [false, true].map(|reading| {
                     let progress = f32::from(reading);
                     let columns =
