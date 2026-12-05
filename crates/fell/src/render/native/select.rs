@@ -1205,6 +1205,23 @@ impl ReaderSelection {
         })
     }
 
+    /// The sender and address remain selectable when the header gets a click.
+    pub(crate) fn on_sender(
+        &self,
+        message: &str,
+        position: Point<Pixels>,
+        window: &Window,
+    ) -> bool {
+        let state = self.0.borrow();
+        state.leaf_at(position, window).is_some_and(|at| {
+            let leaf = &state.leaves[at];
+            matches!(
+                leaf.ctx.header,
+                Some(HeaderPart::Sender | HeaderPart::SenderAddress)
+            ) && leaf.group.as_ref().map(SharedString::as_str) == Some(message)
+        })
+    }
+
     /// A frame starts. While the frame before it drew no reader (search or
     /// a narrow list took its place, a pane is swapping), its selection can
     /// be neither copied nor acted on, and a menu on it closes. The

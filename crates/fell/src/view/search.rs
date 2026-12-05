@@ -120,6 +120,7 @@ impl CachedPreview {
 
     fn frame(inbox: &mut Inbox) -> ConvFrame {
         ConvFrame {
+            message_rows: inbox.session.thread_folds.rows(&inbox.session.messages),
             agent_note: inbox.note_view.frame(inbox.frame_now),
             anchor: inbox.hold_landing(),
             frames: inbox.frames.clone(),

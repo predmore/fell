@@ -131,6 +131,20 @@ pub(super) fn disclosure(
     )
 }
 
+/// Keep the message stack at the measured height on the first frame, then
+/// reveal the new row inside its growing or shrinking slot.
+pub(super) fn message_row(
+    width: f32,
+    from_height: f32,
+    progress: f32,
+    layers: [AnyElement; 2],
+) -> AnyElement {
+    let (from, to) = disclosure_opacities(progress, 0.65);
+    let mut row = layer_pair(width, layers, [from, to], [progress; 2], [true; 2], true);
+    row.from_height = Some(from_height);
+    row.into_any_element()
+}
+
 /// Swap at a common top edge without overprinting the two sets of glyphs.
 /// The opacity floor determines how visible each layer is at the swap.
 fn disclosure_opacities(shown: f32, minimum: f32) -> (f32, f32) {

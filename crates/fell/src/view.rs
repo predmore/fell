@@ -12,6 +12,7 @@ mod diagnostics;
 pub(crate) mod disclosure;
 mod frame_readout;
 mod help;
+mod thread_structure;
 pub use help::key_reference_markdown;
 #[cfg(test)]
 mod native_growth_tests;
@@ -67,6 +68,7 @@ use crate::inbox_motion::{Disclosures, InboxMotion, PaneEntry, StatusMotion, Thr
 use crate::keymap::{self, Action, KeyId};
 use crate::mail_body::{self, BodyCache, BodyJob, BodyLoad, BodyLoads, HtmlBody, PreparedBody};
 use crate::mailbox;
+use crate::model::thread_structure::{MessageRow, ThreadParticipants};
 use crate::model::{
     Banner, DRAFT_NOT_THREAD, DownloadStatus, Fetch, FlagEdit, FolderIntent, LabelEdit, Overlay,
     PickerChoice, QueryFault, ReadDwell, Session, Step, SyncKind, ThreadEdit, Toast, grouped,
@@ -1028,6 +1030,7 @@ struct Inbox {
     agent: agent_panel::AgentView,
     /// Number of cards before the messages in the laid-out scroll content.
     conv_message_start: usize,
+    message_folds: thread_structure::FoldMotion,
     instant_conversation_scroll: bool,
     reader_column_settle: ColumnSettle,
     note_pin: agent_notes::NotePin,
@@ -1348,6 +1351,7 @@ impl Inbox {
             summary: thread_summary::View::default(),
             agent: agent_panel::AgentView::new(values.agent_panel_width),
             conv_message_start: 0,
+            message_folds: thread_structure::FoldMotion::default(),
             instant_conversation_scroll: false,
             reader_column_settle: ColumnSettle::default(),
             note_pin: agent_notes::NotePin::default(),
@@ -5651,6 +5655,9 @@ impl Inbox {
         let thread = self.open_thread.clone()?;
         let layout = self.painted_reader?;
         let disclosures = self.motion.disclosures(&self.session, self.frame_now);
+        let rows = self.session.thread_folds.rows(&self.session.messages);
+        let participants =
+            ThreadParticipants::new(&self.session.messages, &self.session.account_email);
         let offset = f32::from(clamped_offset(&self.conv_scroll));
         let max = f32::from(self.conv_scroll.max_offset().height);
         let at_default_landing = layout.message_cursor
@@ -5671,6 +5678,8 @@ impl Inbox {
             thread,
             subject: self.shown_subject(),
             messages: std::mem::take(&mut self.session.messages),
+            rows,
+            participants,
             offset,
             at_default_landing,
             layout,
@@ -6533,12 +6542,17 @@ impl Inbox {
         if step.message_disclosure_changed {
             self.reader_took_over(true);
         }
+        if step.message_fold_changed {
+            self.conversation_revision = self.conversation_revision.wrapping_add(1);
+            self.animate_message_fold(message_before);
+        }
         if step.scroll_pages != 0 || step.scroll_lines != 0 {
             self.reader_took_over(false);
             self.nudge_conversation(step.scroll_pages, step.scroll_lines);
         } else if step.reveal_search_hit {
             self.scroll_conversation();
         } else if !step.reveal_attachment
+            && !step.message_fold_changed
             && !self.session.messages.is_empty()
             && (step.jump_to_message || self.session.message_cursor != message_before)
         {
@@ -6571,13 +6585,21 @@ impl Inbox {
     /// The wheel can move the viewport without moving the message cursor.
     /// Keys that act on the visible message resolve their target here.
     fn message_cursor_for_key(&self, key: KeyId) -> usize {
-        if key == self.session.keymap.leader
-            || !should_follow_visible(
-                &self.session.overlay,
-                self.session.chord.is_empty(),
-                self.session.pane,
-                key,
-            )
+        let palette_fold = key == KeyId::Enter
+            && self.session.overlay == Overlay::Palette
+            && self
+                .session
+                .palette()
+                .get(self.session.palette_index)
+                .is_some_and(|item| item.action.reader_only());
+        if !palette_fold
+            && (key == self.session.keymap.leader
+                || !should_follow_visible(
+                    &self.session.overlay,
+                    self.session.chord.is_empty(),
+                    self.session.pane,
+                    key,
+                ))
         {
             return self.session.message_cursor;
         }
@@ -6588,6 +6610,7 @@ impl Inbox {
     fn reader_command_cursor(&self) -> usize {
         let cursor = self.session.message_cursor;
         if self.session.messages.is_empty()
+            || self.message_folds.running()
             || !self.search_conversation_live()
             || self.session.focused_attachment().is_some()
         {
@@ -6639,6 +6662,42 @@ impl Inbox {
         }
         self.session.pane = Pane::Conversation;
         self.session.message_cursor = index;
+    }
+
+    fn animate_message_fold(&mut self, before: usize) {
+        if !self.conv_layout_current || self.open_thread != self.session.cursor_id {
+            return;
+        }
+        let offset = clamped_offset(&self.conv_scroll);
+        let from = self.motion.glide_from_conversation(offset.into());
+        self.message_folds.begin(
+            &self.session.thread_folds.rows(&self.session.messages),
+            (before, self.session.message_cursor),
+            &self.conv_scroll,
+            (self.conv_message_start, px(from)),
+            self.motion.motion,
+            self.motion.clock.now(),
+        );
+    }
+
+    fn click_message_fold(
+        &mut self,
+        index: usize,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.search_conversation_live() {
+            return;
+        }
+        window.focus(&self.focus);
+        self.cancel_pending_keys(cx);
+        self.focus_message(index);
+        if self.session.fold_message(action) {
+            self.conversation_revision = self.conversation_revision.wrapping_add(1);
+            self.animate_message_fold(index);
+        }
+        cx.notify();
     }
 
     fn search_conversation_live(&self) -> bool {
@@ -6717,6 +6776,7 @@ impl Inbox {
 
     fn reader_took_over(&mut self, selected: bool) {
         self.web_mail.interrupt_continuation();
+        self.message_folds.release_anchor();
         self.reveal = Reveal::Reading { selected };
         self.note_visit = None;
         self.note_pin.release_reader();
@@ -6734,6 +6794,7 @@ impl Inbox {
     }
 
     fn invalidate_conversation_layout(&mut self) {
+        self.message_folds = thread_structure::FoldMotion::default();
         self.native_scroll_adjustment.set(None);
         self.body_refresh = BodyRefresh::default();
         self.note_visit = None;
@@ -7777,6 +7838,17 @@ impl Render for Inbox {
         let (subject_rule, subject_rule_animating) = self
             .motion
             .subject_rule(panes.1 && !picker_holds_reader, now);
+        let message_rows = self.session.thread_folds.rows(&self.session.messages);
+        if !panes.1 {
+            self.message_folds = thread_structure::FoldMotion::default();
+        }
+        let folds = (panes.1 && !picker_holds_reader)
+            .then(|| {
+                self.message_folds
+                    .frame(&message_rows, self.motion.motion, now)
+            })
+            .flatten();
+        let fold_anchor = folds.as_ref().and_then(|folds| folds.anchor);
         let opening_title = self.active_opening_reader();
         // The pane transition already provides the narrow reader's title fade.
         let animate_title = width >= present::NARROW_WIDTH && animate;
@@ -7823,6 +7895,8 @@ impl Render for Inbox {
                         || self.reveal == (Reveal::Reading { selected: false })),
             });
         let conv = ConvFrame {
+            message_rows,
+            folds,
             warm_card: None,
             opening_card: opening_title.map(|_| OpeningCard {
                 pending: opening_pending,
@@ -7873,7 +7947,10 @@ impl Render for Inbox {
             anchor: if scroll_to_summary {
                 None
             } else {
-                returning.map(|(anchor, _)| anchor).or(anchor)
+                returning
+                    .map(|(anchor, _)| anchor)
+                    .or(fold_anchor)
+                    .or(anchor)
             },
             frames: self.frames.clone(),
             attachment_download: self.attachment_download.clone(),
@@ -7993,6 +8070,7 @@ impl Render for Inbox {
         let (merge_feedback, merge_animating) = self.merge_feedback(real);
         self.account_arrival = self.account_arrival.filter(|fade| fade.running(now));
         let animating = self.motion.tick(now)
+            | (panes.1 && !picker_holds_reader && self.message_folds.running())
             | opening_title_animating
             | (opening_pending && opening_notice.is_some_and(|progress| progress < 1.))
             | frame_readout.as_ref().is_some_and(|frame| frame.animating)
@@ -8497,6 +8575,8 @@ struct LeavingReader {
     thread: String,
     subject: String,
     messages: Vec<ConvMessage>,
+    rows: Vec<MessageRow>,
+    participants: Option<ThreadParticipants>,
     offset: f32,
     at_default_landing: bool,
     layout: ReaderLayout,
@@ -8548,6 +8628,8 @@ struct ListContent {
 /// What the conversation's bodies show this frame beyond the session.
 #[derive(Default)]
 struct ConvFrame {
+    message_rows: Vec<MessageRow>,
+    folds: Option<thread_structure::FoldFrame>,
     picker_holds_reader: bool,
     warm_card: Option<(usize, bool)>,
     account_opacity: Option<f32>,
@@ -12302,7 +12384,9 @@ const MESSAGE_GAP_PX: f32 = 8.;
 const MESSAGE_PAD_PX: f32 = space::SM;
 const COLLAPSED_GAP_PX: f32 = 12.;
 const COLLAPSED_NARROW_GAP_PX: f32 = 8.;
-const COLLAPSED_SENDER_PX: f32 = 140.;
+const COLLAPSED_ROW_PX: f32 = 40.;
+const COLLAPSED_SENDER_EM: f32 = 14.;
+const COLLAPSED_ATTACHMENT_PX: f32 = 12.;
 
 fn reader_inset(window: f32) -> f32 {
     if window < present::NARROW_WIDTH {
@@ -12496,8 +12580,9 @@ impl ReaderColumns {
 
 struct CollapsedRows {
     style: TextStyle,
-    align_senders: bool,
     gap: f32,
+    sender_cap: f32,
+    full_date: bool,
     room: f32,
     sender_ellipsis: f32,
     snippet_ellipsis: f32,
@@ -12512,18 +12597,20 @@ impl CollapsedRows {
         // Use a full date as the width reference for the pane, so a shorter
         // date or an empty preview cannot switch one row's layout.
         let date_width = measure("May 28, 2000", FontWeight::NORMAL);
-        let align_senders = content_width
-            >= COLLAPSED_SENDER_PX + snippet_preview + date_width + 2. * COLLAPSED_GAP_PX;
-        let gap = if align_senders {
+        let sender_cap = COLLAPSED_SENDER_EM * theme.ui_px;
+        let full_date =
+            content_width >= sender_cap + snippet_preview + date_width + 2. * COLLAPSED_GAP_PX;
+        let gap = if full_date {
             COLLAPSED_GAP_PX
         } else {
             COLLAPSED_NARROW_GAP_PX
         };
         Self {
-            align_senders,
+            full_date,
             gap,
+            sender_cap,
             room: (content_width - 2. * gap).max(0.).floor(),
-            sender_ellipsis: measure("…", FontWeight::MEDIUM),
+            sender_ellipsis: measure("…", FontWeight::SEMIBOLD),
             snippet_ellipsis: measure("…", FontWeight::NORMAL),
             snippet_preview,
             style,
@@ -12536,6 +12623,7 @@ fn collapsed_sender_budget(
     sender_ellipsis: f32,
     snippet_ellipsis: f32,
     snippet_preview: f32,
+    sender_cap: f32,
 ) -> f32 {
     let sender_ellipsis = sender_ellipsis.ceil();
     let snippet_ellipsis = snippet_ellipsis.ceil();
@@ -12547,7 +12635,7 @@ fn collapsed_sender_budget(
     } else {
         0.
     };
-    (remaining - reserve).min(COLLAPSED_SENDER_PX)
+    (remaining - reserve).min(sender_cap)
 }
 
 /// The latest reread and accepted HTML preparations for the open thread.
@@ -13222,6 +13310,18 @@ fn conversation(
         None => (subject, session.messages.as_slice(), 1.0),
     };
     let live = Live(live.0 && leaving.is_none());
+    let rows = leaving.map_or(frame.message_rows.as_slice(), |(reader, _)| {
+        reader.rows.as_slice()
+    });
+    let folds = frame.folds.as_ref().filter(|_| leaving.is_none());
+    let current_participants;
+    let participants = match leaving {
+        Some((reader, _)) => reader.participants.as_ref(),
+        None => {
+            current_participants = ThreadParticipants::new(shown, &session.account_email);
+            current_participants.as_ref()
+        }
+    };
     // A cold account and its first thread can arrive together. Share their
     // lower opacity so two fades do not multiply into an almost empty frame.
     let arrival = leaving.map_or_else(
@@ -13317,69 +13417,76 @@ fn conversation(
     .then(|| keymap::binding_text(&session.keymap, Action::SplitThread))
     .filter(|key| !key.is_empty())
     .map(|key| format!(" · {key}"));
-    let mut draw_message = |slot, message: &ConvMessage, cursor, separator, live: Live| {
-        let marker = message.grouping_marker();
-        let previous = regroup.and_then(|frame| {
-            frame
-                .previous_markers
-                .get(&message.id)
-                .map(|text| (text, frame.progress))
-        });
-        let marker = GroupingMarker {
-            current: marker.as_deref(),
-            previous: previous.and_then(|(text, _)| text.as_deref()),
-            progress: previous.map_or(1., |(_, progress)| progress),
-            hint: split_hint.as_deref(),
-            hint_alpha: cursor,
+    let mut draw_message =
+        |slot: (ElementId, usize), message: &ConvMessage, row, cursor, separator, live: Live| {
+            if row == MessageRow::Hidden {
+                return div().h(px(0.)).flex_none().into_any_element();
+            }
+            let marker = message.grouping_marker();
+            let previous = regroup.and_then(|frame| {
+                frame
+                    .previous_markers
+                    .get(&message.id)
+                    .map(|text| (text, frame.progress))
+            });
+            let marker = GroupingMarker {
+                current: marker.as_deref(),
+                previous: previous.and_then(|(text, _)| text.as_deref()),
+                progress: previous.map_or(1., |(_, progress)| progress),
+                hint: split_hint.as_deref(),
+                hint_alpha: cursor,
+            };
+            let block = match row {
+                MessageRow::Hidden => unreachable!(),
+                MessageRow::Earlier(count) => {
+                    earlier_messages(theme, count, slot, cursor, columns, live, cx)
+                }
+                MessageRow::Expanded => expanded_message(
+                    theme,
+                    session,
+                    message,
+                    slot,
+                    (cursor, marker),
+                    columns,
+                    live,
+                    frame,
+                    chip_probe.as_ref().filter(|_| live.0),
+                    window,
+                    cx,
+                ),
+                MessageRow::Collapsed => collapsed_message(
+                    theme,
+                    message,
+                    slot,
+                    (cursor, marker),
+                    columns,
+                    collapsed_rows
+                        .get_or_init(|| CollapsedRows::new(window, theme, columns.card.width)),
+                    frame,
+                    live,
+                    window,
+                    cx,
+                ),
+            };
+            if separator > 0. {
+                div()
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(columns.card.inset + MESSAGE_PAD_PX))
+                            .w(px(columns.card.width))
+                            .h(px(1.))
+                            .opacity(separator)
+                            .bg(rgb(theme.border)),
+                    )
+                    .child(block)
+                    .into_any_element()
+            } else {
+                block
+            }
         };
-        let block = if message.expanded {
-            expanded_message(
-                theme,
-                session,
-                message,
-                slot,
-                (cursor, marker),
-                columns,
-                live,
-                frame,
-                chip_probe.as_ref().filter(|_| live.0),
-                window,
-                cx,
-            )
-        } else {
-            collapsed_message(
-                theme,
-                message,
-                slot,
-                (cursor, marker),
-                columns,
-                collapsed_rows
-                    .get_or_init(|| CollapsedRows::new(window, theme, columns.card.width)),
-                frame,
-                live,
-                window,
-                cx,
-            )
-        };
-        if separator > 0. {
-            div()
-                .relative()
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(columns.card.inset + MESSAGE_PAD_PX))
-                        .w(px(columns.card.width))
-                        .h(px(1.))
-                        .opacity(separator)
-                        .bg(rgb(theme.border)),
-                )
-                .child(block)
-                .into_any_element()
-        } else {
-            block
-        }
-    };
     let cards = frame
         .warm_card
         .map_or(0..=shown.len(), |(index, _)| index..=index);
@@ -13403,6 +13510,11 @@ fn conversation(
                                 draw_message(
                                     (ElementId::named_usize("regroup-message", index), index),
                                     &card.message,
+                                    if card.message.expanded {
+                                        MessageRow::Expanded
+                                    } else {
+                                        MessageRow::Collapsed
+                                    },
                                     0.,
                                     if card.index == 0 { 0. } else { 1. },
                                     Live(false),
@@ -13421,7 +13533,43 @@ fn conversation(
             } else {
                 1.
             };
-            let block = draw_message((id, index), message, cursor, separator, live);
+            let row = rows.get(index).copied().unwrap_or(if message.expanded {
+                MessageRow::Expanded
+            } else {
+                MessageRow::Collapsed
+            });
+            let block = if let Some(((old, height), progress)) = folds.and_then(|frame| {
+                frame
+                    .rows
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .map(|from| (from, frame.progress))
+            }) {
+                let old_id = ElementId::from((ElementId::from("fold-leaving"), message.id.clone()));
+                disclosure::message_row(
+                    columns.pane_right + 2. * MESSAGE_PAD_PX,
+                    if index == 0 {
+                        (height - CONVERSATION_TOP_PX).max(0.)
+                    } else {
+                        height
+                    },
+                    progress,
+                    [
+                        draw_message(
+                            (old_id, index),
+                            message,
+                            old,
+                            cursor,
+                            separator,
+                            Live(false),
+                        ),
+                        draw_message((id, index), message, row, cursor, separator, live),
+                    ],
+                )
+            } else {
+                draw_message((id, index), message, row, cursor, separator, live)
+            };
             let block = if index == 0 {
                 div()
                     .pt(px(CONVERSATION_TOP_PX))
@@ -13456,7 +13604,8 @@ fn conversation(
                 match frame.heights.get(&message.id) {
                     Some(&(from, progress))
                         if progress < 1.0
-                            && message.expanded
+                            && row == MessageRow::Expanded
+                            && folds.is_none()
                             && !frame.body_probes.contains_key(&message.id) =>
                     {
                         GrowingMessage {
@@ -13552,11 +13701,42 @@ fn conversation(
                                     .into_any_element(),
                                     None => incoming.into_any_element(),
                                 };
+                                let summary =
+                                    participants.and_then(|participants| {
+                                        let size = px(theme.ui_px - 1.);
+                                        let style = conversation_line_style(window, theme, size);
+                                        participants
+                                            .fit(|label| {
+                                                shape_ui_line(
+                                                    window,
+                                                    &style,
+                                                    label,
+                                                    FontWeight::NORMAL,
+                                                    Some(theme.dimmed),
+                                                )
+                                                .filter(|line| {
+                                                    line.width.ceil()
+                                                        <= px(title_columns.card.width)
+                                                })
+                                            })
+                                            .map(|line| {
+                                                div()
+                                                    .ml(px(title_columns.card.inset))
+                                                    .w(px(title_columns.card.width))
+                                                    .pt(px(4.))
+                                                    .child(paint_shaped_text(
+                                                        line,
+                                                        px(theme.ui_px + 4.),
+                                                        false,
+                                                    ))
+                                            })
+                                    });
                                 title
                                     .when_some(focus_title, |title, focus| {
                                         title.on_mouse_down(MouseButton::Left, focus)
                                     })
                                     .child(incoming)
+                                    .children(summary)
                                     .children(outgoing.map(|(old, alpha)| {
                                         div()
                                             .absolute()
@@ -14038,13 +14218,16 @@ fn collapsed_message(
     } else {
         rows.snippet_preview
     };
-    let mut date_w = measure(&date);
-    let date_limit = if rows.align_senders {
-        (rows.room - COLLAPSED_SENDER_PX - snippet_preview).max(0.)
+    let attachment = (message.has_attachment || !message.attachments.is_empty())
+        && rows.room >= COLLAPSED_ATTACHMENT_PX + rows.gap + rows.sender_ellipsis;
+    let attachment_room = if attachment {
+        COLLAPSED_ATTACHMENT_PX + rows.gap
     } else {
-        rows.room
+        0.
     };
-    if !rows.align_senders || date_w > date_limit {
+    let mut date_w = measure(&date);
+    let date_limit = (rows.room - rows.sender_ellipsis - attachment_room).max(0.);
+    if !rows.full_date || date_w > date_limit {
         let compact = present::compact_relative_date(now, message.date_unix);
         let width = measure(&compact);
         if width < date_w {
@@ -14053,16 +14236,18 @@ fn collapsed_message(
         }
     }
     let date_w = date_w.min(date_limit);
-    let remaining = rows.room - date_w;
-    let sender_budget = if rows.align_senders {
-        COLLAPSED_SENDER_PX
+    let remaining = (rows.room - date_w - attachment_room).max(0.);
+    let sender_budget = collapsed_sender_budget(
+        remaining,
+        rows.sender_ellipsis,
+        rows.snippet_ellipsis,
+        snippet_preview,
+        rows.sender_cap,
+    );
+    let sender_weight = if message.unread {
+        FontWeight::SEMIBOLD
     } else {
-        collapsed_sender_budget(
-            remaining,
-            rows.sender_ellipsis,
-            rows.snippet_ellipsis,
-            snippet_preview,
-        )
+        FontWeight::NORMAL
     };
     let clip = |text: &str, width, weight| {
         clip_shaped(window, &rows.style, text, width, weight, None)
@@ -14076,17 +14261,11 @@ fn collapsed_message(
     let sender = clip(
         sender.as_deref().unwrap_or(&message.sender),
         sender_budget,
-        FontWeight::MEDIUM,
+        sender_weight,
     );
-    // Keep the aligned column in wide panes. In narrow ones, let a short
-    // sender give its unused pixels to the preview.
-    let sender_w = if rows.align_senders {
-        sender_budget
-    } else {
-        sender
-            .as_ref()
-            .map_or(0., |line| f32::from(line.width).ceil())
-    };
+    let sender_w = sender
+        .as_ref()
+        .map_or(0., |line| f32::from(line.width).ceil());
     let marker_room = (remaining - sender_w).max(0.);
     let marker = marker.render(
         marker_room,
@@ -14105,36 +14284,14 @@ fn collapsed_message(
     );
     let mark_w = marker.as_ref().map_or(0., |(_, width)| width + rows.gap);
     let snippet_w = (remaining - sender_w - mark_w).max(0.);
-    let dates = columns.date_column();
-    let row = div()
-        .id(id)
-        .h(px(40.))
-        .ml(px(dates.inset - MESSAGE_PAD_PX))
-        .w(px(dates.width + 2.0 * MESSAGE_PAD_PX))
-        .min_w(px(0.))
-        .px(px(MESSAGE_PAD_PX))
-        .relative()
-        .overflow_hidden()
-        .when(cursor > 0., |row| {
-            row.child(message_cursor_mark(theme, cursor, 0., 12.))
-        })
-        .when(live.0, |row| {
-            row.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |inbox, _, window, cx| {
-                    if !inbox.search_conversation_live() {
-                        return;
-                    }
-                    window.focus(&inbox.focus);
-                    inbox.cancel_pending_keys(cx);
-                    inbox.focus_message(index);
-                    if let Some(message) = inbox.session.messages.get_mut(index) {
-                        message.expanded = true;
-                    }
-                    cx.notify();
-                }),
-            )
-        });
+    let row = collapsed_message_row(theme, id, cursor, columns).when(live.0, |row| {
+        row.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |inbox, _, window, cx| {
+                inbox.click_message_fold(index, Action::OpenMessageFold, window, cx);
+            }),
+        )
+    });
     let leading = div()
         .flex()
         .items_center()
@@ -14144,7 +14301,7 @@ fn collapsed_message(
                 .w(px(sender_w))
                 .flex_none()
                 .whitespace_nowrap()
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(sender_weight)
                 .children(sender.map(|line| line.text)),
         )
         .children(marker.map(|(label, _)| label))
@@ -14179,15 +14336,81 @@ fn collapsed_message(
         leading,
         Some(
             div()
-                .w(px(date_w))
                 .flex_none()
-                .whitespace_nowrap()
-                .text_right()
-                .text_color(rgb(dimmed))
-                .children(clip(&date, date_w, FontWeight::NORMAL).map(|line| line.text)),
+                .flex()
+                .items_center()
+                .gap(px(rows.gap))
+                .children(attachment.then(|| attachment_mark(dimmed, COLLAPSED_ATTACHMENT_PX)))
+                .child(
+                    div()
+                        .w(px(date_w))
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_right()
+                        .text_color(rgb(dimmed))
+                        .children(clip(&date, date_w, FontWeight::NORMAL).map(|line| line.text)),
+                ),
         ),
     )
     .into_any_element()
+}
+
+fn collapsed_message_row(
+    theme: &Theme,
+    id: ElementId,
+    cursor: f32,
+    columns: ReaderColumns,
+) -> gpui::Stateful<gpui::Div> {
+    let dates = columns.date_column();
+    div()
+        .id(id)
+        .h(px(COLLAPSED_ROW_PX))
+        .ml(px(dates.inset - MESSAGE_PAD_PX))
+        .w(px(dates.width + 2.0 * MESSAGE_PAD_PX))
+        .min_w(px(0.))
+        .px(px(MESSAGE_PAD_PX))
+        .relative()
+        .overflow_hidden()
+        .when(cursor > 0., |row| {
+            row.child(message_cursor_mark(theme, cursor, 0., 12.))
+        })
+}
+
+fn earlier_messages(
+    theme: &Theme,
+    count: usize,
+    (id, index): (ElementId, usize),
+    cursor: f32,
+    columns: ReaderColumns,
+    live: Live,
+    cx: &mut Context<Inbox>,
+) -> gpui::AnyElement {
+    let rule = || {
+        div()
+            .h(px(1.))
+            .w(px(24.))
+            .flex_shrink()
+            .bg(rgb(theme.border))
+    };
+    collapsed_message_row(theme, id, cursor, columns)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(8.))
+        .text_size(px(theme.ui_px - 1.))
+        .text_color(rgb(theme.dimmed))
+        .when(live.0, |row| {
+            row.cursor(gpui::CursorStyle::PointingHand).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |inbox, _, window, cx| {
+                    inbox.click_message_fold(index, Action::OpenMessageFold, window, cx);
+                }),
+            )
+        })
+        .child(rule())
+        .child(div().truncate().child(format!("{count} earlier messages")))
+        .child(rule())
+        .into_any_element()
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -14725,28 +14948,58 @@ fn expanded_message(
                 }),
             )
         })
-        .child(expanded_message_header(
-            theme,
-            (message, snoozed_folder, live),
-            columns,
-            status.filter(|_| message.recipients.is_none()),
-            marker,
-            (
-                frame.web_frame(&message.id),
-                fill,
-                metadata_below,
-                frame
-                    .web
-                    .get(&message.id)
-                    .filter(|_| live.0)
-                    .and_then(web_mail::Frame::view_action)
-                    .map(|label| WebHeaderAction {
-                        label,
-                        inbox: cx.entity().downgrade(),
+        .child(
+            expanded_message_header(
+                theme,
+                (message, snoozed_folder, live),
+                columns,
+                status.filter(|_| message.recipients.is_none()),
+                marker,
+                (
+                    frame.web_frame(&message.id),
+                    fill,
+                    metadata_below,
+                    frame
+                        .web
+                        .get(&message.id)
+                        .filter(|_| live.0)
+                        .and_then(web_mail::Frame::view_action)
+                        .map(|label| WebHeaderAction {
+                            label,
+                            inbox: cx.entity().downgrade(),
+                        }),
+                ),
+                window,
+            )
+            .id("message-fold-header")
+            .when(live.0, |header| {
+                let message = message.id.clone();
+                header.on_click(
+                    cx.listener(move |inbox, event: &gpui::ClickEvent, window, cx| {
+                        if !event.standard_click() || selection_consumed_click() {
+                            return;
+                        }
+                        let gpui::ClickEvent::Mouse(mouse) = event else {
+                            return;
+                        };
+                        if mouse.down.click_count != 1
+                            || mouse.down.modifiers.shift
+                            || inbox
+                                .reader_selection
+                                .on_sender(&message, mouse.up.position, window)
+                            || !inbox
+                                .session
+                                .messages
+                                .get(index)
+                                .is_some_and(|row| row.id == message && row.expanded)
+                        {
+                            return;
+                        }
+                        inbox.click_message_fold(index, Action::CloseMessageFold, window, cx);
                     }),
-            ),
-            window,
-        ))
+                )
+            }),
+        )
         // Recipients follow the moving card at full opacity.
         .children(message.recipients.as_ref().map(|line| {
             div()
@@ -18388,7 +18641,8 @@ fn should_follow_visible(overlay: &Overlay, chord_empty: bool, pane: Pane, key: 
     match key {
         KeyId::Char('j' | 'k' | 'q') => true,
         // Expand, reply, reply all, and forward act on the message on screen.
-        KeyId::Enter | KeyId::Char('o' | 'r' | 'R' | 'f' | 'a' | 'w' | 'i' | 'I') => {
+        KeyId::Enter
+        | KeyId::Char('o' | 'r' | 'R' | 'f' | 'a' | 'w' | 'i' | 'I' | 'z' | '[' | ']') => {
             pane == Pane::Conversation
         }
         _ => false,
@@ -25490,11 +25744,11 @@ mod tests {
 
     #[test]
     fn collapsed_sender_budget_keeps_room_for_the_preview() {
-        assert_eq!(collapsed_sender_budget(379., 11., 11., 44.), 140.);
-        assert_eq!(collapsed_sender_budget(185., 18.2, 17.1, 72.), 113.);
-        assert_eq!(collapsed_sender_budget(70., 18.2, 17.1, 72.), 52.);
-        assert_eq!(collapsed_sender_budget(24., 18.2, 17.1, 72.), 24.);
-        assert_eq!(collapsed_sender_budget(0., 18.2, 17.1, 72.), 0.);
+        assert_eq!(collapsed_sender_budget(379., 11., 11., 44., 196.), 196.);
+        assert_eq!(collapsed_sender_budget(185., 18.2, 17.1, 72., 196.), 113.);
+        assert_eq!(collapsed_sender_budget(70., 18.2, 17.1, 72., 196.), 52.);
+        assert_eq!(collapsed_sender_budget(24., 18.2, 17.1, 72., 196.), 24.);
+        assert_eq!(collapsed_sender_budget(0., 18.2, 17.1, 72., 196.), 0.);
     }
 
     #[test]

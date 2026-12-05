@@ -230,8 +230,11 @@ impl Reveal {
 
 fn visible_top(view: Bounds<Pixels>, offset: Pixels, item: Bounds<Pixels>) -> Option<Pixels> {
     let top = item.top() + offset;
-    (view.size.height > px(0.) && item.bottom() + offset > view.top() && top < view.bottom())
-        .then(|| top - view.top())
+    (view.size.height > px(0.)
+        && item.size.height > px(0.)
+        && item.bottom() + offset > view.top()
+        && top < view.bottom())
+    .then(|| top - view.top())
 }
 
 fn continuation_landing(
