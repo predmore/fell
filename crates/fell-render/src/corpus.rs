@@ -95,8 +95,12 @@ pub(crate) mod outline {
                 Some(Fold::QuoteAndSignature) => "fold quote and signature",
             };
             out.push_str(&format!("## {name}\n"));
-            for block in doc.blocks(section) {
-                push_block(&mut out, block, 0);
+            if let Some(summary) = &section.forwarded_from {
+                line(&mut out, 0, &format!("p {summary}"));
+            } else {
+                for block in doc.blocks(section) {
+                    push_block(&mut out, block, 0);
+                }
             }
         }
         out

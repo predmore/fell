@@ -64,7 +64,7 @@ pub struct ConvMessage {
     /// sender's name with their address (`sender` may read "me").
     pub sender_name: Option<String>,
     /// The message's own `From:` and `Subject:`, which the HTML body is
-    /// prepared with: a forward's subject keeps its history open, and a
+    /// prepared with: the subject can identify a forward, and a
     /// logo named for the sender draws no `Image blocked` line.
     pub mail_headers: Vec<(String, String)>,
     pub folders: Vec<String>,
