@@ -4043,9 +4043,13 @@ impl Session {
                     self.anchor_id = self.cursor_id.clone();
                 }
             }
-            Action::FullWidth => {
+            Action::FullWidth | Action::RestoreSplit => {
                 self.count.clear();
-                self.full_width = !self.full_width;
+                let full_width = action == Action::FullWidth && !self.full_width;
+                if self.full_width == full_width {
+                    return step;
+                }
+                self.full_width = full_width;
                 if self.full_width {
                     self.reading_return_pane = self.pane;
                     if self.pane == Pane::List {
@@ -6076,16 +6080,21 @@ mod tests {
         for pane in [Pane::List, Pane::Conversation] {
             let mut session = session();
             session.pane = pane;
-            session.on_key(KeyId::Char('z'), 10);
-            if pane == Pane::Conversation {
-                session.on_key(KeyId::Char('z'), 10);
-            }
-            assert!(session.full_width);
-            assert_eq!(session.pane, Pane::Conversation);
-            session.on_key(KeyId::Char('z'), 10);
-            session.on_key(KeyId::Char('z'), 10);
+            let chord = |session: &mut Session, suffix| {
+                session.on_key(KeyId::Ctrl('w'), 10);
+                session.on_key(suffix, 10);
+            };
+            chord(&mut session, KeyId::Char('='));
             assert!(!session.full_width);
             assert_eq!(session.pane, pane);
+            for exit in [KeyId::Char('='), KeyId::Ctrl('|')] {
+                chord(&mut session, KeyId::Char('|'));
+                assert!(session.full_width);
+                assert_eq!(session.pane, Pane::Conversation);
+                chord(&mut session, exit);
+                assert!(!session.full_width);
+                assert_eq!(session.pane, pane);
+            }
         }
     }
 

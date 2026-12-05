@@ -18617,12 +18617,13 @@ pub(crate) fn key_from(stroke: &Keystroke) -> Option<KeyId> {
     if stroke.modifiers.control && stroke.modifiers.shift && bare == "p" {
         return Some(KeyId::CtrlShiftP);
     }
-    if stroke.modifiers.control
-        && !stroke.modifiers.alt
-        && !stroke.modifiers.platform
-        && let Some(ch) = ctrl_letter(&stroke.key)
-    {
-        return Some(KeyId::Ctrl(ch));
+    if stroke.modifiers.control && !stroke.modifiers.alt && !stroke.modifiers.platform {
+        return ctrl_letter(&stroke.key).map(KeyId::Ctrl).or_else(|| {
+            match named_key(&stroke.key, stroke.modifiers.shift) {
+                Some(KeyId::Char(ch @ ('|' | '='))) => Some(KeyId::Ctrl(ch)),
+                _ => None,
+            }
+        });
     }
     // Alt with a letter key is a chord, on any layout: AltGr arrives as a
     // level shift, not Alt, so Alt never types a character here.
@@ -18674,6 +18675,7 @@ pub(crate) fn key_from(stroke: &Keystroke) -> Option<KeyId> {
                     ';' => ':',
                     '3' => '#',
                     '1' => '!',
+                    '\\' => '|',
                     other => other.to_ascii_uppercase(),
                 }))
             } else {
@@ -18731,6 +18733,10 @@ fn named_key(key: &str, shift: bool) -> Option<KeyId> {
         "semicolon" if shift => Some(KeyId::Char(':')),
         "colon" => Some(KeyId::Char(':')),
         "comma" if !shift => Some(KeyId::Char(',')),
+        "bar" => Some(KeyId::Char('|')),
+        "backslash" | "\\" if shift => Some(KeyId::Char('|')),
+        "equal" if !shift => Some(KeyId::Char('=')),
+        "=" if shift => Some(KeyId::Char('+')),
         other if other.chars().count() == 1 => {
             let ch = other.chars().next().unwrap();
             Some(KeyId::Char(if shift {
@@ -26450,6 +26456,27 @@ mod tests {
         assert_eq!(key_from(&controlled("down")), None);
         assert_eq!(key_from(&controlled("up")), None);
         assert_eq!(key_from(&controlled("delete")), None);
+    }
+
+    #[test]
+    fn window_width_punctuation_accepts_control_held_through_the_chord() {
+        for (name, typed, shift) in [
+            ("bar", "|", true),
+            ("backslash", "|", true),
+            ("\\", "|", true),
+            ("equal", "=", false),
+            ("=", "=", false),
+        ] {
+            let key = typed.chars().next().unwrap();
+            assert_eq!(key_from(&stroke(name, "", shift)), Some(KeyId::Char(key)));
+            assert_eq!(
+                key_from(&stroke(name, typed, shift)),
+                Some(KeyId::Char(key))
+            );
+            let mut event = controlled(name);
+            event.modifiers.shift = shift;
+            assert_eq!(key_from(&event), Some(KeyId::Ctrl(key)));
+        }
     }
 
     #[test]

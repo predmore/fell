@@ -111,6 +111,7 @@ pub enum Action {
     ToggleSelect,
     Visual,
     FullWidth,
+    RestoreSplit,
     ToggleMessageFold,
     OpenMessageFold,
     CloseMessageFold,
@@ -244,6 +245,7 @@ impl Action {
             Self::ToggleSelect => "Select conversation",
             Self::Visual => "Select a range of conversations",
             Self::FullWidth => "Full-width conversation",
+            Self::RestoreSplit => "Restore split view",
             Self::ToggleWebView => "Toggle web view",
             Self::PanWebLeft => "Pan wide view left",
             Self::PanWebRight => "Pan wide view right",
@@ -336,6 +338,7 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::PageDown,
             Action::PageUp,
             Action::FullWidth,
+            Action::RestoreSplit,
             Action::CycleDensity,
             Action::ToggleMessageFold,
             Action::OpenMessageFold,
@@ -688,6 +691,16 @@ fn default_bindings() -> Vec<Binding> {
     bind(&[KeyId::Char('x')], Action::ToggleSelect, None);
     bind(&[KeyId::Char('V')], Action::Visual, None);
     bind(&[KeyId::Char('z')], Action::FullWidth, None);
+    bind(
+        &[KeyId::Ctrl('w'), KeyId::Char('|')],
+        Action::FullWidth,
+        None,
+    );
+    bind(
+        &[KeyId::Ctrl('w'), KeyId::Char('=')],
+        Action::RestoreSplit,
+        None,
+    );
     for (key, action) in [
         ('a', Action::ToggleMessageFold),
         ('o', Action::OpenMessageFold),
@@ -706,11 +719,6 @@ fn default_bindings() -> Vec<Binding> {
             Some("Message folds"),
         );
     }
-    bind(
-        &[KeyId::Char('z'), KeyId::Char('z')],
-        Action::FullWidth,
-        Some("Message folds"),
-    );
     bind(
         &[KeyId::Char(']'), KeyId::Char(']')],
         Action::NextMessage,
@@ -925,8 +933,7 @@ fn match_exact(keymap: &Keymap, seq: &[KeyId], reader: bool) -> SeqMatch {
     let mut prefix = false;
     for binding in &keymap.bindings {
         if binding.keys.first() == Some(&KeyId::Char('z')) {
-            // Keep the list's unambiguous single-key shortcut. In the reader
-            // `z` is a prefix and `zz` is the full-width shortcut.
+            // The list uses `z` for full width. The reader uses it for folds.
             if reader == (binding.keys.len() == 1) {
                 continue;
             }
@@ -1325,7 +1332,6 @@ mod tests {
             ('c', Action::CloseMessageFold),
             ('R', Action::ExpandAllMessages),
             ('M', Action::CollapseEarlierMessages),
-            ('z', Action::FullWidth),
         ] {
             let chord = [z, KeyId::Char(key)];
             assert_eq!(
@@ -1333,14 +1339,12 @@ mod tests {
                 SeqMatch::Action(action)
             );
             assert_eq!(match_seq(&keymap, &chord), SeqMatch::None);
-            if key != 'z' {
-                let chord = [KeyId::Leader, z, KeyId::Char(key)];
-                assert_eq!(
-                    match_seq_in(&keymap, &chord, true),
-                    SeqMatch::Action(action)
-                );
-                assert_eq!(match_seq(&keymap, &chord), SeqMatch::None);
-            }
+            let chord = [KeyId::Leader, z, KeyId::Char(key)];
+            assert_eq!(
+                match_seq_in(&keymap, &chord, true),
+                SeqMatch::Action(action)
+            );
+            assert_eq!(match_seq(&keymap, &chord), SeqMatch::None);
             assert!(folds.iter().any(|item| item.key == key.to_string()
                 && item.label == action.label()
                 && !item.is_group));
@@ -1351,6 +1355,8 @@ mod tests {
                         && item.binding.contains(&format!("z{key} in the reader")))
             );
         }
+        assert_eq!(match_seq_in(&keymap, &[z, z], true), SeqMatch::None);
+        assert_eq!(folds.len(), 5);
         for (key, action) in [(']', Action::NextMessage), ('[', Action::PreviousMessage)] {
             let key = KeyId::Char(key);
             assert_eq!(match_seq_in(&keymap, &[key], true), SeqMatch::Prefix);
@@ -1359,6 +1365,39 @@ mod tests {
                 SeqMatch::Action(action)
             );
             assert_eq!(match_seq(&keymap, &[key, key]), SeqMatch::None);
+        }
+    }
+
+    #[test]
+    fn window_width_chords_work_in_both_panes_and_are_discoverable() {
+        let keymap = Keymap::default();
+        let prefix = KeyId::Ctrl('w');
+        let which = which_key(&keymap, &[prefix]);
+        for (key, action) in [('|', Action::FullWidth), ('=', Action::RestoreSplit)] {
+            for reader in [false, true] {
+                for suffix in [KeyId::Char(key), KeyId::Ctrl(key)] {
+                    assert_eq!(
+                        match_seq_in(&keymap, &[prefix, suffix], reader),
+                        SeqMatch::Action(action)
+                    );
+                }
+            }
+            assert!(which.iter().any(|item| item.key == key.to_string()
+                && item.label == action.label()
+                && !item.is_group));
+            assert!(
+                palette_items(&keymap, action.label(), &[])
+                    .iter()
+                    .any(|item| item.action == action
+                        && item.binding.contains(&format!("ctrl-w {key}")))
+            );
+        }
+        let leader = [KeyId::Leader, KeyId::Char('t'), KeyId::Char('z')];
+        for reader in [false, true] {
+            assert_eq!(
+                match_seq_in(&keymap, &leader, reader),
+                SeqMatch::Action(Action::FullWidth)
+            );
         }
     }
 
