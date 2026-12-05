@@ -35,7 +35,13 @@ At 1920 × 1080, the automatic list is 600 px wide. The reader frame starts 32 p
 
 ## Full-width reading mode
 
-Open the Q1 offsite thread with `subject:"Q1 offsite"`, focus the reader, and press `z`. At both widths the reader starts 32 px from the window edge and the frame is 1080 px wide.
+Open the Q1 offsite thread with `subject:"venue, budget and agenda"`, focus the reader, and press `z`. At both widths the reader starts 32 px from the window edge and the frame is 1080 px wide.
 
 - [Offsite thread in reading mode at 1920 × 1080](reading-mode/1920-offsite.png)
 - [Offsite thread in reading mode at 1440 × 900](reading-mode/1440-offsite.png)
+
+### Returning to split view
+
+The Offsite thread exits reading mode at 1920 × 1080. The cropped video frames show the list emerging as the reader moves to the right. The recording uses a temporary one-tenth-speed motion clock.
+
+- [Reading-mode exit frame strip](reading-mode/1920-exit-frames.png)
