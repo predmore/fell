@@ -5,7 +5,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::{AccountId, Identity};
 
@@ -245,10 +245,15 @@ impl SendLock {
 }
 
 #[derive(Clone, Copy)]
-enum EditSource {
+enum EditSource<'a> {
     Local,
     CurrentAgent,
-    StaleAgent,
+    StaleAgent(&'a str),
+}
+
+struct AgentDraftRevision {
+    revision: u64,
+    text: Arc<str>,
 }
 
 pub struct DraftSession {
@@ -309,6 +314,10 @@ pub struct DraftSession {
     managed_signature: Option<String>,
     owner: String,
     agent_seen: HashMap<String, String>,
+    /// A draft has one agent owner. Keep the revision it is editing and the
+    /// newest full reply it can start editing, each within the recovery budget.
+    agent_edit_base: Option<AgentDraftRevision>,
+    agent_draft_reply: Option<AgentDraftRevision>,
     /// References and the quoted original of a reply or forward. Fell sets
     /// these; the draft file does not carry them.
     reply: ReplyParts,
@@ -501,6 +510,8 @@ impl DraftSession {
             managed_signature: None,
             owner: String::new(),
             agent_seen: HashMap::new(),
+            agent_edit_base: None,
+            agent_draft_reply: None,
             reply: ReplyParts::default(),
             structured_quote: None,
             quoted_excerpt_lines: None,
@@ -750,7 +761,13 @@ impl DraftSession {
     }
 
     pub fn set_owner(&mut self, owner: impl Into<String>) {
-        self.owner = owner.into();
+        let owner = owner.into();
+        if self.owner != owner {
+            self.agent_seen.clear();
+            self.agent_edit_base = None;
+            self.agent_draft_reply = None;
+            self.owner = owner;
+        }
     }
 
     /// The mailbox row is the credential. An empty owner matches nobody.
@@ -1130,7 +1147,34 @@ impl DraftSession {
         old: &str,
         new: &str,
     ) -> Result<(), String> {
-        self.edit_batch_as_agent(base_revision, [(old, new)])
+        let baseline = (base_revision != self.revision).then(|| self.settled.clone());
+        let source = baseline
+            .as_deref()
+            .map_or(EditSource::CurrentAgent, EditSource::StaleAgent);
+        self.settled = self.apply_edit(old, new, source)?;
+        Ok(())
+    }
+
+    pub(super) fn note_agent_draft_reply(&mut self, text: &str, user_changes: &str) {
+        // The MCP response keeps the user diff ahead of the full draft when
+        // it needs to trim its contents. Budget for both before recording one.
+        if text.len().saturating_add(user_changes.len()) > DRAFT_RECOVERY_BYTES
+            || !serde_json::to_string(&[text, user_changes])
+                .is_ok_and(|json| json.len() <= DRAFT_RECOVERY_BYTES)
+        {
+            return;
+        }
+        if self
+            .agent_edit_base
+            .as_ref()
+            .is_some_and(|base| base.revision == self.revision)
+        {
+            return;
+        }
+        self.agent_draft_reply = Some(AgentDraftRevision {
+            revision: self.revision,
+            text: Arc::from(text),
+        });
     }
 
     pub(super) fn edit_batch_as_agent<'a>(
@@ -1138,13 +1182,26 @@ impl DraftSession {
         base_revision: u64,
         edits: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<(), String> {
+        if self
+            .agent_draft_reply
+            .as_ref()
+            .is_some_and(|reply| reply.revision == base_revision)
+        {
+            self.agent_edit_base = self.agent_draft_reply.take();
+        }
+        let baseline = self
+            .agent_edit_base
+            .as_ref()
+            .filter(|base| base.revision == base_revision)
+            .ok_or("this revision is no longer available; call get_draft before editing")?;
+        let baseline = Arc::clone(&baseline.text);
         let source = if base_revision == self.revision {
             EditSource::CurrentAgent
         } else {
-            EditSource::StaleAgent
+            EditSource::StaleAgent(&baseline)
         };
-        // Keep the same comparison baseline throughout a stale batch so an
-        // accepted edit cannot make the person's changes look settled.
+        // Keep the agent's baseline separate from the file merge baseline.
+        // An accepted edit can settle the file without acknowledging typing.
         let mut settled = None;
         let result = edits.into_iter().try_for_each(|(old, new)| {
             settled = Some(self.apply_edit(old, new, source)?);
@@ -1156,14 +1213,24 @@ impl DraftSession {
         result
     }
 
-    fn apply_edit(&mut self, old: &str, new: &str, source: EditSource) -> Result<String, String> {
+    fn apply_edit(
+        &mut self,
+        old: &str,
+        new: &str,
+        source: EditSource<'_>,
+    ) -> Result<String, String> {
         self.ensure_editable()?;
         let current = self.serialize();
         let at = merge::find_unique(&current, old)
             .map_err(|err| format!("{err}\nrevision: {}\n{current}", self.revision))?;
-        if !matches!(source, EditSource::CurrentAgent)
-            && merge::span_overlaps_user_change(&self.settled, &current, at, at + old.len())
-        {
+        let baseline = match source {
+            EditSource::Local => Some(self.settled.as_str()),
+            EditSource::CurrentAgent => None,
+            EditSource::StaleAgent(baseline) => Some(baseline),
+        };
+        if baseline.is_some_and(|base| {
+            merge::span_overlaps_user_change(base, &current, at, at + old.len())
+        }) {
             return Err(format!(
                 "the text you tried to edit has changed\nrevision: {}\n{current}",
                 self.revision

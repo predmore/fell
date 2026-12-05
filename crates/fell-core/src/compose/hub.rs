@@ -1229,6 +1229,12 @@ impl DraftHub {
             }
             _ => unreachable!("draft operation validated before dispatch"),
         };
+        if let (Some(text), Some(changes)) = (
+            reply["draft_md"].as_str(),
+            reply["user_changes_since_your_last_read"].as_str(),
+        ) {
+            session.note_agent_draft_reply(text, changes);
+        }
         drop(access);
         if flush {
             let _ = session.flush();
@@ -1845,6 +1851,53 @@ mod tests {
             assert_eq!(session.body(), user_body);
         })
         .unwrap();
+    }
+
+    #[test]
+    fn stale_agent_requests_keep_their_revision_after_disjoint_edits() {
+        let (_temp, hub) = hub_with_d1();
+        grant_d1(&hub);
+        let read = || call_d1(&hub, json!({"op": "get_draft"}));
+        let edit = |base: &Value, old: &str, new: &str| {
+            call_d1(
+                &hub,
+                json!({
+                    "op": "edit_draft",
+                    "base_revision": base,
+                    "edits": [{"old": old, "new": new}],
+                }),
+            )
+        };
+
+        let initial = read();
+        let user_body = "alpha extended by the person\n";
+        hub.with_session("d1", |session| {
+            session.set_body_from_user(user_body.into());
+        });
+        let disjoint = edit(&initial["revision"], "Hi", "Hello");
+        assert_eq!(disjoint["ok"], true, "{disjoint}");
+
+        let refused = edit(&initial["revision"], "alpha", "agent");
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("text you tried to edit has changed")
+        );
+        let disjoint = edit(&initial["revision"], "ada@example.com", "ada@example.test");
+        assert_eq!(disjoint["ok"], true, "{disjoint}");
+        assert_eq!(disjoint["body"], user_body);
+
+        hub.with_session("d1", |session| {
+            session.set_body_from_user("alpha extended again\n".into());
+        });
+        let reopened = edit(&disjoint["revision"], "Hello", "Welcome");
+        assert_eq!(reopened["ok"], true, "{reopened}");
+        assert_eq!(reopened["body"], "alpha extended again\n");
+        assert_eq!(reopened["transmitted"], false);
+        let current = read();
+        assert_eq!(current["subject"], "Welcome");
     }
 
     #[test]
