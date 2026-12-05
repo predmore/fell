@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Record a narrow ACP transcript while relaying Fell's stdio unchanged."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+METHODS = {"initialize", "session/new", "session/prompt", "session/request_permission"}
+UPDATES = {"agent_message_chunk", "tool_call", "tool_call_update"}
+CODE = re.compile(
+    r"https?://\S+|(?=[\w-]{24,}\b)(?=[\w-]*[0-9])[\w-]+"
+    r"|[\w.+%-]+@(?:[\w-]+\.)+(?!test\b)[a-zA-Z]{2,}",
+    re.IGNORECASE,
+)
+
+
+class Transcript:
+    def __init__(self, output, reply_path):
+        self.output = output
+        self.reply_path = reply_path
+        self.chunks = []
+        self.remaining = 64 * 1024
+        self.start = time.monotonic()
+        self.requests = {}
+        self.lock = threading.Lock()
+
+    def record(self, **fields):
+        print(json.dumps({"connection": os.getpid(),
+                          "seconds": round(time.monotonic() - self.start, 3), **fields}),
+              file=self.output, flush=True)
+
+    def write_reply(self):
+        if self.chunks:
+            with open(self.reply_path, "a", encoding="utf-8") as response:
+                print(CODE.sub("[redacted]", "".join(self.chunks)), file=response)
+            self.chunks.clear()
+        self.remaining = 64 * 1024
+
+    def receive(self, line, from_fell):
+        try:
+            message = json.loads(line)
+        except (ValueError, UnicodeError):
+            return  # Provider stderr and non-ACP stdout are never saved.
+        if not isinstance(message, dict):
+            return
+        with self.lock:
+            try:
+                self.event(message, from_fell)
+            except (AttributeError, KeyError, TypeError):
+                pass  # Preserve transport if an unexpected ACP shape arrives.
+
+    def event(self, message, from_fell):
+        method = message.get("method")
+        if isinstance(method, str):
+            if method in METHODS:
+                if from_fell:
+                    self.requests[message["id"]] = method
+                self.record(event=method, direction="fell" if from_fell else "agent")
+            if method == "session/update" and not from_fell:
+                self.update(message.get("params", {}).get("update", {}))
+            return
+        if from_fell:
+            return
+        method = self.requests.pop(message.get("id"), None)
+        if method:
+            error = message.get("error", {})
+            result = message.get("result", {})
+            if method == "session/prompt":
+                self.write_reply()
+            self.record(event=method + "/result", ok="error" not in message,
+                        code=error.get("code"), stop_reason=result.get("stopReason"))
+
+    def update(self, update):
+        kind = update.get("sessionUpdate")
+        if kind not in UPDATES:
+            return
+        if kind == "agent_message_chunk":
+            content = update.get("content", {})
+            if content.get("type") == "text":
+                chunk = content.get("text", "")[:self.remaining]
+                if chunk:
+                    self.chunks.append(chunk)
+                    self.remaining -= len(chunk)
+                self.record(event=kind)
+        else:
+            self.record(event=kind, kind=update.get("kind"), status=update.get("status"))
+
+
+def pump(source, target, transcript, from_fell):
+    try:
+        for line in source:
+            transcript.receive(line, from_fell)
+            target.write(line)
+            target.flush()
+    except (BrokenPipeError, OSError):
+        pass
+    finally:
+        target.close()
+
+
+def main():
+    log, *command = sys.argv[1:]
+    # Keep raw chunks in memory until turn end so redaction can see tokens
+    # and URLs that arrive in more than one chunk.
+    with open(log, "a", encoding="utf-8") as output:
+        transcript = Transcript(output, log + ".txt")
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as agent:
+            threading.Thread(target=pump,
+                             args=(sys.stdin.buffer, agent.stdin, transcript, True),
+                             daemon=True).start()
+            pump(agent.stdout, sys.stdout.buffer, transcript, False)
+            transcript.write_reply()
+            transcript.record(event="agent_exit", status=agent.wait())
+
+
+if __name__ == "__main__":
+    main()
