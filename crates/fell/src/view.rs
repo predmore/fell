@@ -6585,6 +6585,9 @@ impl Inbox {
     /// The wheel can move the viewport without moving the message cursor.
     /// Keys that act on the visible message resolve their target here.
     fn message_cursor_for_key(&self, key: KeyId) -> usize {
+        let leader_fold = self.session.pane == Pane::Conversation
+            && self.session.chord.as_slice() == [KeyId::Leader]
+            && key == KeyId::Char('z');
         let palette_fold = key == KeyId::Enter
             && self.session.overlay == Overlay::Palette
             && self
@@ -6593,6 +6596,7 @@ impl Inbox {
                 .get(self.session.palette_index)
                 .is_some_and(|item| item.action.reader_only());
         if !palette_fold
+            && !leader_fold
             && (key == self.session.keymap.leader
                 || !should_follow_visible(
                     &self.session.overlay,
@@ -18002,6 +18006,9 @@ fn palette(
                                 cx.stop_propagation();
                                 window.focus(&inbox.focus);
                                 inbox.reveal.cancel_pending();
+                                if choice.action.reader_only() {
+                                    inbox.session.message_cursor = inbox.reader_command_cursor();
+                                }
                                 let page = inbox.page_rows();
                                 let before = inbox.before_step();
                                 let step = inbox.session.confirm_palette(choice.clone(), page);

@@ -442,6 +442,7 @@ pub struct Step {
     pub jump_to_message: bool,
     /// The reader expanded or folded a message, its quotes, or recipients.
     pub message_disclosure_changed: bool,
+    /// The message stack changed, so hold its cursor row while it reflows.
     pub message_fold_changed: bool,
     pub move_edit: Option<MoveEdit>,
     pub expire_notice: bool,
@@ -4600,10 +4601,17 @@ impl Session {
                 };
                 changed = message.expanded != open;
                 message.expanded = open;
-                if !changed && action == Action::CloseMessageFold {
-                    changed = self
-                        .thread_folds
-                        .refold(&self.messages, self.message_cursor);
+                if !open {
+                    let index = self.message_cursor;
+                    if changed {
+                        // A single close keeps its header under the cursor.
+                        // Enter or za can reopen that same message right away.
+                        if earlier_run(&self.thread_folds.rows(&self.messages), index).is_some() {
+                            self.thread_folds.reveal(&self.messages, index..index + 1);
+                        }
+                    } else if action == Action::CloseMessageFold {
+                        changed = self.thread_folds.refold(&self.messages, index);
+                    }
                 }
             }
         }
