@@ -247,7 +247,12 @@ impl Estimate {
             {
                 return Some(outer + preferred + edges);
             }
-            let [child] = flow.children.as_slice() else {
+            // A tracking pixel alongside the wrapper does not set the paper width.
+            let mut children = flow
+                .children
+                .iter()
+                .filter(|child| !child.is_one_pixel_image(preferred, style));
+            let (Some(child), None) = (children.next(), children.next()) else {
                 break;
             };
             if !flow.width.is_none_or(fills) {
@@ -2750,6 +2755,30 @@ impl Layout {
             .map(|edge| padding[edge].resolve(width, font) + body.margin[edge].resolve(width, font))
     }
 
+    fn is_one_pixel_image(&self, width: f32, style: MeasureStyle) -> bool {
+        let Self::Image {
+            width: natural,
+            width_percent: None,
+            height,
+            min_height,
+            padding,
+            margin,
+            border,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let font = border.font_size(style);
+        *natural <= 1.
+            && height.max(*min_height) <= 1.
+            && padding
+                .iter()
+                .chain(margin)
+                .all(|edge| edge.resolve(width, font) == 0.)
+            && border.pixels(style) == [0.; 4]
+    }
+
     fn measure(&self, width: f32, style: MeasureStyle) -> Measured {
         let scale = |value, relative| {
             if relative {
@@ -3395,6 +3424,13 @@ fn the_newsletter_paper_width_comes_from_its_inner_wrapper() {
     );
     let relative = WebMail::prepare("<div style='max-width:25em'>Story</div>");
     assert_eq!(relative.paper_width(1080., 20., false), Some(500.));
+}
+
+#[cfg(test)]
+#[test]
+fn a_tracking_pixel_does_not_hide_the_newsletter_paper_width() {
+    let mail = WebMail::prepare(include_str!("../../fixtures/corpus/esp-marketing.html"));
+    assert_eq!(mail.paper_width(1080., 15., true), Some(624.));
 }
 
 #[cfg(test)]

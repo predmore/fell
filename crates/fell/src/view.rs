@@ -14796,24 +14796,8 @@ fn expanded_message(
         )
         .children(frame.web_frame(&message.id).and_then(|web| {
             let prompt = web.prompt.as_ref()?;
-            let column = match &message.rich {
-                Rich::Html(body) => {
-                    let paper = web_mail::paper_width(
-                        body,
-                        columns.card.width,
-                        theme.ui_px,
-                        web.selected_wide,
-                    );
-                    ReaderColumn {
-                        // Small papers still need room for the image actions.
-                        width: paper.max(web_mail::COMPACT_PROMPT_WIDTH.min(columns.card.width)),
-                        ..columns.card
-                    }
-                }
-                _ => columns.card,
-            };
             Some(
-                column.place(web_mail::prompt(
+                columns.card.place(web_mail::prompt(
                     prompt,
                     theme,
                     &message.id,
@@ -14832,7 +14816,7 @@ fn expanded_message(
                             }),
                         }),
                     ),
-                    column.width,
+                    columns.card.width,
                     cx,
                 )),
             )
@@ -15201,15 +15185,7 @@ fn web_message_body(
         Body::Placeholder => web_placeholder(
             theme,
             message,
-            ReaderColumn {
-                width: web_mail::paper_width(
-                    body,
-                    folds.columns.card.width,
-                    theme.ui_px,
-                    web.selected_wide,
-                ),
-                ..folds.columns.card
-            },
+            web_mail::paper_column(body, folds.columns.card, theme.ui_px, web.selected_wide),
             web.placeholder_height,
         ),
         Body::StoredText => native_link_scope(&message.id)
@@ -15259,15 +15235,7 @@ fn web_message_body(
             }
         }
         Body::Web(picture) => {
-            let paper = ReaderColumn {
-                width: web_mail::paper_width(
-                    body,
-                    folds.columns.card.width,
-                    theme.ui_px,
-                    picture.wide,
-                ),
-                ..folds.columns.card
-            };
+            let paper = web_mail::paper_column(body, folds.columns.card, theme.ui_px, picture.wide);
             let continuation = picture.clipped.then(|| {
                 let id = message.id.clone();
                 crate::render::web_continuation_row(
@@ -15840,15 +15808,12 @@ pub(crate) fn gmail_reply_geometry(
                     div()
                         .text_size(px(theme.ui_px))
                         .when(web, |reply| {
-                            let paper = ReaderColumn {
-                                width: web_mail::paper_width(
-                                    body,
-                                    columns.card.width,
-                                    theme.ui_px,
-                                    snapshot.wide,
-                                ),
-                                ..columns.card
-                            };
+                            let paper = web_mail::paper_column(
+                                body,
+                                columns.card,
+                                theme.ui_px,
+                                snapshot.wide,
+                            );
                             reply.child(paper.place(crate::render::web_snapshot(
                                 snapshot,
                                 paper.width,

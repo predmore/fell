@@ -15,7 +15,7 @@ use gpui::{
     ParentElement, Styled, WeakEntity, Window, div, prelude::*, px, rgb,
 };
 
-use super::{ConvMessage, FontOpt, Inbox, Pane, Rich, Theme};
+use super::{ConvMessage, FontOpt, Inbox, Pane, ReaderColumn, Rich, Theme};
 use crate::keymap::{self, Action, KeyId};
 use crate::mail_body::HtmlBody;
 use crate::model::{Session, Toast};
@@ -26,14 +26,36 @@ use crate::scroll_anchor::ScrollAnchor;
 use crate::settings::ReadingDefaults;
 
 pub(super) fn paper_width(body: &HtmlBody, frame: f32, ui_px: f32, wide: bool) -> f32 {
+    paper_column(
+        body,
+        ReaderColumn {
+            width: frame,
+            inset: 0.,
+        },
+        ui_px,
+        wide,
+    )
+    .width
+}
+
+pub(super) fn paper_column(
+    body: &HtmlBody,
+    frame: ReaderColumn,
+    ui_px: f32,
+    wide: bool,
+) -> ReaderColumn {
     if wide {
         return frame;
     }
-    let width = body
+    let authored = body
         .web
-        .paper_width(frame, ui_px, body.suggested == RenderMode::Web)
-        .unwrap_or_else(|| crate::render::reading_measure(ui_px));
-    width.min(frame).max(1.)
+        .paper_width(frame.width, ui_px, body.suggested == RenderMode::Web);
+    let width = authored
+        .unwrap_or_else(|| crate::render::reading_measure(ui_px))
+        .min(frame.width)
+        .max(1.);
+    let inset = frame.inset + authored.map_or(0., |_| (frame.width - width).max(0.) / 2.);
+    ReaderColumn { width, inset }
 }
 
 mod image_downloads;
@@ -53,7 +75,7 @@ const RETRY_MINIMUM: Duration = Duration::from_millis(300);
 const MEASURED_HEIGHTS: usize = 4 * CACHE_SIZE;
 const PROMPT_HEIGHT: f32 = 30.;
 const PROMPT_GAP: f32 = 8.;
-pub(super) const COMPACT_PROMPT_WIDTH: f32 = 420.;
+const COMPACT_PROMPT_WIDTH: f32 = 420.;
 const COMPACT_FAILURE_WIDTH: f32 = 480.;
 const CONTINUATION_BATCH: usize = 12;
 const MAX_PREFETCH_BLOCKS: usize = 512;
@@ -3462,6 +3484,40 @@ mod tests {
         assert_eq!(paper_width(&fluid, 1080., 15., false), 600.);
         assert_eq!(paper_width(&fluid, 450., 15., false), 450.);
         assert_eq!(paper_width(&fluid, 1080., 15., true), 1080.);
+        let frame = ReaderColumn {
+            width: 1080.,
+            inset: 32.,
+        };
+        assert_eq!(paper_column(&fluid, frame, 15., false).inset, frame.inset);
+    }
+
+    #[test]
+    fn bounded_web_paper_centers_within_the_frame() {
+        let bounded = crate::mail_body::prepare_html("<div style='width:560px'>Story</div>", &[]);
+        for frame in [
+            ReaderColumn {
+                width: 1046.,
+                inset: 32.,
+            },
+            ReaderColumn {
+                width: 768.,
+                inset: 32.,
+            },
+            ReaderColumn {
+                width: 708.,
+                inset: 24.,
+            },
+            ReaderColumn {
+                width: 500.,
+                inset: 24.,
+            },
+        ] {
+            let paper = paper_column(&bounded, frame, 15., false);
+            assert_eq!(paper.width, 560_f32.min(frame.width));
+            assert_eq!(paper.inset - frame.inset, (frame.width - paper.width) / 2.);
+            let wide = paper_column(&bounded, frame, 15., true);
+            assert_eq!((wide.width, wide.inset), (frame.width, frame.inset));
+        }
     }
 
     fn malformed_native_image() -> remote_images::UnavailableImages {
