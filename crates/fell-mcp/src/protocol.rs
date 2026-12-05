@@ -1970,6 +1970,33 @@ mod tests {
     }
 
     #[test]
+    fn read_thread_keeps_the_latest_body_when_the_budget_runs_out() {
+        let (mut session, thread) = session_with(AgentGrant::enabled(true, false, false), "bot");
+        let mut reply = message("a1", "reply@x", "Re: Invoice March", "Paid.", "billing");
+        reply.headers.in_reply_to = Some(MessageId::new("root@x"));
+        reply.headers.date_unix = 31;
+        assert_eq!(session.store.upsert_message(&reply).unwrap(), thread);
+        init(&mut session);
+        let read = tool_json(&call(
+            &mut session,
+            "read_thread",
+            json!({"thread_id": thread.as_str(), "max_chars": 8}),
+        ));
+        let messages = read["messages"].as_array().unwrap();
+        let [root, latest] = messages.as_slice() else {
+            panic!("expected the two messages: {read}");
+        };
+        assert_eq!(root["message_id"], "root@x");
+        let older_body = &root["body"]["untrusted_email_content"];
+        assert_eq!(older_body["text"], "ple");
+        assert_eq!(older_body["truncated"], true);
+        assert_eq!(latest["message_id"], "reply@x");
+        let latest_body = &latest["body"]["untrusted_email_content"];
+        assert_eq!(latest_body["text"], "Paid.");
+        assert_eq!(latest_body["truncated"], false);
+    }
+
+    #[test]
     fn read_thread_truncates_bodies_and_draft_lists_hide_other_bcc() {
         if crate::isolated_draft_paths().is_none() {
             return;
