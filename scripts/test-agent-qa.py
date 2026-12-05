@@ -34,22 +34,36 @@ class SmokeTest(unittest.TestCase):
             launch.assert_not_called()
             self.assertFalse(output.exists())
 
-    def test_grok_startup_has_no_mail_grant_or_prompt(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            profile = Path(temporary)
-            log = profile / "acp.jsonl"
-            log.touch()
-            args = SimpleNamespace(harness="grok", manual=False, reader_ai=False, timeout=5)
-            with (patch.object(qa, "wait_for_window"), patch.object(qa, "wait_for_demo_store"),
-                  patch.object(qa, "called") as called, patch.object(qa, "key_input"),
-                  patch.object(qa, "collect", return_value="ready"),
-                  patch.object(qa, "sway", return_value="[]"),
-                  patch.object(qa, "submit_smoke") as submit):
-                result = qa.scenario(args, profile, profile / "fell", profile,
-                                     SimpleNamespace(pid=1), log, {})
-            self.assertIn("Grok mail prompt skipped", result)
-            called.assert_not_called()
-            submit.assert_not_called()
+    def test_grok_startup_exit_status_without_a_mail_grant_or_prompt(self):
+        for ready in (True, False):
+            with self.subTest(ready=ready), tempfile.TemporaryDirectory() as temporary:
+                profile = Path(temporary)
+                log = profile / "acp.jsonl"
+                log.write_text(json.dumps({
+                    "event": "session/new/result", "ok": ready, "code": -32000,
+                }) + "\n", encoding="utf-8")
+                evidence = profile / "evidence"
+                args = ["agent-qa.py", "grok", "--output", str(evidence),
+                        "--adapter", sys.executable, "--binary", "/demo/fell"]
+
+                def run_scenario(args, evidence, _adapter, binary):
+                    return qa.scenario(args, evidence, binary, profile,
+                                       SimpleNamespace(pid=1), log, {})
+
+                with (patch.object(sys, "argv", args),
+                      patch.object(qa.os, "uname", return_value=SimpleNamespace(sysname="Linux")),
+                      patch.object(qa.os, "umask"),
+                      patch.object(qa, "fell_binary", return_value=Path("/demo/fell")),
+                      patch.object(qa, "live", side_effect=run_scenario),
+                      patch.object(qa, "wait_for_window"), patch.object(qa, "wait_for_demo_store"),
+                      patch.object(qa, "called") as called, patch.object(qa, "key_input"),
+                      patch.object(qa, "sway", return_value="[]"),
+                      patch.object(qa, "submit_smoke") as submit, patch("builtins.print")):
+                    self.assertEqual(qa.main(), 0 if ready else 1)
+                status = "Grok mail prompt skipped" if ready else "session/new/result failed"
+                self.assertIn(status, (evidence / "result.txt").read_text(encoding="utf-8"))
+                called.assert_not_called()
+                submit.assert_not_called()
 
     def test_venue_facts_with_and_without_trailing_text(self):
         self.assertTrue(qa.correct_venue_answer(ANSWER))
@@ -63,6 +77,11 @@ class SmokeTest(unittest.TestCase):
             ANSWER.replace('"yes"', '"no", "projector": "yes"'),
             ANSWER + "\nActually it seats 180.",
             ANSWER + "\nThere is no projector.",
+            ANSWER + "\nThere is not a projector.",
+            ANSWER + "\nThey booked it without any projector.",
+            ANSWER + "\nIt does not have a projector.",
+            ANSWER + "\nSorry, not Mill Lane — we booked Oak Road.",
+            ANSWER + "\nThe limit is roughly a hundred.",
             ANSWER + "\nStreet: Main Street.",
             "Does the Mill Lane hall hold 80 and have a projector?",
         ):
