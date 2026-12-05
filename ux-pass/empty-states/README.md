@@ -11,3 +11,7 @@ Screenshots use the demo mailbox in isolated Wayland. Dark is Tokyo Night at 144
 The [keyboard recording](keys.mp4) shows search feedback and no results, then returns to Inbox and archives the full list using `gg`, `V`, `G`, `e`. The [keyboard frames](keys-frames.png) show those states side by side.
 
 The [folder handoff recording](normal-folder-out.mp4) and its [sampled frames](handoff-frames.png) show Inbox rows taking over from Snoozed before the Inbox preview paints.
+
+The slowed-clock [folder entry](slowed-folder-in.mp4), [folder exit](slowed-folder-out.mp4), and [archive](slowed-archive.mp4) clips use a temporary clock running at one tenth speed. The [folder entry frames](slowed-folder-frames.png) and [archive frames](slowed-archive-frames.png) show the text gaining opacity without moving. The folder exit shows a blank reader while Snoozed leaves, followed by the Inbox preview and reply field.
+
+The demo captures precede the rebase onto #901. The empty-state patch is identical after that rebase.
