@@ -817,6 +817,21 @@ pub fn is_phone_signature(text: &str) -> bool {
         .any(|prefix| text.starts_with(prefix))
 }
 
+/// Only authored text can answer a `>` line. Use the raw inlines for the
+/// signature rule so that its trailing space is preserved.
+pub(crate) fn is_inline_reply(inlines: &[Inline]) -> bool {
+    if first_line_is_rule(inlines) {
+        return false;
+    }
+    let text = inlines_text(inlines);
+    let first = text.lines().next().unwrap_or_default().trim();
+    !first.is_empty()
+        && !is_phone_signature(first)
+        && !is_attribution_line(first)
+        && !is_attribution_line(&text)
+        && !is_disclaimer_text(&text)
+}
+
 /// Recognize a contiguous trailer, possibly separated from the message by
 /// its quoted history. A similar sentence followed by body text stays open.
 fn mark_trailers(blocks: &[Block], kinds: &mut [Option<Fold>]) {
@@ -861,6 +876,10 @@ fn is_disclaimer(block: &Block) -> bool {
             None => return false,
         },
     };
+    is_disclaimer_text(&text)
+}
+
+fn is_disclaimer_text(text: &str) -> bool {
     let text = text
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -1681,6 +1700,32 @@ mod tests {
             texts(&doc).last(),
             Some(&(None, "I will.\n> Gate code is 4412".into()))
         );
+    }
+
+    #[test]
+    fn html_trailers_do_not_count_as_inline_answers() {
+        for separator in ["<br>", "</p><p>"] {
+            for trailer in [
+                "Sent from my iPhone",
+                "-- <br>Ada<br>Harbor Field Office",
+                "This email and any attachments are confidential.<br>Please delete this email if it reached you in error.",
+            ] {
+                let body = format!(
+                    "<p>&gt; Is Thursday still free?{separator}Yes.{separator}&gt; Could we start at nine?{separator}{trailer}</p>"
+                );
+                let doc = folded(&body);
+                let sections = texts(&doc);
+                assert!(
+                    sections.iter().any(|(fold, text)| {
+                        fold.is_none()
+                            && text.contains("Is Thursday still free?")
+                            && text.contains("Yes.")
+                            && text.contains("> Could we start at nine?")
+                    }),
+                    "{body}: {sections:?}"
+                );
+            }
+        }
     }
 
     #[test]

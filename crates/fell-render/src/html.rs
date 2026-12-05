@@ -1110,6 +1110,43 @@ pub(crate) fn is_image_row(inlines: &[Inline]) -> bool {
     walk(inlines, &mut images) && images > 0
 }
 
+/// Only repeated quote/answer pairs establish an inline reply. HTML mail
+/// can put the answer on the next line or in a separate paragraph.
+fn inline_reply_questions(blocks: &[Block]) -> Vec<(usize, usize)> {
+    let mut questions = Vec::new();
+    let mut previous_quote = None;
+    for (block_at, block) in blocks.iter().enumerate() {
+        let Block::Paragraph { inlines } = block else {
+            previous_quote = None;
+            continue;
+        };
+        let mut remaining = inlines.as_slice();
+        for (line_at, line) in inlines
+            .split_inclusive(|inline| matches!(inline, Inline::LineBreak))
+            .enumerate()
+        {
+            if quote_mark(line).is_some() {
+                previous_quote = Some((block_at, line_at));
+            } else if let Some(question) = previous_quote.take() {
+                // Read the whole unquoted run for disclaimers that wrap.
+                let reply_len = remaining
+                    .split_inclusive(|inline| matches!(inline, Inline::LineBreak))
+                    .take_while(|line| quote_mark(line).is_none())
+                    .map(<[_]>::len)
+                    .sum();
+                if crate::history::is_inline_reply(&remaining[..reply_len]) {
+                    questions.push(question);
+                }
+            }
+            remaining = &remaining[line.len()..];
+        }
+    }
+    if questions.len() < 2 {
+        questions.clear();
+    }
+    questions
+}
+
 /// Lines quoted with `>` in mail written as lines and `<br>`s, as plain
 /// text clients and some webmail reply: a run of them is a quote, and
 /// `>>` a quote inside it. One `>` line on its own is the sender's text
@@ -1120,26 +1157,17 @@ pub(crate) fn is_image_row(inlines: &[Inline]) -> bool {
 /// and has no use for nested quote levels.
 fn quote_lines(blocks: Vec<Block>, nested: bool, mark_single_line: bool) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::with_capacity(blocks.len());
-    let starts_with_quote = |block: &Block| match block {
-        Block::Paragraph { inlines } => quote_mark(inlines).is_some(),
-        _ => false,
+    let questions = if nested || mark_single_line {
+        Vec::new()
+    } else {
+        inline_reply_questions(&blocks)
     };
-    let is_answer =
-        |block: &Block| matches!(block, Block::Paragraph { .. }) && !starts_with_quote(block);
-    let interleaved = !nested
-        && !mark_single_line
-        && blocks
-            .windows(2)
-            .filter(|pair| starts_with_quote(&pair[0]) && is_answer(&pair[1]))
-            .take(2)
-            .count()
-            == 2;
+    let mut questions = questions.into_iter().peekable();
     // The last block out is a quote this pass made, which the next
     // paragraph's quoted lines continue.
     let mut open_quote = false;
     let mut after_attribution = false;
-    let mut blocks = blocks.into_iter().peekable();
-    while let Some(block) = blocks.next() {
+    for (block_at, block) in blocks.into_iter().enumerate() {
         let Block::Paragraph { inlines } = block else {
             open_quote = false;
             after_attribution = false;
@@ -1153,7 +1181,6 @@ fn quote_lines(blocks: Vec<Block>, nested: bool, mark_single_line: bool) -> Vec<
             .iter()
             .map(|line| quote_mark(line).is_some())
             .collect();
-        let count = markers.iter().filter(|marked| **marked).count();
         let ends_with_attribution = |at: usize| {
             let last = inlines_plain(lines[at]);
             crate::history::is_attribution_line(&last)
@@ -1179,13 +1206,9 @@ fn quote_lines(blocks: Vec<Block>, nested: bool, mark_single_line: bool) -> Vec<
                     } else {
                         markers[at - 1] || ends_with_attribution(at - 1)
                     };
-                    let next = markers.get(at + 1);
-                    let next_quote = next == Some(&true);
-                    let answered = next.map_or_else(
-                        || blocks.peek().is_some_and(is_answer),
-                        |marked| !marked && !inlines_plain(lines[at + 1]).trim().is_empty(),
-                    );
-                    introduced || next_quote || ((interleaved || count > 1) && answered)
+                    let next_quote = markers.get(at + 1) == Some(&true);
+                    let answered = questions.next_if_eq(&(block_at, at)).is_some();
+                    introduced || next_quote || answered
                 })
                 .collect()
         };
