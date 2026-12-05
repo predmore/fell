@@ -396,7 +396,7 @@ fn shift_enter_adds_a_line_and_the_chip_rides_along() {
 }
 
 #[test]
-fn thread_ask_keeps_its_conversation_until_sent_or_removed() {
+fn thread_ask_keeps_its_scope_label_after_sending_and_backspace() {
     let now = Instant::now();
     let mut panel = ready_panel(now);
     panel.attach_thread_ask("acct".into(), "original".into(), "Lunch plans".into());
@@ -412,6 +412,16 @@ fn thread_ask_keeps_its_conversation_until_sent_or_removed() {
         panel.chip_label(&context).as_deref(),
         Some("About: Lunch plans")
     );
+    let label = panel.ask_label("acct", "original");
+    let session = panel.session_mut().unwrap();
+    session.mcp_scope = fell_agent::McpScope::AskThread {
+        thread_id: "original".into(),
+        panel_default: true,
+    };
+    session.ask_label = Some(label);
+    assert!(!panel.chip_is_removable());
+    panel.key(Key::Backspace, &context, now);
+    assert_eq!(panel.thread_ask("acct"), Some("original"));
     type_text(&mut panel, "When are we meeting?", now);
     let Outcome::Handled(effects) = panel.key(enter(), &context, now) else {
         panic!("sent Ask prompt");
@@ -427,9 +437,20 @@ fn thread_ask_keeps_its_conversation_until_sent_or_removed() {
             }],
         }]
     );
-    panel.attach_thread_ask("acct".into(), "original".into(), "Lunch plans".into());
     panel.key(Key::Backspace, &context, now);
-    assert!(panel.chip_label(&context).is_none());
+    assert_eq!(
+        panel.chip_label(&context).as_deref(),
+        Some("Only: Lunch plans")
+    );
+    assert_eq!(panel.ask_label("acct", "original"), "Only: Lunch plans");
+    let session = panel.session_mut().unwrap();
+    assert!(matches!(
+        session.items.as_slice(),
+        [Item::Notice(Notice::AskScope(label)), Item::User { chips, .. }]
+        if label == "Only: Lunch plans" && chips.is_empty()
+    ));
+    session.push_user("Which day?".into(), Vec::new());
+    assert_eq!(session.items.len(), 3);
 }
 
 #[test]
@@ -441,8 +462,8 @@ fn an_ask_queued_while_switching_an_idle_harness_waits_for_the_new_session() {
     type_text(&mut panel, "When are we meeting?", now);
 
     assert_eq!(press(&mut panel, enter(), now), Outcome::Handled(vec![]));
-    assert!(panel.has_thread_ask("acct"));
-    assert!(!panel.has_thread_ask("other"));
+    assert_eq!(panel.thread_ask("acct"), Some("thread"));
+    assert_eq!(panel.thread_ask("other"), None);
     assert!(panel.send_now().is_empty());
     assert!(panel.send_queue().is_none());
 

@@ -85,6 +85,7 @@ fn run(root: &Path) {
             agent_id: AGENT.into(),
             fell_mcp: MCP.into(),
             store: Some(db),
+            mcp_scope: fell_agent::McpScope::Account,
             rules: "Only the user sends mail.".into(),
             supervisor: None,
         },

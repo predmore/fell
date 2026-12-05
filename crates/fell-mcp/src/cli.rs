@@ -41,10 +41,10 @@ Scopes:
   --draft    create_draft, list_drafts, and undo of those
   --annotate annotate_thread and undo of agent notes
 
-Task sessions can narrow serve with --task-scope read, read-annotate or
-thread-context, summary-context or triage-context. Context scopes require --task-thread ID.
+Task sessions can narrow serve with --task-scope read, read-annotate,
+thread-context, ask-context, summary-context or triage-context. Context scopes require --task-thread ID.
 The summary-context and triage-context scopes require --task-context-hash HASH (64 lowercase hex digits).
-If Fell selected the panel default for a pinned task, it passes that ID as --task-panel-harness.
+If Fell selected the panel default for Ask, summary or triage, it passes that ID as --task-panel-harness.
 
 Every command uses Fell's mailbox ($FELL_STORE, else
 $XDG_DATA_HOME/fell/mail.db) unless --store is given, and the only account
@@ -219,7 +219,24 @@ impl Opts {
     }
 
     fn task_scope(&self) -> Result<Option<TaskScope>, CliError> {
-        let scoped = match self.task_scope.as_deref() {
+        let scope = self.task_scope.as_deref();
+        if let Some(id) = self.task_panel_harness.as_deref() {
+            if !matches!(
+                scope,
+                Some("ask-context" | "summary-context" | "triage-context")
+            ) {
+                return Err(CliError::new(
+                    "--task-panel-harness requires ask-context, summary-context or triage-context scope",
+                ));
+            }
+            if Some(id) != self.agent.as_deref() || id.is_empty() {
+                return Err(CliError::new(
+                    "--task-panel-harness must be the harness named by --agent",
+                ));
+            }
+        }
+        let scoped = match scope {
+            Some("ask-context") => Some(("ask-context", AiFeature::Ask)),
             Some("summary-context") => Some(("summary-context", AiFeature::Summary)),
             Some("triage-context") => Some(("triage-context", AiFeature::Triage)),
             _ => None,
@@ -229,6 +246,17 @@ impl Opts {
             let Some(thread) = thread else {
                 return Err(CliError::new(format!("{scope} needs --task-thread ID")));
             };
+            let thread = ThreadId(thread.to_owned());
+            let panel_harness = self.task_panel_harness.clone();
+            if feature == AiFeature::Ask {
+                if self.task_context_hash.is_some() {
+                    return Err(CliError::new("ask-context uses live thread context"));
+                }
+                return Ok(Some(TaskScope::AskContext {
+                    thread,
+                    panel_harness,
+                }));
+            }
             let hash = self.task_context_hash.as_deref().filter(|hash| {
                 hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             });
@@ -237,18 +265,11 @@ impl Opts {
                     "{scope} needs a valid --task-context-hash",
                 )));
             };
-            if let Some(id) = self.task_panel_harness.as_deref()
-                && (Some(id) != self.agent.as_deref() || id.is_empty())
-            {
-                return Err(CliError::new(
-                    "--task-panel-harness must be the harness named by --agent",
-                ));
-            }
             return Ok(Some(TaskScope::PinnedContext {
                 feature,
-                thread: ThreadId(thread.to_owned()),
+                thread,
                 context_hash: context_hash.to_owned(),
-                panel_harness: self.task_panel_harness.clone(),
+                panel_harness,
             }));
         }
         if self.task_context_hash.is_some() {
@@ -256,12 +277,7 @@ impl Opts {
                 "--task-context-hash requires summary-context or triage-context scope",
             ));
         }
-        if self.task_panel_harness.is_some() {
-            return Err(CliError::new(
-                "--task-panel-harness requires summary-context or triage-context scope",
-            ));
-        }
-        let scope = match (self.task_scope.as_deref(), self.task_thread.as_deref()) {
+        let scope = match (scope, self.task_thread.as_deref()) {
             (None, None) => return Ok(None),
             (Some("read"), None) => TaskScope::Read,
             (Some("read-annotate"), None) => TaskScope::ReadAnnotate,
@@ -273,7 +289,7 @@ impl Opts {
             }
             (_, Some(_)) => {
                 return Err(CliError::new(
-                    "--task-thread requires thread-context, summary-context or triage-context scope",
+                    "--task-thread requires thread-context, ask-context, summary-context or triage-context scope",
                 ));
             }
             (Some(_), None) => return Err(CliError::new("unknown task scope")),

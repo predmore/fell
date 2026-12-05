@@ -40,11 +40,53 @@ pub struct SessionSpec {
     /// Absolute path to `fell-mcp`.
     pub fell_mcp: PathBuf,
     pub store: Option<PathBuf>,
+    pub mcp_scope: McpScope,
     /// Fell's untrusted-mail and sending rules, with the currently granted scopes.
     pub rules: String,
     /// Optional Linux subreaper that cleans up the harness and its descendants.
     /// Without it, the harness leads a process group for best-effort cleanup.
     pub supervisor: Option<SupervisorSpec>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum McpScope {
+    #[default]
+    Account,
+    AskThread {
+        thread_id: String,
+        /// Fell resolved the harness from the panel default at launch.
+        panel_default: bool,
+    },
+}
+
+impl McpScope {
+    pub fn ask_thread(&self) -> Option<&str> {
+        match self {
+            Self::Account => None,
+            Self::AskThread { thread_id, .. } => Some(thread_id),
+        }
+    }
+
+    fn args(self, agent_id: &str) -> Vec<String> {
+        match self {
+            Self::Account => Vec::new(),
+            Self::AskThread {
+                thread_id,
+                panel_default,
+            } => {
+                let mut args = vec![
+                    "--task-scope".into(),
+                    "ask-context".into(),
+                    "--task-thread".into(),
+                    thread_id,
+                ];
+                if panel_default {
+                    args.extend(["--task-panel-harness".into(), agent_id.into()]);
+                }
+                args
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -398,6 +440,7 @@ impl AcpHost {
         launch: LaunchSpec,
         session: SessionSpec,
     ) -> Result<(Self, HostEvents), HostError> {
+        let scope_args = session.mcp_scope.args(&session.agent_id);
         let setup = SessionSetup {
             rules: session.rules,
             supervisor: session.supervisor,
@@ -406,7 +449,7 @@ impl AcpHost {
                 agent_id: session.agent_id,
                 command: session.fell_mcp,
                 store: session.store,
-                scope_args: Vec::new(),
+                scope_args,
                 claude_allowed_tool: None,
             }),
         };

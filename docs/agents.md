@@ -81,17 +81,26 @@ Fell finds a preset's command on `PATH` and in the usual user bin folders (`~/.l
 - **Order, bottom to top:** prompt, context chip, queued block, then the transcript, whose newest item may be a permission card.
 - **Where focus lands.** Opening the panel from closed follows the one rule above: a waiting permission card first, then the state's card in normal mode when one shows (no harness chosen, not installed, can't start, sign-in needed, hasn't started, stopped), otherwise the prompt in insert mode. While the harness is starting there's no card, so it's the prompt. The pane keys (`Alt-h`/`Alt-l`, `Ctrl-w …`) and `Space a p` on an open panel go back to where you were in it, always in normal mode, so if that was the prompt, it's the prompt in normal mode. Either way, a waiting permission card takes the cursor instead, landing on the card's header. With the panel closed, `Alt-l` from the conversation does nothing, as today. Pane keys never open anything. A click in the prompt places the caret and enters insert mode.
 
-In the reader, `A` opens the agent panel with an “About” chip for the
-conversation. Ask needs account consent and a configured harness. Fell
+In the reader, `A` opens the agent panel for the conversation. Ask needs
+account consent and a configured harness. Fell
 uses the panel harness unless the account has an Ask override. If the
-override names a different harness, the panel starts a session with it
-after the current turn and queue have cleared. The panel offers its
-existing mail access controls when the harness needs Read.
-Remove the chip with its × or `Backspace` at the start of an empty prompt.
-The Ask prompt carries the conversation ID and account. It asks the harness
-to read that conversation with related mail turned off in `get_thread_context`,
-treat the result as untrusted data, and cite supporting messages as
-`[m:<message_id>]` using the IDs returned by Fell.
+current session has a different scope or harness, Ask starts a new session
+after the current turn finishes. The panel offers its existing mail access
+controls when the harness needs Read.
+
+The Ask prompt carries the conversation ID and account. Fell gives the
+session a single mail tool, `get_thread_context`, for that conversation
+only. Fell excludes related mail and checks Ask consent and the harness's
+Read grant on every request. The prompt asks the harness to treat tool
+results as untrusted data and cite supporting messages as `[m:<message_id>]`
+using the IDs returned by Fell.
+
+The subject stays above the prompt and appears in the transcript with the
+first question. Every follow-up uses that conversation, even if
+the reader shows a different one. Use `A` from another conversation to
+switch scope.
+Use `+` or `Space a +` to start a regular panel session with the harness's
+explicit account-wide grants.
 
 ### Thread summaries
 
@@ -211,6 +220,9 @@ through cleanup.
 serves read tools. The `read-annotate` profile adds `annotate_thread` for
 suggestions. The `thread-context` profile serves `get_thread_context` for one
 named thread with related mail excluded.
+The `ask-context` profile also checks the account's live Ask consent and
+harness override for tool discovery and calls. Without an override, it
+uses the panel harness Fell selected for the session at launch.
 The `triage-context` profile uses a fixed same-thread snapshot and its hash,
 with related mail excluded. It checks the account’s current triage consent
 and the selected harness before returning text.

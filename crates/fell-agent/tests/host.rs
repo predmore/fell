@@ -128,6 +128,7 @@ impl Fixture {
             agent_id: "custom-harness".into(),
             fell_mcp: self.root.join("fell-mcp"),
             store: Some(self.root.join("mail store.db")),
+            mcp_scope: fell_agent::McpScope::Account,
             rules: RULES.into(),
             supervisor: None,
         }
@@ -881,6 +882,47 @@ fn streams_turn_updates_and_sets_modes() {
         assert!(ask.ends_with(r#"{"account":"account-123","thread_id":"ask\"-789"}"#));
         clean_exit(&mut host, &mut events);
     });
+}
+
+#[test]
+fn reader_ask_passes_its_scope_to_the_acp_mcp_server() {
+    isolated(
+        "reader_ask_passes_its_scope_to_the_acp_mcp_server",
+        true,
+        |root| {
+            let fixture = Fixture::new(root, json!({}));
+            let mut spec = fixture.session();
+            spec.mcp_scope = fell_agent::McpScope::AskThread {
+                thread_id: "cabin weekend".into(),
+                panel_default: true,
+            };
+            let (mut host, mut events) = AcpHost::start(fixture.launch(), spec).unwrap();
+            started(&mut events);
+            let session = fixture.records("new").pop().unwrap();
+            let servers = session["mcpServers"].as_array().unwrap();
+            assert_eq!(servers.len(), 1);
+            assert_eq!(servers[0]["name"], host.fell_server());
+            assert_eq!(
+                servers[0]["args"],
+                json!([
+                    "serve",
+                    "--account",
+                    "account-123",
+                    "--agent",
+                    "custom-harness",
+                    "--store",
+                    fixture.root.join("mail store.db"),
+                    "--task-scope",
+                    "ask-context",
+                    "--task-thread",
+                    "cabin weekend",
+                    "--task-panel-harness",
+                    "custom-harness",
+                ])
+            );
+            clean_exit(&mut host, &mut events);
+        },
+    );
 }
 
 #[test]

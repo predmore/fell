@@ -321,6 +321,7 @@ fn parent_mode(
             agent_id: "fake".into(),
             fell_mcp: helper,
             store: None,
+            mcp_scope: fell_agent::McpScope::Account,
             rules: "rules".into(),
             supervisor: Some(SupervisorSpec {
                 subcommand: Some("--supervisor".into()),

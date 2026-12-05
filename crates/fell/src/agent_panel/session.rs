@@ -8,8 +8,8 @@ use std::{
 };
 
 use fell_agent::{
-    AuthMethod, ExitInfo, HarnessId, HostError, HostEvent, MailCitation, McpTool, Mode, ModeId,
-    PermissionId, PermissionKind, PermissionOption, PlanEntry, ToolCallDelta, ToolCallInfo,
+    AuthMethod, ExitInfo, HarnessId, HostError, HostEvent, MailCitation, McpScope, McpTool, Mode,
+    ModeId, PermissionId, PermissionKind, PermissionOption, PlanEntry, ToolCallDelta, ToolCallInfo,
     ToolStatus, TurnEndReason, TurnId, offered_mail_citations,
 };
 use fell_core::notes::display_safe;
@@ -291,6 +291,7 @@ impl PermissionCard {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
     NewSession,
+    AskScope(String),
     TurnCancelled,
     TurnFailed(String),
     Stopped { label: String, status: ExitInfo },
@@ -348,6 +349,8 @@ pub type FellMatcher = fn(&ToolCallInfo, &str) -> bool;
 pub struct Session {
     pub account: String,
     pub agent_id: String,
+    pub mcp_scope: McpScope,
+    pub ask_label: Option<String>,
     pub label: String,
     pub state: HostState,
     pub items: Vec<Item>,
@@ -370,7 +373,7 @@ pub struct Session {
     pub checking_ask: bool,
     /// Prompts queue while Fell resolves or replaces the harness.
     pub waiting_for_harness: bool,
-    /// The current turn must finish before Ask can switch harnesses.
+    /// The current turn must finish before Ask can switch sessions.
     pub deferred_ask_switch: bool,
     /// Permission cards still waiting.
     pending: usize,
@@ -427,6 +430,8 @@ impl Session {
         Self {
             account,
             agent_id,
+            mcp_scope: McpScope::Account,
+            ask_label: None,
             label,
             state: HostState::Starting { since: now },
             items: Vec::new(),
@@ -511,9 +516,30 @@ impl Session {
         false
     }
 
-    pub fn push_user(&mut self, text: String, chips: Vec<Chip>) {
+    pub fn push_user(&mut self, text: String, mut chips: Vec<Chip>) {
+        if let Some(label) = &self.ask_label {
+            let has_scope_notice = self
+                .items
+                .iter()
+                .rev()
+                .take_while(|item| !matches!(item, Item::Notice(Notice::NewSession)))
+                .any(|item| matches!(item, Item::Notice(Notice::AskScope(_))));
+            if !has_scope_notice {
+                self.push_notice(Notice::AskScope(label.clone()));
+            }
+            // The session notice records the context for its whole transcript.
+            chips.clear();
+        }
         self.items.push(Item::User { text, chips });
         self.touch(self.items.len() - 1);
+    }
+
+    pub fn fail_queue(&mut self, failure: &str) {
+        if let Some(queued) = self.queue.take() {
+            self.steering = false;
+            self.push_user(queued.text, queued.chips);
+            self.push_notice(Notice::TurnFailed(failure.into()));
+        }
     }
 
     pub fn push_notice(&mut self, notice: Notice) {
