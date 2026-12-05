@@ -632,6 +632,46 @@ pub fn backend_for(
     }
 }
 
+/// Resolve the backend for a draft the editor has accepted. A demo can
+/// exercise actual SMTP against a loopback sink with synthetic recipients.
+pub fn backend_for_send(
+    draft: &Draft,
+    config: Option<&AccountConfig>,
+) -> Result<Box<dyn MailBackend + Send>> {
+    let account = &draft.account_id;
+    let Some(port) = std::env::var_os("FELL_DEMO_SMTP_PORT").filter(|_| is_demo_account(account))
+    else {
+        return backend_for(account, config);
+    };
+    let port = port
+        .to_str()
+        .and_then(|value| value.parse::<std::num::NonZeroU16>().ok())
+        .ok_or_else(|| Error::Invalid("invalid FELL_DEMO_SMTP_PORT".into()))?;
+    if !draft
+        .to
+        .iter()
+        .chain(&draft.cc)
+        .chain(&draft.bcc)
+        .all(|address| {
+            crate::compose::email_of(address).is_some_and(|email| email.ends_with(".test"))
+        })
+    {
+        return Err(Error::Invalid(
+            "the demo SMTP sink accepts only .test recipients".into(),
+        ));
+    }
+    let mut config = AccountConfig::bridge(
+        DEMO_MAILBOX_ADDRESS,
+        "demo",
+        crate::PasswordSource::Inline("demo".into()),
+    );
+    config.id = account.as_str().into();
+    config.smtp_host = Some("127.0.0.1".into());
+    config.smtp_port = Some(port.get());
+    config.smtp_security = Some(crate::ImapSecurity::Plain);
+    config.backend()
+}
+
 fn collect_imap(
     account_id: &AccountId,
     config: &ImapConfig,

@@ -2145,6 +2145,7 @@ dependencies = [
  "fell-api",
  "fell-confirm",
  "fell-core",
+ "fell-mcp",
  "fell-render",
  "fell-version",
  "futures",

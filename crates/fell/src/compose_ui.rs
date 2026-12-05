@@ -20,7 +20,7 @@ use fell_core::compose::{
     StyleKind, StyleSpan, StyledDoc, html_to_doc, line_styles, markdown_to_doc,
 };
 use fell_core::{
-    AccountId, MailBackend,
+    AccountId, Draft, MailBackend,
     compose::{AttachmentView, FileStamp},
 };
 use gpui::{
@@ -4495,7 +4495,6 @@ pub fn send_from_editor(
 /// The message the editor is about to send, checked and built while the
 /// draft lock is held, so what was on screen is what goes out.
 pub struct PreparedSend {
-    account: fell_core::AccountId,
     outgoing: fell_core::compose::Outgoing,
     files: Vec<fell_core::SubmittedFile>,
     sent_copy: Option<fell_core::compose::SentCopy>,
@@ -4530,7 +4529,6 @@ pub fn prepare_from_editor(
         });
     }
     Ok(PreparedSend {
-        account: session.account_id().clone(),
         outgoing,
         files,
         sent_copy,
@@ -4547,9 +4545,10 @@ type StoredSentCopy = fell_core::Result<(
     crate::present::Rich,
 )>;
 
-fn account_backend(account: &AccountId) -> Result<SendBackend, SendFailure> {
-    let config = crate::mailbox::send_account_config(account).map_err(SendFailure::Unavailable)?;
-    fell_core::backend_for(account, config.as_ref()).map_err(SendFailure::from_core)
+fn account_backend(draft: &Draft) -> Result<SendBackend, SendFailure> {
+    let config =
+        crate::mailbox::send_account_config(&draft.account_id).map_err(SendFailure::Unavailable)?;
+    fell_core::backend_for_send(draft, config.as_ref()).map_err(SendFailure::from_core)
 }
 
 /// Transmit a send [`prepare_from_editor`] claimed and record how it ended on
@@ -4558,7 +4557,7 @@ pub(crate) fn transmit_from_hub(
     hub: &DraftHub,
     id: &str,
     prepared: PreparedSend,
-    backend: impl FnOnce(&AccountId) -> Result<SendBackend, SendFailure>,
+    backend: impl FnOnce(&Draft) -> Result<SendBackend, SendFailure>,
 ) -> (
     Result<fell_core::SentMessage, SendFailure>,
     Option<StoredSentCopy>,
@@ -4566,7 +4565,7 @@ pub(crate) fn transmit_from_hub(
     // While the lock is held every edit path is refused, so the prepared
     // message is still the draft. Only a send that lost its lock stops.
     let mut copy = None;
-    let result = backend(&prepared.account).and_then(|backend| {
+    let result = backend(&prepared.outgoing.draft).and_then(|backend| {
         prepared.transmit_checked(
             backend.as_ref(),
             || {
@@ -9638,6 +9637,10 @@ pub fn open_demo(
     let _ = theme;
     Ok((hub, "demo".into(), folder))
 }
+
+#[cfg(test)]
+#[path = "../../../tests/agent/compose.rs"]
+mod agent_e2e;
 
 #[cfg(test)]
 mod tests {
