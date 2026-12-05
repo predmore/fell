@@ -81,8 +81,8 @@ Fell finds a preset's command on `PATH` and in the usual user bin folders (`~/.l
 - **Order, bottom to top:** prompt, context chip, queued block, then the transcript, whose newest item may be a permission card.
 - **Where focus lands.** Opening the panel from closed follows the one rule above: a waiting permission card first, then the state's card in normal mode when one shows (no harness chosen, not installed, can't start, sign-in needed, hasn't started, stopped), otherwise the prompt in insert mode. While the harness is starting there's no card, so it's the prompt. The pane keys (`Alt-h`/`Alt-l`, `Ctrl-w …`) and `Space a p` on an open panel go back to where you were in it, always in normal mode, so if that was the prompt, it's the prompt in normal mode. Either way, a waiting permission card takes the cursor instead, landing on the card's header. With the panel closed, `Alt-l` from the conversation does nothing, as today. Pane keys never open anything. A click in the prompt places the caret and enters insert mode.
 
-In the reader, `A` opens the agent panel with an “About” chip for the
-conversation. Ask needs account consent and a configured harness. Fell
+In the reader, `A` opens the agent panel for the conversation. Ask needs
+account consent and a configured harness. Fell
 uses the panel harness unless the account has an Ask override. If the
 current session has a different scope or harness, Ask starts a new session
 after the current turn finishes. The panel offers its existing mail access
@@ -95,10 +95,10 @@ Read grant on every request. The prompt asks the harness to treat tool
 results as untrusted data and cite supporting messages as `[m:<message_id>]`
 using the IDs returned by Fell.
 
-Remove the chip with its × or `Backspace` at the start of an empty prompt.
-Once the Ask session starts, all prompts use its conversation scope,
-including prompts without the chip. Use `A` from a different conversation
-to switch scope.
+The subject stays above the prompt and appears in the transcript at the
+start of the Ask session. Every follow-up uses that conversation, even if
+the reader shows a different one. Use `A` from another conversation to
+switch scope.
 Use `+` or `Space a +` to start a regular panel session with the harness's
 explicit account-wide grants.
 

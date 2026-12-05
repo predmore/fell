@@ -291,6 +291,7 @@ impl PermissionCard {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
     NewSession,
+    AskScope(String),
     TurnCancelled,
     TurnFailed(String),
     Stopped { label: String, status: ExitInfo },
@@ -349,6 +350,7 @@ pub struct Session {
     pub account: String,
     pub agent_id: String,
     pub mcp_scope: McpScope,
+    pub ask_label: Option<String>,
     pub label: String,
     pub state: HostState,
     pub items: Vec<Item>,
@@ -429,6 +431,7 @@ impl Session {
             account,
             agent_id,
             mcp_scope: McpScope::Account,
+            ask_label: None,
             label,
             state: HostState::Starting { since: now },
             items: Vec::new(),

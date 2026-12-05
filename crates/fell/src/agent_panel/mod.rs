@@ -426,10 +426,15 @@ impl Panel {
         }
     }
 
-    /// The chip shown above the prompt. Several (a recalled queue from
-    /// more than one conversation) show as one chip naming them all, so
-    /// nothing is sent that the prompt doesn't show.
+    /// The active Ask scope or the context attached to the next message.
+    /// Several recalled attachments share one label.
     pub fn chip_label(&self, context: &Context) -> Option<String> {
+        if let Some(label) = self
+            .session()
+            .and_then(|session| session.ask_label.as_ref())
+        {
+            return Some(label.clone());
+        }
         let chips = self.chips(context);
         if chips.len() < 2 {
             return chips.first().map(Chip::label);
@@ -481,6 +486,10 @@ impl Panel {
     }
 
     pub fn thread_ask(&self, account: &str) -> Option<&str> {
+        self.pending_thread_ask(account).map(|(id, _)| id)
+    }
+
+    fn pending_thread_ask(&self, account: &str) -> Option<(&str, &str)> {
         let queued = self
             .session()
             .filter(|session| session.account == account)
@@ -493,10 +502,33 @@ impl Panel {
                 Chip::AskThread {
                     account: attached,
                     id,
-                    ..
-                } if attached == account => Some(id.as_str()),
+                    subject,
+                } if attached == account => Some((id.as_str(), subject.as_str())),
                 _ => None,
             })
+    }
+
+    pub fn ask_label(&self, account: &str, thread: &str) -> String {
+        if let Some((_, subject)) = self
+            .pending_thread_ask(account)
+            .filter(|(id, _)| *id == thread)
+            .filter(|(_, subject)| !subject.trim().is_empty())
+        {
+            return format!("Only: {subject}");
+        }
+        self.session()
+            .filter(|session| {
+                session.account == account && session.mcp_scope.ask_thread() == Some(thread)
+            })
+            .and_then(|session| session.ask_label.clone())
+            .unwrap_or_else(|| "Only this conversation".into())
+    }
+
+    pub fn chip_is_removable(&self) -> bool {
+        self.thread_ask(&self.account).is_none()
+            && self
+                .session()
+                .is_none_or(|session| session.ask_label.is_none())
     }
 
     pub fn retry_thread_ask(&self, account: &str) -> Option<&str> {
@@ -735,6 +767,7 @@ impl Panel {
             Key::Backspace => {
                 if !self.prompt.backspace()
                     && self.prompt.is_empty()
+                    && self.chip_is_removable()
                     && !self.chips(context).is_empty()
                 {
                     self.drop_chip();

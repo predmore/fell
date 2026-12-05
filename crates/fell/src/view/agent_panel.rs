@@ -1300,8 +1300,7 @@ impl Inbox {
             session.push_notice(Notice::TurnFailed(failure));
             false
         } else {
-            // The About chip can be removed while the session stays scoped.
-            // The pinned conversation is still the only MCP read target.
+            // Every follow-up uses the same pinned conversation.
             let context = vec![ContextRef::AskThread {
                 account: account.as_str().to_owned(),
                 thread_id: thread.expect("an approved Ask has a thread").to_owned(),
@@ -1668,6 +1667,11 @@ impl Inbox {
         self.agent.citation_landing = None;
         session.generation = generation;
         let asking = scope.ask_thread().is_some();
+        if let Some(thread) = scope.ask_thread() {
+            let label = one_line(&self.session.agent_panel.ask_label(&account, thread));
+            session.ask_label = Some(label.clone());
+            session.items.push(Item::Notice(Notice::AskScope(label)));
+        }
         session.mcp_scope = scope.clone();
         if !grant.enabled || (asking && !grant.read) {
             session.items.push(Item::Access);
@@ -3456,6 +3460,7 @@ fn kind_word(kind: ToolKind) -> &'static str {
 fn notice_line(theme: &Theme, notice: &Notice, label: &str) -> gpui::Div {
     let text = match notice {
         Notice::NewSession => "New session".to_owned(),
+        Notice::AskScope(label) => label.clone(),
         Notice::TurnCancelled => "Stopped".to_owned(),
         Notice::TurnFailed(reason) => reason.clone(),
         Notice::Stopped { status, .. } => match status {
@@ -3887,7 +3892,7 @@ fn prompt_area(
                         .text_ellipsis()
                         .child(chip),
                 )
-                .child(
+                .children(panel.chip_is_removable().then(|| {
                     div()
                         .id("agent-chip-drop")
                         .flex_none()
@@ -3900,8 +3905,8 @@ fn prompt_area(
                                 cx.notify();
                             });
                         })
-                        .child("×"),
-                )
+                        .child("×")
+                }))
         }))
         .child(
             div()
