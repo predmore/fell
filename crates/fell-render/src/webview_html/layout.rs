@@ -1781,6 +1781,7 @@ enum FlowKind {
 enum ReaderMarginTop {
     Fixed(f32),
     ParagraphGap,
+    ListGap,
 }
 
 #[derive(Debug)]
@@ -2367,7 +2368,7 @@ impl Layout {
         let reader_margin_top = if margin[0].is_some() {
             None
         } else if following_item {
-            Some(ReaderMarginTop::Fixed(super::READER_LIST_GAP))
+            Some(ReaderMarginTop::ListGap)
         } else if nested_list {
             Some(ReaderMarginTop::Fixed(8.))
         } else if list_after_prose {
@@ -2996,6 +2997,9 @@ impl Flow {
             above = match self.reader_margin_top {
                 Some(ReaderMarginTop::Fixed(margin)) => margin,
                 Some(ReaderMarginTop::ParagraphGap) => gap,
+                Some(ReaderMarginTop::ListGap) => {
+                    super::reader_list_gap(BODY_FONT_SIZE * style.font_scale)
+                }
                 None => above,
             };
             if let Some(gap_after) = self.reader_paragraph_bottom {

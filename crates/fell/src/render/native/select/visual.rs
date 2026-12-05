@@ -638,7 +638,7 @@ impl ReaderSelection {
             let last_top = if leaf.is_object() {
                 first_top.max(leaf.bounds.bottom() - page_height)
             } else {
-                first_top + leaf.line_height * (leaf.line_count() - 1) as f32
+                leaf.line_top(leaf.line_count() - 1)
             };
             extent = Some(match extent {
                 None => (first_top, last_top),
@@ -749,11 +749,8 @@ impl State {
         }
         let line = leaf.line_of(offset).0;
         Some(Bounds {
-            origin: point(
-                leaf.bounds.left(),
-                leaf.bounds.top() + leaf.line_height * line as f32,
-            ),
-            size: size(leaf.bounds.size.width, leaf.line_height),
+            origin: point(leaf.bounds.left(), leaf.line_top(line)),
+            size: size(leaf.bounds.size.width, leaf.line_boxes().height(line)),
         })
     }
 
@@ -928,11 +925,12 @@ impl State {
         let cursor = self.cursor.as_ref().and_then(|cursor| {
             let (at, offset) = self.resolve(cursor)?;
             let leaf = &self.leaves[at];
-            let top = leaf.bounds.top() + leaf.line_height * leaf.line_of(offset).0 as f32;
+            let line = leaf.line_of(offset).0;
+            let top = leaf.line_top(line);
             if !ours.contains(&at) {
                 return None;
             }
-            if leaf.pinned() || (top < viewport.bottom() && top + leaf.line_height > viewport.top())
+            if leaf.pinned() || (top < viewport.bottom() && leaf.line_bottom(line) > viewport.top())
             {
                 // A caret past the text's last character is on it.
                 return Some((at, offset.min(last_char(&leaf.text))));
@@ -944,9 +942,9 @@ impl State {
             ours.iter().rev().find_map(|&at| {
                 let leaf = &self.leaves[at];
                 (0..leaf.line_count()).rev().find_map(|line| {
-                    let top = leaf.bounds.top() + leaf.line_height * line as f32;
-                    (top >= viewport.top() && top + leaf.line_height <= viewport.bottom())
-                        .then(|| (at, leaf.line_range(line).start))
+                    (leaf.line_top(line) >= viewport.top()
+                        && leaf.line_bottom(line) <= viewport.bottom())
+                    .then(|| (at, leaf.line_range(line).start))
                 })
             })
         });
@@ -980,10 +978,7 @@ impl State {
         let (at, line) = match in_view {
             Some(at) => {
                 let leaf = &self.leaves[at];
-                let line = (f32::from(viewport.top() - leaf.bounds.top())
-                    / f32::from(leaf.line_height).max(1.))
-                .floor()
-                .max(0.) as usize;
+                let line = leaf.line_at(viewport.top());
                 (at, line)
             }
             // No text in view (the reader is parked on an image or a gap,
@@ -1294,16 +1289,13 @@ impl State {
             if leaf.line_height <= px(0.) {
                 continue;
             }
-            let first = (f32::from(viewport.top() - leaf.bounds.top())
-                / f32::from(leaf.line_height))
-            .ceil()
-            .max(0.) as usize;
+            let first = leaf.first_line_at_or_after(viewport.top());
             for line in first..leaf.line_count() {
-                let top = leaf.bounds.top() + leaf.line_height * line as f32;
-                if top + leaf.line_height > viewport.bottom() {
+                let top = leaf.line_top(line);
+                if leaf.line_bottom(line) > viewport.bottom() {
                     break;
                 }
-                rows.push((top, leaf_at, line, leaf.line_height));
+                rows.push((top, leaf_at, line, leaf.line_boxes().height(line)));
             }
         }
         // One row per line on screen: a table row's lines count once, by
@@ -1464,7 +1456,7 @@ impl State {
         if row.is_object() {
             return Some((self.point(at, offset), edges.shift(-row.bounds.left())));
         }
-        let y = row.bounds.top() + row.line_height * (row.line_of(offset).0 as f32 + 0.5);
+        let y = row.line_centre(row.line_of(offset).0);
         let (at, hit) = self.hit(point(edges.center(), y), row.group.as_ref(), true, window)?;
         let left = self.leaves[at].glyph_edges(hit.under, window).0;
         Some((self.point(at, hit.under), edges.shift(-left)))
@@ -1536,7 +1528,7 @@ impl State {
             // Past the element's edge, from the source line's last (or
             // first) screen line.
             let edge = leaf.line_of(if down { line.end } else { line.start }).0;
-            let bottom = leaf.bounds.top() + leaf.line_height * (edge + 1) as f32;
+            let bottom = leaf.line_bottom(edge);
             let pinned = leaf.pinned();
             let geometry = layout.get_or_insert_with(|| VerticalLayout::new(self, at));
             // Going down, a source line that starts beside this one (a
@@ -1553,7 +1545,7 @@ impl State {
                 // Its own next source line may already be below.
                 loop {
                     let first = leaf.line_of(source.start).0;
-                    let top = leaf.bounds.top() + leaf.line_height * first as f32;
+                    let top = leaf.line_top(first);
                     if !down || pinned || top >= bottom - px(1.) {
                         found = Some((next, source.clone()));
                         break;
@@ -1702,7 +1694,7 @@ impl State {
             let range = leaf.line_range(line);
             return (at, prev_grapheme(&leaf.text, range.end).max(range.start));
         }
-        let y = leaf.bounds.top() + leaf.line_height * (line as f32 + 0.5);
+        let y = leaf.line_centre(line);
         (at, leaf.hit(point(goal, y), window).under)
     }
 
@@ -1815,7 +1807,7 @@ impl State {
         let goal = self.goal_x(at, offset, window);
         let (line, _) = self.leaves[at].line_of(offset);
         let from = &self.leaves[at];
-        let top = from.bounds.top() + from.line_height * line as f32;
+        let top = from.line_top(line);
         let down = distance > px(0.);
         let from_y = if !from.is_object() {
             top
@@ -1869,9 +1861,7 @@ impl State {
                 .min_by(|&a, &b| aside(&self.leaves[a]).total_cmp(&aside(&self.leaves[b])))
             {
                 let leaf = &self.leaves[text];
-                let line =
-                    (f32::from(target - leaf.bounds.top()) / f32::from(leaf.line_height)) as usize;
-                return Some(self.on_line(text, line.min(leaf.line_count() - 1), goal, window));
+                return Some(self.on_line(text, leaf.line_at(target), goal, window));
             }
             return Some((image, 0));
         }
@@ -1881,7 +1871,7 @@ impl State {
         for other in siblings() {
             let leaf = &self.leaves[other];
             for index in 0..leaf.line_count() {
-                let y = leaf.bounds.top() + leaf.line_height * index as f32;
+                let y = leaf.line_top(index);
                 if edge.is_none_or(|known| along(y) > along(known)) {
                     edge = Some(y);
                 }
@@ -1897,13 +1887,16 @@ impl State {
         let (leaf, index, _) = siblings()
             .filter_map(|at| {
                 let leaf = &self.leaves[at];
-                let index =
-                    (f32::from(row - leaf.bounds.top()) / f32::from(leaf.line_height)).round();
-                let y = leaf.bounds.top() + leaf.line_height * index;
-                (index >= 0.
-                    && (index as usize) < leaf.line_count()
-                    && (y - row).abs() < leaf.line_height / 2.)
-                    .then(|| (at, index as usize, aside(leaf)))
+                let index = leaf.line_at(row);
+                let next = index + 1;
+                let index = if next < leaf.line_count() && row >= leaf.line_centre(index) {
+                    next
+                } else {
+                    index
+                };
+                (index < leaf.line_count()
+                    && (leaf.line_top(index) - row).abs() < leaf.line_boxes().height(index) / 2.)
+                    .then(|| (at, index, aside(leaf)))
             })
             .min_by(|a, b| a.2.total_cmp(&b.2))?;
         Some(self.on_line(leaf, index, goal, window))
@@ -1929,25 +1922,25 @@ impl State {
             if other == at || count == 0 || leaf.line_height <= px(0.) || !keep(other) {
                 continue;
             }
-            let height = f32::from(leaf.line_height);
             // Its first line at or below this one's bottom, or its last at
             // or above this one's top.
             let index = if down {
-                let index = (f32::from(bottom - slack - leaf.bounds.top()) / height)
-                    .ceil()
-                    .max(0.) as usize;
+                let index = leaf.first_line_at_or_after(bottom - slack);
                 if index >= count {
                     continue;
                 }
                 index
             } else {
-                let fits = (f32::from(top + slack - leaf.bounds.top()) / height).floor();
-                if fits < 1. {
+                let fits = leaf.line_at(top + slack);
+                if leaf.line_bottom(count - 1) <= top + slack {
+                    count - 1
+                } else if fits == 0 {
                     continue;
+                } else {
+                    fits - 1
                 }
-                (fits as usize - 1).min(count - 1)
             };
-            let line_top = leaf.bounds.top() + leaf.line_height * index as f32;
+            let line_top = leaf.line_top(index);
             let distance = if goal < leaf.bounds.left() {
                 leaf.bounds.left() - goal
             } else if goal > leaf.bounds.right() {
@@ -1958,8 +1951,8 @@ impl State {
             let better = match found {
                 None => true,
                 Some((_, _, best_top, best_distance)) => {
-                    let row =
-                        !leaf.is_object() && (line_top - best_top).abs() < leaf.line_height / 2.;
+                    let row = !leaf.is_object()
+                        && (line_top - best_top).abs() < leaf.line_boxes().height(index) / 2.;
                     if row {
                         distance < best_distance
                     } else if down {
@@ -2009,7 +2002,7 @@ impl LineBands {
         for (index, &at) in leaves.iter().enumerate() {
             let leaf = &state.leaves[at];
             let first = leaf.bounds.top();
-            let last = first + leaf.line_height * (leaf.line_count() - 1) as f32;
+            let last = leaf.line_top(leaf.line_count() - 1);
             if let Some(band) = bands.last_mut()
                 && first - band.last < row_slack
             {
@@ -2143,8 +2136,7 @@ impl VerticalLayout {
         goal: Pixels,
     ) -> Option<(usize, usize)> {
         let from = &state.leaves[at];
-        let top = from.bounds.top() + from.line_height * line as f32;
-        let bounds = (top, top + from.line_height);
+        let bounds = (from.line_top(line), from.line_bottom(line));
         if from.pinned() {
             if down && line + 1 < from.line_count() {
                 return Some((at, line + 1));

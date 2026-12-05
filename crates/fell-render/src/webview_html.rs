@@ -16,11 +16,13 @@ pub const WEB_SNAPSHOT_WIDTH_LIMIT: i32 = 8192;
 
 /// Line height shared by the simple reader and themed web snapshots.
 pub fn reader_line_height(size: f32) -> f32 {
-    22. * size / layout::BODY_FONT_SIZE
+    size * 1.6
 }
 
 /// Space between items in a native or colorless web list.
-pub const READER_LIST_GAP: f32 = 4.;
+pub fn reader_list_gap(size: f32) -> f32 {
+    size * 0.25
+}
 
 /// Default marker column and gap, measured to the start of the item text.
 pub const READER_LIST_INDENT: f32 = 24.;
@@ -433,6 +435,7 @@ impl WebMail {
             if let Some(text) = text {
                 write!(body_css, " color: #{:06x};", text.foreground).unwrap();
                 let paragraph_gap = reader_paragraph_gap(text.size);
+                let list_gap = reader_list_gap(text.size);
                 write!(
                     link_css,
                     "a:any-link {{ color: #{:06x}; }}
@@ -469,7 +472,7 @@ impl WebMail {
                          font-size: 0.875rem;
                          line-height: {line_height};
                      }}
-                     li + li {{ margin-top: {READER_LIST_GAP}px; }}
+                     li + li {{ margin-top: {list_gap}px; }}
                      li > :is(ul, ol) {{ margin-block: 8px 0; }}
                      [data-fell-reader-extra-break] {{ display: none; }}
                      [data-fell-reader-spacer] {{ height: {paragraph_gap}px; margin: 0; overflow: hidden; }}
@@ -617,9 +620,9 @@ impl WebMail {
     }
 }
 
-/// The native paragraph break takes the space of one blank mail line.
+/// Space between paragraphs in the native reader and themed web snapshots.
 pub fn reader_paragraph_gap(size: f32) -> f32 {
-    24. * size / layout::BODY_FONT_SIZE
+    size * 0.75
 }
 
 /// Reconcile native history with the source before hiding any of the author's
@@ -2573,6 +2576,19 @@ mod tests {
     }
 
     #[test]
+    fn reading_rhythm_scales_with_ui_text() {
+        for (size, pitch, paragraph_gap, list_gap) in [
+            (13., 20.8, 9.75, 3.25),
+            (15., 24., 11.25, 3.75),
+            (18., 28.8, 13.5, 4.5),
+        ] {
+            assert!((reader_line_height(size) - pitch).abs() < 0.001);
+            assert_eq!(reader_paragraph_gap(size), paragraph_gap);
+            assert_eq!(reader_list_gap(size), list_gap);
+        }
+    }
+
+    #[test]
     fn colorless_mail_uses_the_ui_font_and_respects_author_insets() {
         let plain = WebMail::prepare("<div>Booked.</div>");
         let style = WebTextStyle {
@@ -2586,7 +2602,7 @@ mod tests {
         let page = plain.page_with_style("dark", Some(&style), |_| None);
         assert_eq!(plain.appearance("dark", 0x24283b), ("dark", 0x24283b));
         assert!(page.contains(r#"font-family: "Inter", system-ui, sans-serif"#));
-        assert!(page.contains("font-size: 15px; line-height: 22px; color: #a9b1d6"));
+        assert!(page.contains("font-size: 15px; line-height: 24px; color: #a9b1d6"));
         assert!(page.contains("a:any-link { color: #7aa2f7; }"));
         let bigger = WebTextStyle {
             size: 20.,
@@ -2597,7 +2613,7 @@ mod tests {
                 .estimated_height_with_style(440., Some(style))
                 .unwrap()
         };
-        assert!((estimated(&bigger) - estimated(&style) - 22. / 3.).abs() < 0.001);
+        assert!((estimated(&bigger) - estimated(&style) - 8.).abs() < 0.001);
         let flush = WebTextStyle {
             inset: false,
             ..style.clone()
@@ -2607,7 +2623,7 @@ mod tests {
                 .page_with_style("dark", Some(&flush), |_| None)
                 .contains("padding: 12px 14px")
         );
-        assert_eq!(plain.estimated_height(440.) - estimated(&flush), 15.);
+        assert_eq!(plain.estimated_height(440.) - estimated(&flush), 13.);
         assert!(page.contains("padding: 12px 14px"));
         for html in [
             "<body style='padding-top:6px'><div>Booked.</div></body>",
@@ -2668,13 +2684,13 @@ mod tests {
         let hidden = format!("<div hidden>Intro</div>{list}");
         let reset = format!("<style>* {{ margin: 0 }}</style>{intro}");
         let flush = intro.replace("<ul>", "<ul style='padding-inline-start:0'>");
-        assert_eq!(estimate(&intro) - estimate(list), 22. + 24.);
-        assert_eq!(estimate(&intro) - estimate(&flush), 22.);
+        assert_eq!(estimate(&intro) - estimate(list), 24. + 11.25);
+        assert_eq!(estimate(&intro) - estimate(&flush), 24.);
         assert_eq!(estimate(&hidden), estimate(list));
         // The reset sets both the list's top margin and the body's spacing.
         assert_eq!(
             estimate(&intro) - estimate(&reset),
-            24. + layout::READER_BOTTOM_PAD
+            11.25 + layout::READER_BOTTOM_PAD
         );
     }
 

@@ -14,9 +14,6 @@ mod theme;
 pub(crate) mod webview;
 
 pub use body::{BodyModel, MessageBody, prepare_stored, round_trip_body};
-pub use native::{
-    BLOCK_GAP, ImageGallery, ListMarkerFont, blocks_column, document_column, is_right_to_left,
-};
 pub(crate) use native::{
     BlockColumn, BlockColumns, HeaderField, HeaderPart, PreText, ReaderSelection, SelectionFind,
     SelectionMove, SelectionObject, SelectionOnScreen, SelectionScope, TextCtx, VisualKind,
@@ -25,6 +22,7 @@ pub(crate) use native::{
     selection_group, selection_release, without_selection_scope,
 };
 pub(crate) use native::{COPY_SLOT_PX, CopyColors, CopyTarget, copy_region};
+pub use native::{ImageGallery, ListMarkerFont, blocks_column, document_column, is_right_to_left};
 pub(crate) use native::{RemoteImageFrame, RemotePictures, remote_image_sources};
 pub use theme::{Palette, ThemeKind};
 

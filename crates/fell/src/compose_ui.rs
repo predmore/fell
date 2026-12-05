@@ -7335,14 +7335,10 @@ pub(crate) fn render_draft_doc(
     agent: bool,
     theme: &crate::theme::Theme,
 ) -> gpui::Div {
+    let links = if agent { Links::Host } else { Links::Label };
     let paint = Paint {
-        links: if agent { Links::Host } else { Links::Label },
-        text_px: theme.ui_px,
         mono_family: theme.mono_family.as_deref(),
-        preserve_quote_tabs: false,
-        list_gap: fell_render::READER_LIST_GAP,
-        list_line_height: None,
-        attachments: None,
+        ..Paint::compose(links, theme.ui_px)
     };
     render_doc(
         &safe_doc(doc),
@@ -7438,8 +7434,18 @@ fn text_safe(text: &str) -> String {
         .join("\n")
 }
 
-fn render_doc(doc: &StyledDoc, folder: &Path, paint: Paint<'_>, colors: Palette) -> gpui::Div {
-    render_blocks(div(), &doc.blocks, folder, paint, colors, None)
+fn render_doc(doc: &StyledDoc, folder: &Path, mut paint: Paint<'_>, colors: Palette) -> gpui::Div {
+    let pitch = px(fell_render::reader_line_height(paint.text_px));
+    paint.reading = true;
+    paint.line_height = pitch;
+    render_blocks(
+        div().text_size(px(paint.text_px)).line_height(pitch),
+        &doc.blocks,
+        folder,
+        paint,
+        colors,
+        None,
+    )
 }
 
 fn quote_scroll_fade(scroll: gpui::ScrollHandle, background: u32, top: bool) -> impl IntoElement {
@@ -7507,7 +7513,7 @@ fn render_structured_quote(
         false,
         &ImageGallery::default(),
         BlockColumns::from(column).with_links(false),
-        12.0,
+        fell_render::reader_paragraph_gap(paint.text_px),
         &markers,
     )
     .text_size(px(paint.text_px))
@@ -7532,7 +7538,14 @@ fn render_blocks(
             source.and_then(|source| source.block(block.source)),
         );
         if previous.is_some() && !joins_previous(previous, Some(&block.body)) {
-            painted = if matches!(block.body, BlockBody::Heading { .. }) {
+            painted = if paint.reading {
+                let gap = match (previous, &block.body) {
+                    (_, BlockBody::Heading { .. }) => paint.text_px,
+                    (Some(BlockBody::Heading { .. }), _) => paint.text_px * 0.35,
+                    _ => fell_render::reader_paragraph_gap(paint.text_px),
+                };
+                painted.mt(px(gap))
+            } else if matches!(block.body, BlockBody::Heading { .. }) {
                 painted.mt_4()
             } else {
                 painted.mt_2()
@@ -7568,9 +7581,8 @@ struct Paint<'a> {
     text_px: f32,
     mono_family: Option<&'a str>,
     preserve_quote_tabs: bool,
-    list_gap: f32,
-    /// The reader inherits its line height from the message card.
-    list_line_height: Option<gpui::Pixels>,
+    reading: bool,
+    line_height: gpui::Pixels,
     attachments: Option<&'a [AttachmentView]>,
 }
 
@@ -7581,8 +7593,8 @@ impl Paint<'_> {
             text_px,
             mono_family: None,
             preserve_quote_tabs: false,
-            list_gap: 0.,
-            list_line_height: Some(body_line_height(text_px)),
+            reading: false,
+            line_height: body_line_height(text_px),
             attachments: None,
         }
     }
@@ -7623,12 +7635,10 @@ fn render_block_with_source(
             let mut starts = source
                 .into_iter()
                 .flat_map(|source| source.paragraph_lines(break_rows));
-            let height = (!break_rows.is_empty())
-                .then_some(paint.list_line_height)
-                .flatten();
             let mut with_row = |row: gpui::Div| {
-                let row =
-                    row.when_some(height, |row, height| row.line_height(height).min_h(height));
+                let row = row.when(!break_rows.is_empty(), |row| {
+                    row.line_height(paint.line_height).min_h(paint.line_height)
+                });
                 match source {
                     Some(source) => source.clickable(row, starts.next()),
                     None => row,
@@ -7723,10 +7733,10 @@ fn styled_list(paint: Paint<'_>) -> gpui::Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(paint.list_gap))
-        .when_some(paint.list_line_height, |list, height| {
-            list.line_height(height)
+        .when(paint.reading, |list| {
+            list.gap(px(fell_render::reader_list_gap(paint.text_px)))
         })
+        .line_height(paint.line_height)
 }
 
 fn styled_list_item(
@@ -7851,7 +7861,7 @@ fn quoted_tabs_keep_empty_table_columns_in_the_composer() {
 }
 
 fn body_line_height(text_px: f32) -> gpui::Pixels {
-    px((text_px * 1.6).round())
+    px(fell_render::reader_line_height(text_px).round())
 }
 
 fn list_label(ordered: bool, start: u64, index: usize) -> String {

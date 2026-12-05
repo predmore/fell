@@ -323,9 +323,17 @@ fn plain_list_indent(level: u32, indent: u32, marker: &Marker<'_>) -> Indent {
     }
 }
 
-fn plain_item(line: &str) -> Option<Marker<'_>> {
+fn plain_item(line: &str, indent: u32) -> Option<Marker<'_>> {
     let marker = marker(line)?;
-    (!marker.content.is_empty() && marker.has_padding()).then_some(marker)
+    // Unindented mail often uses one space after each number. ListRun
+    // still leaves an isolated unindented marker in the prose.
+    let plain_decimal = indent == 0
+        && marker.gap == " "
+        && marker
+            .label
+            .ordinal
+            .is_some_and(|ordinal| ordinal.style == ListLabelStyle::Decimal);
+    (!marker.content.is_empty() && (marker.has_padding() || plain_decimal)).then_some(marker)
 }
 
 // Word's plain alternative can lose the leading indentation but keep the
@@ -359,7 +367,7 @@ pub fn plain_list_runs(body: &str) -> Vec<(Range<usize>, Vec<Block>)> {
     let mut lists: Vec<(Range<usize>, Vec<Block>)> = Vec::new();
     while let Some((start, line)) = lines.next() {
         let indent = plain_indent(line);
-        let Some(marker) = plain_item(line) else {
+        let Some(marker) = plain_item(line, indent) else {
             continue;
         };
         let first_indent = indent;
@@ -375,7 +383,7 @@ pub fn plain_list_runs(body: &str) -> Vec<(Range<usize>, Vec<Block>)> {
         let mut end = start + line.len();
         while let Some(&(at, line)) = lines.peek() {
             let indent = plain_indent(line);
-            if let Some(marker) = plain_item(line) {
+            if let Some(marker) = plain_item(line, indent) {
                 let level = if first_indent == 0 && indent == 0 {
                     word_bullet_level(marker.token).saturating_sub(first_level)
                 } else {
@@ -412,4 +420,29 @@ pub fn plain_list_runs(body: &str) -> Vec<(Range<usize>, Vec<Block>)> {
         }
     }
     lists
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_space_numbered_lines_need_a_consecutive_run() {
+        let body = "Agenda\n\n1. Bring the plans.\n2. Check the budget.\n\nThanks.";
+        let lists = plain_list_runs(body);
+        let [(range, blocks)] = lists.as_slice() else {
+            panic!("expected one list, got {lists:?}");
+        };
+        assert_eq!(
+            &body[range.clone()],
+            "1. Bring the plans.\n2. Check the budget.\n"
+        );
+        assert!(matches!(
+            blocks.as_slice(),
+            [Block::List { ordered: true, start: 1, items, .. }] if items.len() == 2
+        ));
+        assert!(plain_list_runs("1. One line.\n\n2. Another paragraph.").is_empty());
+        assert!(plain_list_runs("1. Radio.\n3. Shoes.").is_empty());
+        assert!(plain_list_runs("    1. An indented line.").is_empty());
+    }
 }
