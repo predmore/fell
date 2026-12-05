@@ -8393,6 +8393,15 @@ mod tests {
         assert_eq!(s.message_cursor, 1);
         assert_eq!(s.thread_folds.rows(&s.messages)[1], MessageRow::Collapsed);
         assert!(!s.messages[1].expanded, "Enter reveals headers first");
+        key(&mut s, 'k');
+        assert_eq!(s.message_cursor, 0);
+        assert!(
+            fold(&mut s, 'c').message_fold_changed,
+            "zc also refolds from the edge"
+        );
+        assert_eq!(s.thread_folds.rows(&s.messages)[1], MessageRow::Earlier(7));
+        key(&mut s, 'j');
+        assert!(s.on_key(KeyId::Enter, 10).message_fold_changed);
         assert!(key(&mut s, 'o').message_fold_changed);
         assert!(s.messages[1].expanded);
         assert!(fold(&mut s, 'a').message_fold_changed);

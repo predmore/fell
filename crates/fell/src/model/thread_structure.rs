@@ -51,18 +51,20 @@ impl ThreadFolds {
     }
 
     pub fn refold(&mut self, messages: &[ConvMessage], index: usize) -> bool {
-        if !self.revealed.contains(&messages[index].id) {
-            return false;
-        }
         let start = messages[..index]
             .iter()
             .rposition(|message| message.expanded)
             .map_or(0, |previous| previous + 1);
         let end = index + messages[index..].iter().take_while(|m| !m.expanded).count();
-        if end - start <= 4 {
+        let run = &messages[start..end];
+        if run.len() <= 4
+            || !run
+                .iter()
+                .any(|message| self.revealed.contains(&message.id))
+        {
             return false;
         }
-        for message in &messages[start..end] {
+        for message in run {
             self.revealed.remove(&message.id);
         }
         true
