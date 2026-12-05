@@ -1,6 +1,6 @@
 # Reader typography and spacing
 
-The before screenshots run the reader-layout branch at `8b9614a5`. The after screenshots run the reading-rhythm change on the same base. The demo uses Tokyo Night unless the row names Catppuccin Latte. At 15 px UI type, the Alder Reach screenshot shows a 24 px line pitch and about 35 px from the last line of a paragraph to the first line of the next.
+The before screenshots run the reader-layout branch at `8b9614a5`. The after screenshots run the reading-rhythm change on the same base. The demo uses Tokyo Night unless the row names Catppuccin Latte. At 15 px UI type, the Alder Reach screenshot shows a 24 px line pitch and about 39 px from the last line of a paragraph to the first line of the next.
 
 Search for the fixture by subject and use `Alt-l` to focus the conversation. Use `Ctrl-d` for the scrolled letter and update. The offsite shot shows Priya's latest reply and its two attachments. The composer shots show Tessa's long reply to Ivo in the editor, with the original quoted, and in the styled preview.
 
@@ -16,5 +16,6 @@ Search for the fixture by subject and use `Alt-l` to focus the conversation. Use
 - Composer, long reply. [Before](before/1440-composer-long-reply.png) · [After](after/1440-composer-long-reply.png).
 - Composer, quoted original. [Before](before/1440-composer-quoted-original.png) · [After](after/1440-composer-quoted-original.png).
 - Composer, styled preview. [Before](before/1440-composer-styled-preview.png) · [After](after/1440-composer-styled-preview.png).
-- Visual selection with `v`, two forward paragraph motions, a backward paragraph motion, yank, and `Ctrl-d`. [Recording](after/1440-paragraph-motions.mp4), [frame strip](after/1440-paragraph-motion-frames.png).
+- Visual selection with `v`, two forward paragraph motions, a backward paragraph motion and yank. [Recording](after/1440-paragraph-motions.mp4), [frame strip](after/1440-paragraph-motion-frames.png).
 - [Screenshot hashes](SHA256SUMS).
+- [Earlier 0.75 em comparison](https://github.com/predmore/fell/tree/a5b0662f3979ff540c45f87d0c11be4bf476a9b3/ux-pass2/reading-rhythm).
