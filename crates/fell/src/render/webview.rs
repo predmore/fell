@@ -459,11 +459,9 @@ fn wait_for_images(
                     tile.style.setProperty('--fell-tile-ratio', width[1] + ' / ' + height[1]);
                 }
                 const box = tile.getBoundingClientRect();
-                const alt = tile.getAttribute('data-fell-image-alt');
-                // The two label lines start at 2px and each occupy 1.1em.
-                const labelHeight = alt ? 2 + 2.2 * parseFloat(getComputedStyle(tile).fontSize) : 0;
+                // Keep the single 16px caption out of boxes too small to show it.
                 tile.toggleAttribute('data-fell-tiny-image',
-                    box.width < 48 || box.height < Math.max(36, labelHeight));
+                    box.width < 48 || box.height < 16);
             }
             if (images.length > 0) {
                 const canvas = document.createElement('canvas');
@@ -3269,11 +3267,52 @@ mod tests {
                     assert_eq!(&image[2..], &[300., 200.]);
                 }
                 assert_eq!(blocked.links[1].rects, loaded.links[1].rects);
+                let [x, y, width, height] = blocked.links[0].rects[0];
+                let bytes = blocked.image.as_bytes(0).unwrap();
+                let alpha = |dx: f32, dy: f32| {
+                    let index = (y + dy) as usize * blocked.width as usize + (x + dx) as usize;
+                    bytes[index * 4 + 3]
+                };
+                assert!(alpha(width / 2., 0.) > 0, "the top edge is outlined");
+                assert_eq!(alpha(width / 2., height / 4.), 0, "the paper shows through");
+                assert!(
+                    (-12..=12).any(|dy| {
+                        (width as usize / 3..2 * width as usize / 3)
+                            .any(|dx| alpha(dx as f32, height / 2. + dy as f32) > 0)
+                    }),
+                    "the caption is centered"
+                );
                 assert!(contains_display_color(&loaded, [0x25, 0x79, 0x9d]));
                 let estimate = mail
                     .estimated_height_with_style(432., Some(&style))
                     .unwrap();
                 assert!(estimate >= blocked.display_height(432.));
+
+                let dark_paper = fell_render::WebMail::prepare(concat!(
+                    "<div style='background:#181818;color:white'>",
+                    "<a href='https://harbor.test/map' style='color:inherit'>",
+                    "<img src='https://harbor.test/pier.png' width='200' height='80' alt='Map'>",
+                    "</a></div>",
+                ));
+                let dark_paper = colorless_snapshot(dark_paper.page("light", |_| None), 432);
+                let [x, y, width, height] = dark_paper.links[0].rects[0];
+                let bytes = dark_paper.image.as_bytes(0).unwrap();
+                let brightness = |dx: f32, dy: f32| {
+                    let index = (y + dy) as usize * dark_paper.width as usize + (x + dx) as usize;
+                    bytes[index * 4]
+                };
+                assert!(
+                    brightness(width / 2., 0.) > 40,
+                    "the outline follows the paper ink"
+                );
+                assert_eq!(brightness(width / 2., height / 4.), 0x18);
+                assert!(
+                    (-12..=12).any(|dy| {
+                        (width as usize / 3..2 * width as usize / 3)
+                            .any(|dx| brightness(dx as f32, height / 2. + dy as f32) > 128)
+                    }),
+                    "the caption remains readable on dark author paper"
+                );
             },
         );
     }

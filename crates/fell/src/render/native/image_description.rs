@@ -11,7 +11,7 @@ use crate::view::reader_links::{self, Placement};
 
 #[cfg(test)]
 thread_local! {
-    static DESCRIPTION_PAINTED: Cell<bool> = const { Cell::new(false) };
+    static DESCRIPTION_BOUNDS: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
 }
 
 struct Description {
@@ -48,9 +48,12 @@ impl Render for Description {
             );
         #[cfg(test)]
         let tooltip = tooltip.child(
-            gpui::canvas(|_, _, _| (), |_, (), _, _| DESCRIPTION_PAINTED.set(true))
-                .absolute()
-                .inset_0(),
+            gpui::canvas(
+                |_, _, _| (),
+                |bounds, (), _, _| DESCRIPTION_BOUNDS.set(Some(bounds)),
+            )
+            .absolute()
+            .inset_0(),
         );
         tooltip
     }
@@ -141,9 +144,15 @@ pub(super) fn with_description(
                         hover_id = hover_id.wrapping_add(1);
                         hover_anchor.set((Some(visible), hover_id));
                     }
+                    let (caption_top, caption_bottom) = if caption_height > px(0.) {
+                        let half_line = caption_height.min(bounds.size.height) / 2.;
+                        (bounds.center().y - half_line, bounds.center().y + half_line)
+                    } else {
+                        (bounds.top(), bounds.bottom())
+                    };
                     placement
                         .line
-                        .set((visible.top().into(), visible.bottom().into()));
+                        .set((caption_top.into(), caption_bottom.into()));
                     reader_links::register(window, cx, handle, placement);
                     let handle = handle.clone();
                     let scroll = scroll.clone();
@@ -170,7 +179,10 @@ pub(super) fn with_description(
                         let view = tooltip(false, cx);
                         window.set_tooltip(AnyTooltip {
                             view,
-                            mouse_position: point(visible.left(), visible.bottom() + px(5.)),
+                            mouse_position: point(
+                                (bounds.left() + caption_padding).max(visible.left()),
+                                caption_bottom.clamp(visible.top(), visible.bottom()) + px(4.),
+                            ),
                             check_visible_and_update: Rc::new(move |_, window, _| {
                                 focus.is_focused(window) && state.upgrade().is_some()
                             }),
@@ -235,28 +247,43 @@ mod tests {
 
     #[test]
     fn tab_stops_only_on_the_placeholder_with_a_clipped_caption() {
+        const CLIPPED_ALT: &str = "Clipped caption";
+
         struct Preview {
             after: FocusHandle,
+            clipped_layout: Option<gpui::TextLayout>,
         }
 
         impl Render for Preview {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let placeholder = |alt: &str, width: f32| {
                     let label = SharedString::from(format!("Image blocked · {alt}"));
-                    with_description(
-                        div().w(px(width)).h(px(40.)).child(label.clone()),
+                    let text = gpui::StyledText::new(label.clone());
+                    let text_layout = text.layout().clone();
+                    let tile = with_description(
+                        div().w(px(width)).h(px(40.)).relative().child(
+                            super::super::image_caption_overlay(
+                                div().truncate().text_sm().child(text),
+                                true,
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
                         alt,
                         &label,
                         (px(0.), px(20.)),
                         crate::render::ThemeKind::Light.palette(),
                         |_, _| None,
-                    )
+                    );
+                    (tile, text_layout)
                 };
+                let (clipped, layout) = placeholder(CLIPPED_ALT, 42.);
+                self.clipped_layout = Some(layout);
                 div()
                     .flex()
                     .flex_col()
-                    .child(placeholder("Full caption", 400.))
-                    .child(placeholder("Clipped caption", 42.))
+                    .child(placeholder("Full caption", 400.).0)
+                    .child(clipped)
                     .child(div().id("after-description").track_focus(&self.after))
             }
         }
@@ -264,6 +291,7 @@ mod tests {
         let mut app = gpui::TestAppContext::single();
         let preview = app.add_window(|_, cx| Preview {
             after: cx.focus_handle().tab_stop(true),
+            clipped_layout: None,
         });
         let after = preview
             .update(&mut app, |preview, _, _| preview.after.clone())
@@ -274,9 +302,25 @@ mod tests {
             window.focus_next();
             let description = window.focused(cx).unwrap();
             assert!(description != after);
+            window.draw(cx).clear();
+            // The second tile starts at 40px. Its caption ends at 70px,
+            // with a 4px gutter and GPUI's 1px tooltip offset.
+            assert_eq!(DESCRIPTION_BOUNDS.take().unwrap().top(), px(75.));
             window.focus_next();
             assert!(after.is_focused(window));
         });
+        preview
+            .update(&mut app, |preview, _, _| {
+                let clipped = preview
+                    .clipped_layout
+                    .as_ref()
+                    .unwrap()
+                    .line_layout_for_index(0)
+                    .unwrap();
+                assert!(clipped.len() < "Image blocked · Clipped caption".len());
+                assert!(clipped.width() <= px(42.));
+            })
+            .unwrap();
     }
 
     #[test]
@@ -363,7 +407,7 @@ mod tests {
             });
             let description = window.update(|window, cx| window.focused(cx).unwrap());
             assert!(description != root, "{change}");
-            assert!(DESCRIPTION_PAINTED.replace(false), "{change}");
+            assert!(DESCRIPTION_BOUNDS.take().is_some(), "{change}");
 
             match change {
                 "scroll" => scroll.set_offset(point(px(0.), px(-80.))),
@@ -386,7 +430,7 @@ mod tests {
                 window.update(|window, _| root.is_focused(window)),
                 "{change}"
             );
-            assert!(!DESCRIPTION_PAINTED.get(), "{change}");
+            assert!(DESCRIPTION_BOUNDS.get().is_none(), "{change}");
             let offset = scroll.offset().y;
             window.simulate_keystrokes("j");
             assert_eq!(scroll.offset().y, offset - px(20.), "{change}");
