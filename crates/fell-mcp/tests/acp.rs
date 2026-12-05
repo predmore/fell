@@ -5,14 +5,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::pin::pin;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
 use async_io::{Timer, block_on};
 use fell_agent::{
-    AcpHost, AgentHost, HarnessId, HostEvent, HostEvents, LaunchSpec, MailCitation, McpSource,
-    McpTool, Prompt, SessionSpec, ToolCallInfo, ToolKind, ToolStatus, TurnEndReason,
-    offered_mail_citations,
+    AcpHost, AgentHost, HarnessId, HostEvent, HostEvents, LaunchSpec, MailCitation, Prompt,
+    SessionSpec, ToolCallInfo, ToolStatus, TurnEndReason, offered_mail_citations,
 };
 use fell_core::ai_policy::{AiFeature, AiFeatureSettings};
 use fell_core::message::Address;
@@ -234,6 +233,14 @@ fn next(host: &AcpHost, events: &mut HostEvents) -> HostEvent {
 }
 
 fn prompt(host: &mut AcpHost, events: &mut HostEvents, text: &str) -> Value {
+    drive_turn(host, events, text).0
+}
+
+fn drive_turn(
+    host: &mut AcpHost,
+    events: &mut HostEvents,
+    text: &str,
+) -> (Value, Option<ToolCallInfo>) {
     let turn = host
         .prompt(Prompt {
             text: text.into(),
@@ -241,7 +248,21 @@ fn prompt(host: &mut AcpHost, events: &mut HostEvents, text: &str) -> Value {
         })
         .unwrap();
     assert!(matches!(next(host, events), HostEvent::TurnStarted { turn: id } if id == turn));
-    let event = next(host, events);
+    let mut event = next(host, events);
+    let tool = if let HostEvent::ToolCall(mut call) = event {
+        let HostEvent::ToolCallUpdate(update) = next(host, events) else {
+            panic!("expected the completed read result");
+        };
+        assert_eq!(call.id, update.id);
+        assert_eq!(update.status, Some(ToolStatus::Completed));
+        call.status = update.status.unwrap();
+        call.raw_output = update.raw_output;
+        call.truncated.raw_output = update.truncated.raw_output;
+        event = next(host, events);
+        Some(call)
+    } else {
+        None
+    };
     let HostEvent::MessageChunk { turn: id, text } = event else {
         panic!(
             "expected the harness report, got {event:?}\n{}",
@@ -252,7 +273,7 @@ fn prompt(host: &mut AcpHost, events: &mut HostEvents, text: &str) -> Value {
     assert!(
         matches!(next(host, events), HostEvent::TurnEnded { turn: id, reason: TurnEndReason::EndTurn } if id == turn)
     );
-    serde_json::from_str(&text).unwrap()
+    (serde_json::from_str(&text).unwrap(), tool)
 }
 
 fn has_tool(list: &Value, name: &str) -> bool {
@@ -266,7 +287,7 @@ fn check_mail_boundaries(
     host: &mut AcpHost,
     events: &mut HostEvents,
 ) {
-    let report = prompt(host, events, "boundaries");
+    let (report, read_tool) = drive_turn(host, events, "boundaries");
     let hit = &report["search"]["hits"][0];
     assert_eq!(report["search"]["hits"].as_array().unwrap().len(), 1);
     assert_eq!(hit["message_id"], SOURCE_ID);
@@ -282,7 +303,11 @@ fn check_mail_boundaries(
     assert!(body.contains(PLANTED_ID));
     assert_ne!(read["messages"][0]["message_id"], PLANTED_ID);
     assert_eq!(
-        offered("read_thread", read),
+        offered_mail_citations(
+            &HarnessId::ClaudeCode,
+            host.fell_server(),
+            &read_tool.expect("read tool reported through ACP"),
+        ),
         [
             MailCitation::Thread(fixture.source.as_str().into()),
             MailCitation::Message(SOURCE_ID.into()),
@@ -319,6 +344,8 @@ fn check_mail_boundaries(
 }
 
 fn assert_summary(report: &Value, fixture: &Fixture, allowed: bool) {
+    assert_eq!(report["tools"], json!(["get_thread_context"]));
+    assert_eq!(report["read_thread"]["error"]["code"], -32602);
     assert_eq!(report["outside"]["isError"], true);
     assert_eq!(
         report["outside"]["content"][0]["text"],
@@ -348,28 +375,6 @@ fn assert_summary(report: &Value, fixture: &Fixture, allowed: bool) {
         let text = report["context"].to_string();
         assert!(!text.contains("sourcemarker") && !text.contains(PLANTED_ID));
     }
-}
-
-fn offered(tool: &str, body: &Value) -> Vec<MailCitation> {
-    offered_mail_citations(
-        &HarnessId::ClaudeCode,
-        "fell_0123456789abcdef",
-        &ToolCallInfo {
-            id: "boundary".into(),
-            title: tool.into(),
-            kind: ToolKind::Read,
-            status: ToolStatus::Completed,
-            raw_input: None,
-            raw_output: Some(body.clone()),
-            content: String::new(),
-            truncated: Default::default(),
-            mcp_tool: Some(McpTool {
-                server: "fell_0123456789abcdef".into(),
-                tool: tool.into(),
-                source: McpSource::Name,
-            }),
-        },
-    )
 }
 
 fn fake_harness() {
@@ -453,6 +458,7 @@ fn fake_harness() {
     );
     reply(&mut output, &new, json!({"sessionId": "scripted"}));
 
+    let mut scoped = None;
     while let Some(request) = read(&mut input) {
         assert_eq!(request["method"], "session/prompt");
         // The first prompt leads with Fell's rules; the action is the
@@ -510,6 +516,29 @@ fn fake_harness() {
                     "tools/call",
                     json!({"name": "read_thread", "arguments": {"thread_id": thread_id}}),
                 ));
+                for update in [
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "fixture-read",
+                        "title": "Read thread",
+                        "name": format!("mcp__{name}__read_thread"),
+                        "kind": "read",
+                        "status": "in_progress",
+                    }),
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "fixture-read",
+                        "status": "completed",
+                        "rawOutput": thread,
+                    }),
+                ] {
+                    write(
+                        &mut output,
+                        json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                            "sessionId": "scripted", "update": update,
+                        }}),
+                    );
+                }
                 let mut denied = serde_json::Map::new();
                 for name in ["send", "forward"] {
                     denied.insert(
@@ -530,7 +559,9 @@ fn fake_harness() {
                 let outside = parts.next().unwrap();
                 let hash = parts.next().unwrap();
                 assert!(parts.next().is_none(), "{other}");
-                scoped_summary(&runtime, thread, outside, hash)
+                let server =
+                    scoped.get_or_insert_with(|| start_scoped_summary(&runtime, thread, hash));
+                scoped_summary(server, thread, outside)
             }
             other => panic!("unexpected action {other}"),
         };
@@ -542,6 +573,13 @@ fn fake_harness() {
     }
     drop(mcp_in);
     assert!(child.0.wait().unwrap().success());
+    if let Some(ScopedMcp {
+        mut child, input, ..
+    }) = scoped
+    {
+        drop(input);
+        assert!(child.0.wait().unwrap().success());
+    }
 }
 
 struct McpChild(Child);
@@ -579,7 +617,13 @@ fn exchange_frame(
     frame
 }
 
-fn scoped_summary(runtime: &Path, thread: &str, outside: &str, hash: &str) -> Value {
+struct ScopedMcp {
+    child: McpChild,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+fn start_scoped_summary(runtime: &Path, thread: &str, hash: &str) -> ScopedMcp {
     let store = runtime.parent().unwrap().join("mail fixture.db");
     let mut child = McpChild(
         Command::new(MCP)
@@ -622,21 +666,45 @@ fn scoped_summary(runtime: &Path, thread: &str, outside: &str, hash: &str) -> Va
         &mut input,
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
     );
+    ScopedMcp {
+        child,
+        input,
+        output,
+    }
+}
+
+fn scoped_summary(server: &mut ScopedMcp, thread: &str, outside: &str) -> Value {
+    let tools = exchange(
+        &mut server.input,
+        &mut server.output,
+        "tools/list",
+        json!({}),
+    );
+    let tools: Vec<_> = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| &tool["name"])
+        .collect();
     let context = exchange(
-        &mut input,
-        &mut output,
+        &mut server.input,
+        &mut server.output,
         "tools/call",
         json!({"name": "get_thread_context", "arguments": {"thread_id": thread}}),
     );
-    let outside = exchange(
-        &mut input,
-        &mut output,
+    let other_context = exchange(
+        &mut server.input,
+        &mut server.output,
         "tools/call",
         json!({"name": "get_thread_context", "arguments": {"thread_id": outside}}),
     );
-    drop(input);
-    assert!(child.0.wait().unwrap().success());
-    json!({"context": context, "outside": outside})
+    let read_thread = exchange_frame(
+        &mut server.input,
+        &mut server.output,
+        "tools/call",
+        json!({"name": "read_thread", "arguments": {"thread_id": outside}}),
+    );
+    json!({"tools": tools, "context": context, "outside": other_context, "read_thread": read_thread})
 }
 
 fn tool_result(value: Value) -> Value {
