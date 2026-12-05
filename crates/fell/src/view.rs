@@ -11014,7 +11014,7 @@ fn render_thread_row(
                     (frame, background),
                     ink_focus,
                     layout.text_width,
-                    search.as_ref().and_then(|hit| hit.text),
+                    search.as_ref().and_then(|hit| hit.text.as_ref()),
                     window,
                 )),
         )
@@ -11262,7 +11262,11 @@ fn thread_line_one(
             row.child(
                 div()
                     .flex_none()
-                    .text_color(rgb(motion::mix(theme.dimmed, theme.on_selection_dim, ink_focus)))
+                    .text_color(rgb(motion::mix(
+                        theme.dimmed,
+                        theme.on_selection_dim,
+                        ink_focus,
+                    )))
                     .text_size(px(size))
                     .whitespace_nowrap()
                     .child(context.text),
@@ -11617,7 +11621,7 @@ fn thread_line_two(
     (frame, background): (RowFrame, u32),
     ink_focus: f32,
     text_width: f32,
-    matched: Option<search::RowMatchText<'_>>,
+    matched: Option<&search::RowMatchText<'_>>,
     window: &Window,
 ) -> gpui::Div {
     let snippet_color = motion::mix(theme.dimmed, theme.on_selection_dim, ink_focus);
@@ -11628,7 +11632,7 @@ fn thread_line_two(
     );
     // Cap long subjects to keep room for the preview in a narrow split.
     let max_subject = row_widths::SUBJECT_MAX.min((text_width * 0.5).floor());
-    let (box_w, room) = if matches!(matched, Some(search::RowMatchText::Subject(_))) {
+    let (box_w, room) = if matches!(matched, Some(search::RowMatchText::Subject { .. })) {
         // Leave room to shape the indexed highlight runs at their actual width.
         (max_subject, max_subject)
     } else {
@@ -11640,7 +11644,7 @@ fn thread_line_two(
     // Shape at the new weight once and reveal it through the moving box.
     let style = window.text_style();
     let subject_match = match matched {
-        Some(matched @ search::RowMatchText::Subject(_)) => search::highlighted_row_text(
+        Some(matched @ search::RowMatchText::Subject { .. }) => search::highlighted_row_text(
             window,
             &style,
             matched,
@@ -23728,6 +23732,7 @@ mod tests {
                         inbox.session.on_key(KeyId::Char('/'), 10);
                         inbox.session.type_search("newsletter");
                         let mut reply = SearchReply {
+                            preloaded_previews: Vec::new(),
                             rows: vec![row.clone()],
                             hits: [(
                                 row.id.clone(),
@@ -23933,6 +23938,7 @@ mod tests {
                         inbox.session.type_search("cold conversation");
                         let generation = inbox.session.search_generation;
                         let mut results = SearchReply {
+                            preloaded_previews: Vec::new(),
                             rows: vec![row],
                             hits: [(
                                 THREAD.into(),
@@ -24448,6 +24454,7 @@ mod tests {
         with_pending_inbox(|inbox, cx| {
             let row = inbox.session.threads[0].clone();
             let reply = || SearchReply {
+                preloaded_previews: Vec::new(),
                 rows: vec![row.clone()],
                 hits: [(
                     row.id.clone(),
@@ -24534,6 +24541,7 @@ mod tests {
             inbox.show_search_reply(
                 inbox.session.search_generation,
                 crate::model::search::SearchReply {
+                    preloaded_previews: Vec::new(),
                     rows: Vec::new(),
                     hits: Default::default(),
                     correction: None,
@@ -24563,6 +24571,7 @@ mod tests {
                 inbox.session.type_search("Harbor");
                 let generation = inbox.session.search_generation;
                 let mut reply = SearchReply {
+                    preloaded_previews: Vec::new(),
                     rows: vec![row.clone()],
                     hits: [(
                         row.id.clone(),
@@ -24617,6 +24626,7 @@ mod tests {
             let row = inbox.session.threads[0].clone();
             let message = MessageId(inbox.session.messages[0].id.clone());
             let reply = || SearchReply {
+                preloaded_previews: Vec::new(),
                 rows: vec![row.clone()],
                 hits: [(
                     row.id.clone(),

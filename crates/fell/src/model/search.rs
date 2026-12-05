@@ -61,6 +61,8 @@ pub struct Hit {
 }
 
 pub struct SearchReply {
+    /// Messages whose row and match previews were already read with the results.
+    pub preloaded_previews: Vec<MessageId>,
     pub rows: Vec<ThreadRow>,
     pub hits: HashMap<String, Hit>,
     pub correction: Option<String>,
@@ -145,6 +147,7 @@ impl SearchReply {
             Err(_) => error = Some("Could not search this mailbox".into()),
         }
         Self {
+            preloaded_previews: Vec::new(),
             rows,
             hits,
             correction,
