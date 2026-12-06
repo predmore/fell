@@ -2758,11 +2758,15 @@ mod tests {
             ]
         );
 
+        // Image link rectangles follow the positioned boxes to their edges.
+        // Text link rectangles leave the font's line-height leading outside.
         let tall = fell_render::WebMail::prepare(concat!(
             "<div style='height:20000px'>First line</div>",
             "<h2 style='position:absolute;top:8160px;left:210px;margin:0'>Continue here</h2>",
-            "<a href='https://example.test/fixed' style='position:fixed;bottom:28px'>Fixed link</a>",
-            "<a href='https://example.test/vh' style='position:absolute;top:50vh'>Viewport link</a>",
+            "<a href='https://example.test/fixed' style='position:fixed;bottom:28px'>",
+            "<img src='cid:fixed' alt='Fixed link' style='display:block;width:72px;height:18px'></a>",
+            "<a href='https://example.test/vh' style='position:absolute;top:50vh'>",
+            "<img src='cid:vh' alt='Viewport link' style='display:block;width:72px;height:18px'></a>",
             "<a href='https://example.test/below'>Below the capture</a>",
         ));
         let picture = colorless_snapshot(tall.page("light", |_| None), 440);
@@ -2770,13 +2774,17 @@ mod tests {
         assert_eq!(picture.resume_heading.as_deref(), Some("Continue here"));
         assert_eq!(picture.links.len(), 2);
         let height = picture.display_height(440.);
+        assert_eq!(height, SNAPSHOT_HEIGHT_LIMIT as f32);
         let fixed = css_rect(&picture, picture.links[0].rects[0]);
         assert!(
             (fixed[1] + fixed[3] - (height - 28.)).abs() <= 2.,
-            "{fixed:?}"
+            "{fixed:?} in {height}px capture"
         );
         let vh = css_rect(&picture, picture.links[1].rects[0]);
-        assert!((vh[1] - height * 0.5).abs() <= 2., "{vh:?}");
+        assert!(
+            (vh[1] - height * 0.5).abs() <= 2.,
+            "{vh:?} in {height}px capture"
+        );
         assert_eq!(
             fell_render::StyledDocument::blocks_text(&picture.fallback_links),
             "Below the capture"
