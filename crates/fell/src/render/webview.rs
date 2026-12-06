@@ -1470,6 +1470,7 @@ mod tests {
                 check_gmail_reply();
                 check_thunderbird_paragraphs();
                 check_colorless_reader_rhythm();
+                check_default_web_line_height();
                 check_authored_paragraph_end_height();
                 check_standalone_image_rhythm();
                 check_gmail_list_rhythm();
@@ -3155,6 +3156,40 @@ mod tests {
                 assert_eq!(native, web, "{width}px");
             }
         }
+        let nested = concat!(
+            "<div>Meet at the pier.</div><ul>",
+            "<li><a href='https://harbor.test/gate'>Check the gate</a>",
+            "<ol><li><a href='https://harbor.test/key'>Bring the key</a></li>",
+            "<li>Unlock the gate</li><li>Leave it open</li></ol></li>",
+            "<li>Bring a lantern</li></ul>",
+            "<div class='gmail_quote'><div>On Monday, Jo wrote:</div>",
+            "<blockquote><p>Could you share the pier map?</p></blockquote></div>",
+        );
+        let nested_paragraph = nested
+            .replacen("<li><a", "<li><p><a", 1)
+            .replace("Check the gate</a><ol>", "Check the gate</a></p><ol>");
+        for source in [nested, &nested_paragraph] {
+            let body = prepare(source);
+            assert!(body.web.mapped_history());
+            let shot = colorless_snapshot(
+                body.web.page_with_style("light", Some(&style), |_| None),
+                600,
+            );
+            let [item, subitem] = shot.links.as_ref() else {
+                panic!("expected links from the parent item and its nested list");
+            };
+            let [item_x, item_y, ..] = css_rect(&shot, item.rects[0]);
+            let [subitem_x, subitem_y, ..] = css_rect(&shot, subitem.rects[0]);
+            let item_to_sublist = line_height + fell_render::reader_list_gap(style.size);
+            assert!(subitem_x > item_x);
+            assert!((subitem_y - item_y - item_to_sublist).abs() <= 0.5);
+            let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, 600.);
+            assert_eq!(native, web);
+            assert_eq!(
+                body.web.estimated_height_with_style(600., Some(&style)),
+                Some(native.0)
+            );
+        }
         let big = fell_render::WebTextStyle { size: 22., ..style };
         let numbered = numbered.replace(
             "Bring a spare lantern and the paper tide chart.",
@@ -3199,6 +3234,28 @@ mod tests {
             assert!(pixels.iter().filter(|alpha| **alpha > 0).count() > 100);
             assert!(pixels == marker(&reference, link), "marker {}.", 99 + link);
         }
+    }
+
+    fn check_default_web_line_height() {
+        let style = fell_render::WebTextStyle {
+            family: None,
+            size: 15.,
+            foreground: 0x4c4f69,
+            link: 0x1758ad,
+            border: 0x414868,
+            inset: true,
+        };
+        let mut html = "<div>Keep walking along the pier.</div>".repeat(31);
+        html.push_str("<div><a href='https://harbor.test/end'>End of the pier</a></div>");
+        let mail = fell_render::WebMail::prepare(&html);
+        let default = estimate_covers_snapshot("default reader line height", &mail, 430);
+        let themed = colorless_snapshot(mail.page_with_style("light", Some(&style), |_| None), 430);
+        assert_eq!(default.height, themed.height);
+        assert_eq!(default.links[0].rects, themed.links[0].rects);
+        assert_eq!(
+            Some(mail.estimated_height(430.)),
+            mail.estimated_height_with_style(430., Some(&style)),
+        );
     }
 
     fn check_authored_paragraph_end_height() {

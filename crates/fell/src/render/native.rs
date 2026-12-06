@@ -1116,6 +1116,7 @@ fn render_child_blocks(
     layout: BlockColumn<'_>,
     probes: Option<&NativeElementProbes<'_>>,
     paragraph_gap: f32,
+    nested_list_gap: Option<f32>,
 ) -> impl Iterator<Item = AnyElement> {
     let body_size = context.markers.size().into();
     blocks.iter().enumerate().map(move |(index, block)| {
@@ -1129,7 +1130,11 @@ fn render_child_blocks(
         let layout = later(layout, index, lead);
         let child = render_block_at(block, context, layout, probes.map(|probes| (probes, index)));
         if index > 0 {
-            let gap = gap_between(&blocks[index - 1], block, body_size, paragraph_gap);
+            let gap = nested_list_gap
+                .filter(|_| matches!(block, Block::List { .. }))
+                .unwrap_or_else(|| {
+                    gap_between(&blocks[index - 1], block, body_size, paragraph_gap)
+                });
             if gap != paragraph_gap {
                 return div()
                     .mt(px(gap - paragraph_gap))
@@ -1194,7 +1199,9 @@ fn render_block(
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .children(render_child_blocks(blocks, context, layout, probes, 12.))
+                .children(render_child_blocks(
+                    blocks, context, layout, probes, 12., None,
+                ))
                 .into_any_element()
         }
         Block::ReplyHeader { blocks } => div()
@@ -1207,6 +1214,7 @@ fn render_block(
                 layout,
                 probes,
                 paragraph_gap,
+                None,
             ))
             .into_any_element(),
         Block::Quote { blocks } => {
@@ -1223,6 +1231,7 @@ fn render_block(
                     layout,
                     probes,
                     paragraph_gap,
+                    None,
                 ))
                 .into_any_element()
         }
@@ -1382,7 +1391,8 @@ fn list_item(
     layout: BlockColumn,
     probes: Option<&NativeElementProbes<'_>>,
 ) -> AnyElement {
-    let paragraph_gap = fell_render::reader_paragraph_gap(context.markers.size().into());
+    let body_size = context.markers.size().into();
+    let paragraph_gap = fell_render::reader_paragraph_gap(body_size);
     let nested = BlockColumn {
         list_depth: layout.list_depth + 1,
         select: TextCtx {
@@ -1426,6 +1436,7 @@ fn list_item(
                     nested,
                     probes,
                     paragraph_gap,
+                    Some(fell_render::reader_list_gap(body_size)),
                 )),
         )
         .into_any_element()
@@ -1708,7 +1719,9 @@ fn table_cell_content(
         .flex()
         .flex_col()
         .gap_2()
-        .children(render_child_blocks(blocks, context, column, probes, 8.))
+        .children(render_child_blocks(
+            blocks, context, column, probes, 8., None,
+        ))
         .into_any_element()
 }
 

@@ -423,10 +423,8 @@ impl WebMail {
                     .unwrap();
                 body_css.push_str(", ");
             }
-            let (size, line_height) = text.map_or_else(
-                || (layout::BODY_FONT_SIZE, layout::BODY_LINE_HEIGHT.to_string()),
-                |style| (style.size, format!("{}px", reader_line_height(style.size))),
-            );
+            let size = text.map_or(layout::BODY_FONT_SIZE, |style| style.size);
+            let line_height = format!("{}px", reader_line_height(size));
             write!(
                 body_css,
                 "system-ui, sans-serif; font-size: {size}px; line-height: {line_height};",
@@ -473,7 +471,8 @@ impl WebMail {
                          line-height: {line_height};
                      }}
                      li + li {{ margin-top: {list_gap}px; }}
-                     li > :is(ul, ol) {{ margin-block: 8px 0; }}
+                     li > :is(ul, ol) {{ margin-block: {list_gap}px 0; }}
+                     :where(li > p:has(+ :is(ul, ol))) {{ margin-block-end: 0; }}
                      [data-fell-reader-extra-break] {{ display: none; }}
                      [data-fell-reader-spacer] {{ height: {paragraph_gap}px; margin: 0; overflow: hidden; }}
                      [data-fell-reader-spacer=\"hidden\"] {{ display: none; }}
@@ -2600,6 +2599,11 @@ mod tests {
             inset: true,
         };
         let page = plain.page_with_style("dark", Some(&style), |_| None);
+        assert!(
+            plain
+                .page("dark", |_| None)
+                .contains("font-size: 15px; line-height: 24px;")
+        );
         assert_eq!(plain.appearance("dark", 0x24283b), ("dark", 0x24283b));
         assert!(page.contains(r#"font-family: "Inter", system-ui, sans-serif"#));
         assert!(page.contains("font-size: 15px; line-height: 24px; color: #a9b1d6"));
@@ -2623,7 +2627,11 @@ mod tests {
                 .page_with_style("dark", Some(&flush), |_| None)
                 .contains("padding: 12px 14px")
         );
-        assert_eq!(plain.estimated_height(440.) - estimated(&flush), 13.);
+        assert_eq!(plain.estimated_height(440.), estimated(&style));
+        assert_eq!(
+            plain.estimated_height(440.) - estimated(&flush),
+            2. * layout::BODY_PAD_Y - layout::READER_BOTTOM_PAD,
+        );
         assert!(page.contains("padding: 12px 14px"));
         for html in [
             "<body style='padding-top:6px'><div>Booked.</div></body>",

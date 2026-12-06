@@ -26,7 +26,6 @@ const HEIGHT_ALLOWANCE: f32 = 12.;
 pub(super) const BODY_PAD_X: f32 = 14.;
 pub(super) const BODY_PAD_Y: f32 = 12.;
 pub(super) const BODY_FONT_SIZE: f32 = 15.;
-pub(super) const BODY_LINE_HEIGHT: f32 = 1.4;
 
 pub(super) const READER_BOTTOM_PAD: f32 = 8.;
 
@@ -1630,7 +1629,7 @@ impl LineHeight {
 
     fn resolve(self, size: f32, metrics: TextMetrics) -> f32 {
         match self {
-            Self::Body => BODY_LINE_HEIGHT * size,
+            Self::Body => super::reader_line_height(BODY_FONT_SIZE),
             Self::Normal => (metrics.normal_line)(size),
             Self::Ratio(ratio) => ratio * size,
             Self::Px(pixels) => pixels,
@@ -2347,11 +2346,11 @@ impl Layout {
             .map(|value| value != "hidden");
         let list = matches!(name, "ul" | "ol");
         let paragraph = name == "p" || list;
-        let nested_list = list
-            && node
-                .parent()
-                .and_then(|parent| parent.value().as_element())
-                .is_some_and(|parent| parent.name() == "li");
+        let in_list_item = node
+            .parent()
+            .and_then(|parent| parent.value().as_element())
+            .is_some_and(|parent| parent.name() == "li");
+        let nested_list = list && in_list_item;
         let before = (list || name == "li")
             .then(|| {
                 node.prev_siblings()
@@ -2367,10 +2366,8 @@ impl Layout {
                 }));
         let reader_margin_top = if margin[0].is_some() {
             None
-        } else if following_item {
+        } else if following_item || nested_list {
             Some(ReaderMarginTop::ListGap)
-        } else if nested_list {
-            Some(ReaderMarginTop::Fixed(8.))
         } else if list_after_prose {
             Some(ReaderMarginTop::ParagraphGap)
         } else if paragraph {
@@ -2380,11 +2377,15 @@ impl Layout {
         };
         let reader_paragraph_bottom = (paragraph && margin[2].is_none()).then(|| {
             !nested_list
-                && node.next_siblings().any(|sibling| {
-                    sibling.value().as_element().is_some_and(|sibling| {
+                && node
+                    .next_siblings()
+                    .filter_map(|sibling| sibling.value().as_element())
+                    .find(|sibling| {
                         !styles.collapse_history || sibling.attr("data-fell-folded").is_none()
                     })
-                })
+                    .is_some_and(|next| {
+                        !(in_list_item && name == "p" && matches!(next.name(), "ul" | "ol"))
+                    })
         });
         let border = border_edges(&style, font);
         let cell = matches!(name, "td" | "th");
@@ -3403,13 +3404,14 @@ fn structural_selectors_and_negated_hover_apply_at_rest() {
         r#"<table cellspacing="0"><tr><td class="section">In town</td></tr></table>"#,
         r#"<div class="idle"></div>"#,
     ));
+    let cell_height = 80. + super::reader_line_height(BODY_FONT_SIZE) + 1.;
     assert_eq!(
         mail.estimated_height(440.),
-        280. + 40. + 102. + 300. + HEIGHT_ALLOWANCE + 2. * BODY_PAD_Y
+        280. + 40. + cell_height + 300. + HEIGHT_ALLOWANCE + 2. * BODY_PAD_Y
     );
     assert_eq!(
         mail.estimated_height(360.),
-        120. + 40. + 102. + 300. + HEIGHT_ALLOWANCE + 2. * BODY_PAD_Y
+        120. + 40. + cell_height + 300. + HEIGHT_ALLOWANCE + 2. * BODY_PAD_Y
     );
 }
 
@@ -3527,7 +3529,11 @@ fn height_estimates_respect_stylesheets_escapes_and_clipped_height() {
         <aside class="clipped">{hidden}</aside>
         <aside style="max-height:10px;overflow:hidden">{hidden}</aside>"#
     );
-    assert_eq!(WebMail::prepare(&html).estimated_height(440.), 107.);
+    let paragraph = super::reader_line_height(BODY_FONT_SIZE) + 2. * BODY_FONT_SIZE;
+    assert_eq!(
+        WebMail::prepare(&html).estimated_height(440.),
+        paragraph + 20. + HEIGHT_ALLOWANCE + 2. * BODY_PAD_Y
+    );
 }
 
 #[cfg(test)]
@@ -3608,7 +3614,11 @@ fn height_estimates_keep_author_reveals_and_spacer_boxes() {
     let reveal = WebMail::prepare(
         r#"<style>.show {display:block !important}</style><div class="show" hidden>Story</div>"#,
     );
-    assert_eq!(reveal.estimated_height(440.), 57.);
+    let line_height = super::reader_line_height(BODY_FONT_SIZE);
+    assert_eq!(
+        reveal.estimated_height(440.),
+        line_height + HEIGHT_ALLOWANCE + 2. * BODY_PAD_Y
+    );
 
     let mail = WebMail::prepare(concat!(
         "<style>.show {display:block !important}</style>",
@@ -3617,5 +3627,8 @@ fn height_estimates_keep_author_reveals_and_spacer_boxes() {
         r#"<div height="40" style="height:30px;min-height:50px;border-top:3px solid;border-bottom:4px solid;padding-block:8px 9px;margin-block:5px 6px"></div>"#,
         "</body>",
     ));
-    assert_eq!(mail.estimated_height(440.), 172.);
+    assert_eq!(
+        mail.estimated_height(440.),
+        line_height + 14. + 40. + 85. + HEIGHT_ALLOWANCE
+    );
 }
