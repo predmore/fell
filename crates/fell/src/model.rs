@@ -6,6 +6,7 @@ mod notes;
 pub mod search;
 pub(crate) mod settings;
 pub(crate) mod snooze;
+pub(crate) mod thread_structure;
 pub use notes::{AgentNotes, NoteRequest, SUGGESTIONS_QUERY};
 
 use std::borrow::Cow;
@@ -27,6 +28,7 @@ use crate::attachments::{Request as AttachmentRequest, Target as AttachmentTarge
 use crate::keymap::{self, Action, KeyId, Keymap, PaletteItem, SeqMatch, WhichItem};
 use crate::present::{self, ConvMessage, NOTICE_DOT, Pane, ThreadRow, display_safe, merge_folders};
 use crate::worker::Worker;
+use thread_structure::{MessageRow, ThreadFolds, earlier_run, visible_slot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncKind {
@@ -440,6 +442,8 @@ pub struct Step {
     pub jump_to_message: bool,
     /// The reader expanded or folded a message, its quotes, or recipients.
     pub message_disclosure_changed: bool,
+    /// The message stack changed, so hold its cursor row while it reflows.
+    pub message_fold_changed: bool,
     pub move_edit: Option<MoveEdit>,
     pub expire_notice: bool,
     pub read_label_targets: bool,
@@ -567,6 +571,7 @@ pub struct Session {
     pub messages: Vec<ConvMessage>,
     pub agent_notes: AgentNotes,
     pub message_cursor: usize,
+    pub(crate) thread_folds: ThreadFolds,
     attachment_focus: Option<AttachmentTarget>,
     confirm_attachment: Option<(AttachmentTarget, u64)>,
     /// Messages whose collapsed parts (quotes, signature, every recipient)
@@ -704,6 +709,7 @@ impl Session {
             messages: Vec::new(),
             agent_notes: AgentNotes::default(),
             message_cursor: 0,
+            thread_folds: ThreadFolds::default(),
             attachment_focus: None,
             confirm_attachment: None,
             quotes_open: HashSet::new(),
@@ -1099,9 +1105,19 @@ impl Session {
     pub fn reply_target_at(&self, message_cursor: usize) -> Option<&ConvMessage> {
         self.cursor_thread().filter(|row| row.draft.is_none())?;
         match self.pane {
-            Pane::Conversation => self.messages.get(message_cursor),
+            Pane::Conversation => self.message_at_row(message_cursor),
             Pane::List => self.messages.last(),
         }
+    }
+
+    /// A folded run is a row of its own. Message commands must not act on
+    /// the hidden message whose slot the row occupies.
+    pub fn message_at_row(&self, index: usize) -> Option<&ConvMessage> {
+        let message = self.messages.get(index)?;
+        (message.expanded
+            || self.messages.len() <= 4
+            || self.thread_folds.rows(&self.messages)[index] == MessageRow::Collapsed)
+            .then_some(message)
     }
 
     pub fn cursor_draft(&self) -> Option<&str> {
@@ -1201,6 +1217,9 @@ impl Session {
 
     pub fn discovers(&self, action: Action) -> bool {
         match action {
+            action if action.reader_only() => {
+                self.pane == Pane::Conversation && !self.agent_focused
+            }
             Action::AgentMode => !self.all_inboxes && self.agent_panel.mode_session().is_some(),
             Action::SummarizeThread => {
                 self.pane == Pane::Conversation && !self.agent_focused && !self.all_inboxes
@@ -1263,8 +1282,7 @@ impl Session {
             return true;
         }
         let Some(part) = self
-            .messages
-            .get(index)
+            .message_at_row(index)
             .and_then(|message| message.attachments.first())
             .cloned()
         else {
@@ -2204,6 +2222,7 @@ impl Session {
 
     pub fn set_messages(&mut self, messages: Vec<ConvMessage>) {
         self.messages = messages;
+        self.thread_folds.reset();
         self.leave_attachments();
         self.quotes_open.clear();
         self.recipients_open.clear();
@@ -2309,20 +2328,39 @@ impl Session {
                 .last()
                 .is_some_and(|last| self.messages.iter().all(|old| old.id != last.id))
         {
-            self.set_messages(messages);
+            self.messages = messages;
+            self.message_cursor = self.messages.len() - 1;
+            self.leave_attachments();
+            self.quotes_open.clear();
+            self.recipients_open.clear();
             return true;
         }
-        let cursor = self
+        let preserved = self
             .messages
             .get(self.message_cursor)
-            .and_then(|current| messages.iter().position(|message| message.id == current.id))
-            .unwrap_or(self.message_cursor);
-        let len = messages.len();
+            .and_then(|current| messages.iter().position(|message| message.id == current.id));
+        let cursor = preserved
+            .unwrap_or(self.message_cursor)
+            .min(messages.len().saturating_sub(1));
+        let rows = self.thread_folds.rows(&messages);
+        let cursor = if preserved.is_some()
+            && matches!(
+                rows.get(cursor),
+                Some(MessageRow::Earlier(_) | MessageRow::Hidden)
+            )
+            && self.message_at_row(self.message_cursor).is_some()
+        {
+            // Keep the selected header visible if sync grows its collapsed run.
+            self.thread_folds.reveal(&messages, cursor..cursor + 1);
+            cursor
+        } else {
+            visible_slot(&rows, cursor)
+        };
         for set in [&mut self.quotes_open, &mut self.recipients_open] {
             set.retain(|id| messages.iter().any(|message| &message.id == id));
         }
         self.messages = messages;
-        self.message_cursor = cursor.min(len.saturating_sub(1));
+        self.message_cursor = cursor;
         if self.focused_attachment().is_none() {
             self.leave_attachments();
         }
@@ -2533,7 +2571,8 @@ impl Session {
         }
         let mut seq = self.chord.clone();
         seq.push(key);
-        match keymap::match_seq(&self.keymap, &seq) {
+        let reader = self.pane == Pane::Conversation && !self.agent_focused;
+        match keymap::match_seq_in(&self.keymap, &seq, reader) {
             SeqMatch::Action(action) => {
                 self.clear_chord();
                 // `V` selects whole lines of text in the reader, as in Vim,
@@ -3424,6 +3463,10 @@ impl Session {
             self.recent.truncate(8);
         }
         let mut step = Step::default();
+        if action.reader_only() && self.pane != Pane::Conversation {
+            self.count.clear();
+            return step;
+        }
         if !self.search_results_current()
             && !(matches!(
                 action,
@@ -3480,6 +3523,8 @@ impl Session {
                 Action::Open
                     | Action::Next
                     | Action::Prev
+                    | Action::NextMessage
+                    | Action::PreviousMessage
                     | Action::First
                     | Action::Last
                     | Action::FocusAttachments
@@ -3489,6 +3534,11 @@ impl Session {
                     | Action::SaveAllAttachments
                     | Action::RetryAttachment
                     | Action::ToggleQuotes
+                    | Action::ToggleMessageFold
+                    | Action::OpenMessageFold
+                    | Action::CloseMessageFold
+                    | Action::ExpandAllMessages
+                    | Action::CollapseEarlierMessages
                     | Action::ToggleWebView
                     | Action::AllowMessageImages
                     | Action::AllowSenderImages
@@ -3536,11 +3586,11 @@ impl Session {
                 let count = self.take_count();
                 return self.move_search_hit(action == Action::NextHit, count);
             }
-            Action::Next => {
+            Action::Next | Action::NextMessage => {
                 let count = self.take_count();
                 step.reload_messages = self.move_cursor(Motion::Forward(count));
             }
-            Action::Prev => {
+            Action::Prev | Action::PreviousMessage => {
                 let count = self.take_count();
                 step.reload_messages = self.move_cursor(Motion::Backward(count));
             }
@@ -3564,10 +3614,19 @@ impl Session {
                         self.pane = Pane::Conversation;
                         self.opened(&mut step);
                     }
-                } else if let Some(message) = self.messages.get_mut(self.message_cursor) {
-                    message.expanded = !message.expanded;
-                    step.message_disclosure_changed = true;
+                } else {
+                    step.message_fold_changed = self.fold_message(Action::ToggleMessageFold);
+                    step.message_disclosure_changed = step.message_fold_changed;
                 }
+            }
+            Action::ToggleMessageFold
+            | Action::OpenMessageFold
+            | Action::CloseMessageFold
+            | Action::ExpandAllMessages
+            | Action::CollapseEarlierMessages => {
+                self.count.clear();
+                step.message_fold_changed = self.fold_message(action);
+                step.message_disclosure_changed = step.message_fold_changed;
             }
             // A pane move changes focus only: marks and a range stay, and
             // there is nothing above or below the two panes.
@@ -3899,7 +3958,7 @@ impl Session {
                 if self.pane == Pane::Conversation
                     && self.cursor_draft().is_none()
                     && let Some(thread) = &self.cursor_id
-                    && let Some(message) = self.messages.get(self.message_cursor)
+                    && let Some(message) = self.message_at_row(self.message_cursor)
                 {
                     step.threading = Some(ThreadEdit::Split {
                         thread: thread.clone(),
@@ -3996,9 +4055,13 @@ impl Session {
                     self.anchor_id = self.cursor_id.clone();
                 }
             }
-            Action::FullWidth => {
+            Action::FullWidth | Action::RestoreSplit => {
                 self.count.clear();
-                self.full_width = !self.full_width;
+                let full_width = action == Action::FullWidth && !self.full_width;
+                if self.full_width == full_width {
+                    return step;
+                }
+                self.full_width = full_width;
                 if self.full_width {
                     self.reading_return_pane = self.pane;
                     if self.pane == Pane::List {
@@ -4019,7 +4082,7 @@ impl Session {
             }
             Action::ToggleQuotes => {
                 self.count.clear();
-                if self.messages.get(self.message_cursor).is_some() {
+                if self.message_at_row(self.message_cursor).is_some() {
                     self.toggle_open(self.message_cursor);
                     step.message_disclosure_changed = true;
                 }
@@ -4491,6 +4554,9 @@ impl Session {
                     return false;
                 }
                 let index = index.min(self.messages.len() - 1);
+                if let Some(run) = earlier_run(&self.thread_folds.rows(&self.messages), index) {
+                    self.thread_folds.reveal(&self.messages, run);
+                }
                 self.message_cursor = index;
                 false
             }
@@ -4505,10 +4571,72 @@ impl Session {
                 if len == 0 {
                     return false;
                 }
-                self.message_cursor = step_index(self.message_cursor, len, motion);
+                let rows = self.thread_folds.rows(&self.messages);
+                let visible: Vec<_> = (0..len)
+                    .filter(|&index| rows[index] != MessageRow::Hidden)
+                    .collect();
+                let index = visible_slot(&rows, self.message_cursor);
+                let position = visible.binary_search(&index).unwrap_or(0);
+                self.message_cursor = visible[step_index(position, visible.len(), motion)];
                 false
             }
         }
+    }
+
+    pub(crate) fn fold_message(&mut self, action: Action) -> bool {
+        let mut changed = false;
+        match action {
+            Action::ExpandAllMessages | Action::CollapseEarlierMessages => {
+                if action == Action::CollapseEarlierMessages {
+                    changed = self.thread_folds.reset();
+                }
+                let newest = self.messages.len().saturating_sub(1);
+                for (index, message) in self.messages.iter_mut().enumerate() {
+                    let open = action == Action::ExpandAllMessages || index == newest;
+                    changed |= message.expanded != open;
+                    message.expanded = open;
+                }
+            }
+            _ => {
+                let rows = self.thread_folds.rows(&self.messages);
+                if let Some(run) = earlier_run(&rows, self.message_cursor) {
+                    if action == Action::CloseMessageFold {
+                        return false;
+                    }
+                    self.message_cursor = run.start;
+                    self.thread_folds.reveal(&self.messages, run);
+                    return true;
+                }
+                let Some(message) = self.messages.get_mut(self.message_cursor) else {
+                    return false;
+                };
+                let open = match action {
+                    Action::OpenMessageFold => true,
+                    Action::CloseMessageFold => false,
+                    _ => !message.expanded,
+                };
+                changed = message.expanded != open;
+                message.expanded = open;
+                if !open {
+                    let index = self.message_cursor;
+                    if changed {
+                        // A single close keeps its header under the cursor.
+                        // Enter or za can reopen that same message right away.
+                        if earlier_run(&self.thread_folds.rows(&self.messages), index).is_some() {
+                            self.thread_folds.reveal(&self.messages, index..index + 1);
+                        }
+                    } else if action == Action::CloseMessageFold {
+                        changed = self.thread_folds.refold(&self.messages, index);
+                    }
+                }
+            }
+        }
+        self.message_cursor =
+            visible_slot(&self.thread_folds.rows(&self.messages), self.message_cursor);
+        if self.focused_attachment().is_none() {
+            self.leave_attachments();
+        }
+        changed
     }
 
     fn take_count(&mut self) -> usize {
@@ -5964,12 +6092,21 @@ mod tests {
         for pane in [Pane::List, Pane::Conversation] {
             let mut session = session();
             session.pane = pane;
-            session.on_key(KeyId::Char('z'), 10);
-            assert!(session.full_width);
-            assert_eq!(session.pane, Pane::Conversation);
-            session.on_key(KeyId::Char('z'), 10);
+            let chord = |session: &mut Session, suffix| {
+                session.on_key(KeyId::Ctrl('w'), 10);
+                session.on_key(suffix, 10);
+            };
+            chord(&mut session, KeyId::Char('='));
             assert!(!session.full_width);
             assert_eq!(session.pane, pane);
+            for exit in [KeyId::Char('='), KeyId::Ctrl('|')] {
+                chord(&mut session, KeyId::Char('|'));
+                assert!(session.full_width);
+                assert_eq!(session.pane, Pane::Conversation);
+                chord(&mut session, exit);
+                assert!(!session.full_width);
+                assert_eq!(session.pane, pane);
+            }
         }
     }
 
@@ -7498,6 +7635,48 @@ mod tests {
     }
 
     #[test]
+    fn a_reread_keeps_the_selected_message_visible_when_a_run_grows() {
+        for position in 0..4 {
+            for arrival in [0, 4] {
+                let mut session = session();
+                session.pane = Pane::Conversation;
+                let mut messages: Vec<_> = (0..5).map(|index| empty_message(index == 4)).collect();
+                let selected = messages[position].id.clone();
+                session.set_messages(messages.clone());
+                session.message_cursor = position;
+                messages.insert(arrival, empty_message(false));
+
+                assert!(!session.refresh_messages(messages, true));
+                let cursor = session.message_cursor;
+                assert_eq!(session.messages[cursor].id, selected);
+                assert_eq!(
+                    session.thread_folds.rows(&session.messages)[cursor],
+                    MessageRow::Collapsed
+                );
+                assert_eq!(session.reply_target().unwrap().id, selected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reread_keeps_an_earlier_messages_row_folded_when_selected() {
+        let mut session = session();
+        session.pane = Pane::Conversation;
+        let mut messages: Vec<_> = (0..6).map(|index| empty_message(index == 5)).collect();
+        session.set_messages(messages.clone());
+        session.message_cursor = 1;
+        messages.insert(2, empty_message(false));
+
+        assert!(!session.refresh_messages(messages, true));
+        assert_eq!(session.message_cursor, 1);
+        assert_eq!(
+            session.thread_folds.rows(&session.messages)[1],
+            MessageRow::Earlier(3)
+        );
+        assert!(session.reply_target().is_none());
+    }
+
+    #[test]
     fn open_parts_stay_with_their_message_when_a_reread_shifts_rows() {
         let mut session =
             Session::new("Caleb", "me@x", SyncKind::FixtureOffline, Keymap::default());
@@ -8232,6 +8411,159 @@ mod tests {
         assert_eq!(session.status_notice().unwrap().text, "Archived · u");
     }
 
+    #[test]
+    fn thread_folds_keep_the_first_and_last_two_collapsed_messages() {
+        for count in [3, 4, 5, 10] {
+            let mut s = session();
+            let mut messages: Vec<_> = (0..count).map(|_| empty_message(false)).collect();
+            messages.push(empty_message(true));
+            s.set_messages(messages);
+            let rows = s.thread_folds.rows(&s.messages);
+            let mut expected = vec![MessageRow::Collapsed; count];
+            if count > 4 {
+                expected[1] = MessageRow::Earlier(count - 3);
+                expected[2..count - 2].fill(MessageRow::Hidden);
+            }
+            expected.push(MessageRow::Expanded);
+            assert_eq!(rows, expected, "{count} collapsed messages");
+        }
+    }
+
+    #[test]
+    fn reader_fold_keys_and_open_operate_on_the_selected_row() {
+        let mut s = session();
+        s.pane = Pane::Conversation;
+        let messages: Vec<_> = (0..12).map(|i| empty_message(i >= 10)).collect();
+        s.set_messages(messages.clone());
+        s.message_cursor = 0;
+        let key = |s: &mut Session, key| s.on_key(KeyId::Char(key), 10);
+        let fold = |s: &mut Session, command| {
+            assert!(key(s, 'z').action.is_none());
+            key(s, command)
+        };
+
+        key(&mut s, 'j');
+        assert_eq!(s.message_cursor, 1, "j stops on the run");
+        key(&mut s, 'j');
+        assert_eq!(s.message_cursor, 8, "j skips the remaining hidden rows");
+        key(&mut s, 'k');
+        assert_eq!(s.message_cursor, 1, "k stops on the run");
+        assert!(
+            !fold(&mut s, 'c').message_fold_changed,
+            "the run is already closed"
+        );
+        assert!(s.on_key(KeyId::Enter, 10).message_fold_changed);
+        assert_eq!(s.message_cursor, 1);
+        assert_eq!(s.thread_folds.rows(&s.messages)[1], MessageRow::Collapsed);
+        assert!(!s.messages[1].expanded, "Enter reveals headers first");
+        key(&mut s, 'k');
+        assert_eq!(s.message_cursor, 0);
+        assert!(
+            fold(&mut s, 'c').message_fold_changed,
+            "zc also refolds from the edge"
+        );
+        assert_eq!(s.thread_folds.rows(&s.messages)[1], MessageRow::Earlier(7));
+        key(&mut s, 'j');
+        assert!(s.on_key(KeyId::Enter, 10).message_fold_changed);
+        assert!(key(&mut s, 'o').message_fold_changed);
+        assert!(s.messages[1].expanded);
+        assert!(fold(&mut s, 'a').message_fold_changed);
+        assert!(!s.messages[1].expanded);
+        assert!(fold(&mut s, 'o').message_fold_changed);
+        assert!(!fold(&mut s, 'o').message_fold_changed, "already open");
+        assert!(s.messages[1].expanded);
+        assert!(fold(&mut s, 'c').message_fold_changed);
+        assert!(!s.messages[1].expanded);
+        assert!(
+            fold(&mut s, 'c').message_fold_changed,
+            "zc can close the revealed run"
+        );
+        assert_eq!(s.thread_folds.rows(&s.messages)[1], MessageRow::Earlier(7));
+
+        assert!(fold(&mut s, 'M').message_fold_changed);
+        assert!(s.messages[..11].iter().all(|m| !m.expanded));
+        assert!(s.messages[11].expanded);
+        assert_eq!(s.thread_folds.rows(&s.messages)[1], MessageRow::Earlier(8));
+        assert!(
+            fold(&mut s, 'a').message_fold_changed,
+            "za also opens the run"
+        );
+        assert!(fold(&mut s, 'M').message_fold_changed);
+        assert!(
+            fold(&mut s, 'o').message_fold_changed,
+            "zo also opens the run"
+        );
+        assert!(fold(&mut s, 'R').message_fold_changed);
+        assert!(s.messages.iter().all(|m| m.expanded));
+        assert!(fold(&mut s, 'M').message_fold_changed);
+        assert_eq!(s.thread_folds.rows(&s.messages)[1], MessageRow::Earlier(8));
+        s.set_messages(messages);
+        assert_eq!(s.thread_folds.rows(&s.messages)[1], MessageRow::Earlier(7));
+        assert!(s.messages[10].expanded);
+    }
+
+    #[test]
+    fn closing_one_message_keeps_it_available_to_reopen() {
+        let mut s = session();
+        s.pane = Pane::Conversation;
+        s.set_messages((0..7).map(|i| empty_message(i == 3 || i == 6)).collect());
+        s.message_cursor = 3;
+        assert!(s.on_key(KeyId::Enter, 10).message_fold_changed);
+        assert_eq!(s.message_cursor, 3);
+        assert!(s.message_at_row(3).is_some());
+        assert!(!s.messages[3].expanded);
+        assert!(s.on_key(KeyId::Char('o'), 10).message_fold_changed);
+        assert!(s.messages[3].expanded);
+    }
+
+    #[test]
+    fn a_folded_run_has_no_message_to_reply_to_or_split() {
+        let mut s = session();
+        s.pane = Pane::Conversation;
+        s.set_messages((0..7).map(|i| empty_message(i == 6)).collect());
+        s.message_cursor = 1;
+        assert!(s.reply_target().is_none());
+        assert!(s.perform(Action::Reply, 10).reply.is_none());
+        assert!(s.perform(Action::SplitThread, 10).threading.is_none());
+        assert!(
+            !s.perform(Action::ToggleQuotes, 10)
+                .message_disclosure_changed
+        );
+        s.on_key(KeyId::Enter, 10);
+        assert!(s.reply_target().is_some());
+        assert!(s.perform(Action::Reply, 10).reply.is_some());
+    }
+
+    #[test]
+    fn thread_participants_keep_first_names_and_count_omitted_senders() {
+        use thread_structure::ThreadParticipants;
+        let messages: Vec<_> = [
+            ("Tessa", "tessa@example.test"),
+            ("Me", "OWNER@example.test"),
+            ("Tessa Lastname", "TESSA@example.test"),
+            ("Priya Natarajan", "priya@example.test"),
+            ("Ada", "ada@example.test"),
+        ]
+        .into_iter()
+        .map(|(name, email)| ConvMessage {
+            sender_name: Some(name.into()),
+            email: email.into(),
+            ..empty_message(false)
+        })
+        .collect();
+        let me = "owner@example.test";
+        assert!(ThreadParticipants::new(&messages[..1], me).is_none());
+        let summary = ThreadParticipants::new(&messages, me).unwrap();
+        let fit =
+            |width| summary.fit(|text| (text.chars().count() <= width).then(|| text.to_owned()));
+        assert_eq!(
+            fit(80).as_deref(),
+            Some("5 messages · Tessa, me, Priya Natarajan, Ada")
+        );
+        assert_eq!(fit(27).as_deref(), Some("5 messages · Tessa, me +2"));
+        assert_eq!(fit(16).as_deref(), Some("5 messages · +4"));
+    }
+
     fn empty_message(expanded: bool) -> ConvMessage {
         ConvMessage {
             muted: false,
@@ -8254,6 +8586,8 @@ mod tests {
             body: crate::text_render::render_stored_body(Some("body"), "snip", ""),
             rich: crate::present::Rich::Plain,
             expanded,
+            unread: false,
+            has_attachment: false,
             attachments: Vec::new(),
             recipients: None,
             context: None,

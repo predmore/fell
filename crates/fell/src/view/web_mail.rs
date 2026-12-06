@@ -2710,7 +2710,7 @@ impl Reader {
 
 pub(super) fn reading_key_target(session: &Session) -> Option<&str> {
     let message = if session.pane == Pane::Conversation {
-        session.messages.get(session.message_cursor)
+        session.message_at_row(session.message_cursor)
     } else {
         session
             .messages

@@ -51,8 +51,16 @@ See [Compose](ux.md#compose-styled-markdown-you-edit-as-plain-text) for editor c
 | --- | --- |
 | Page down | `ctrl-d` |
 | Page up | `ctrl-u` |
-| Full-width conversation | `z · space t z` |
+| Full-width conversation | `z in the list · ctrl-w \| · space t z` |
+| Restore split view | `ctrl-w =` |
 | Change list density | `space t d` |
+| Toggle message fold | `za in the reader · space z a in the reader` |
+| Open message fold | `zo in the reader · space z o in the reader` |
+| Close message fold | `zc in the reader · space z c in the reader` |
+| Expand all messages | `zR in the reader · space z R in the reader` |
+| Collapse all but newest message | `zM in the reader · space z M in the reader` |
+| Next message | `]] in the reader` |
+| Previous message | `[[ in the reader` |
 | Quoted text and recipients | `q · space t q` |
 | Toggle web view | `w · space t w` |
 | Pan wide view left | `← / h in wide view` |

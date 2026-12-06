@@ -205,7 +205,7 @@ impl Inbox {
             return None;
         }
         match self.session.pane {
-            Pane::Conversation => self.session.messages.get(self.session.message_cursor),
+            Pane::Conversation => self.session.message_at_row(self.session.message_cursor),
             Pane::List => self.session.messages.last(),
         }
     }

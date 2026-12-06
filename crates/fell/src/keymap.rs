@@ -111,6 +111,14 @@ pub enum Action {
     ToggleSelect,
     Visual,
     FullWidth,
+    RestoreSplit,
+    ToggleMessageFold,
+    OpenMessageFold,
+    CloseMessageFold,
+    ExpandAllMessages,
+    CollapseEarlierMessages,
+    NextMessage,
+    PreviousMessage,
     ToggleQuotes,
     ToggleWebView,
     PanWebLeft,
@@ -150,6 +158,19 @@ pub enum Action {
 }
 
 impl Action {
+    pub fn reader_only(self) -> bool {
+        matches!(
+            self,
+            Self::ToggleMessageFold
+                | Self::OpenMessageFold
+                | Self::CloseMessageFold
+                | Self::ExpandAllMessages
+                | Self::CollapseEarlierMessages
+                | Self::NextMessage
+                | Self::PreviousMessage
+        )
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Next => "Next",
@@ -224,12 +245,20 @@ impl Action {
             Self::ToggleSelect => "Select conversation",
             Self::Visual => "Select a range of conversations",
             Self::FullWidth => "Full-width conversation",
+            Self::RestoreSplit => "Restore split view",
             Self::ToggleWebView => "Toggle web view",
             Self::PanWebLeft => "Pan wide view left",
             Self::PanWebRight => "Pan wide view right",
             Self::AllowMessageImages => "Load images",
             Self::AllowSenderImages => "Always allow images from this sender",
             Self::BlockSenderImages => "Revoke image permission for this sender",
+            Self::ToggleMessageFold => "Toggle message fold",
+            Self::OpenMessageFold => "Open message fold",
+            Self::CloseMessageFold => "Close message fold",
+            Self::ExpandAllMessages => "Expand all messages",
+            Self::CollapseEarlierMessages => "Collapse all but newest message",
+            Self::NextMessage => "Next message",
+            Self::PreviousMessage => "Previous message",
             Self::ToggleQuotes => "Quoted text and recipients",
             Self::Palette => "Command palette",
             Self::Help => "Help",
@@ -309,7 +338,15 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::PageDown,
             Action::PageUp,
             Action::FullWidth,
+            Action::RestoreSplit,
             Action::CycleDensity,
+            Action::ToggleMessageFold,
+            Action::OpenMessageFold,
+            Action::CloseMessageFold,
+            Action::ExpandAllMessages,
+            Action::CollapseEarlierMessages,
+            Action::NextMessage,
+            Action::PreviousMessage,
             Action::ToggleQuotes,
             Action::ToggleWebView,
             Action::PanWebLeft,
@@ -654,6 +691,44 @@ fn default_bindings() -> Vec<Binding> {
     bind(&[KeyId::Char('x')], Action::ToggleSelect, None);
     bind(&[KeyId::Char('V')], Action::Visual, None);
     bind(&[KeyId::Char('z')], Action::FullWidth, None);
+    bind(
+        &[KeyId::Ctrl('w'), KeyId::Char('|')],
+        Action::FullWidth,
+        None,
+    );
+    bind(
+        &[KeyId::Ctrl('w'), KeyId::Char('=')],
+        Action::RestoreSplit,
+        None,
+    );
+    for (key, action) in [
+        ('a', Action::ToggleMessageFold),
+        ('o', Action::OpenMessageFold),
+        ('c', Action::CloseMessageFold),
+        ('R', Action::ExpandAllMessages),
+        ('M', Action::CollapseEarlierMessages),
+    ] {
+        bind(
+            &[KeyId::Char('z'), KeyId::Char(key)],
+            action,
+            Some("Message folds"),
+        );
+        bind(
+            &[KeyId::Leader, KeyId::Char('z'), KeyId::Char(key)],
+            action,
+            Some("Message folds"),
+        );
+    }
+    bind(
+        &[KeyId::Char(']'), KeyId::Char(']')],
+        Action::NextMessage,
+        None,
+    );
+    bind(
+        &[KeyId::Char('['), KeyId::Char('[')],
+        Action::PreviousMessage,
+        None,
+    );
     bind(&[KeyId::Char('q')], Action::ToggleQuotes, None);
     bind(&[KeyId::Char(':')], Action::Palette, None);
     bind(&[KeyId::CtrlShiftP], Action::Palette, None);
@@ -841,18 +916,30 @@ pub enum SeqMatch {
 }
 
 pub fn match_seq(keymap: &Keymap, seq: &[KeyId]) -> SeqMatch {
-    let found = match_exact(keymap, seq);
+    match_seq_in(keymap, seq, false)
+}
+
+pub fn match_seq_in(keymap: &Keymap, seq: &[KeyId], reader: bool) -> SeqMatch {
+    let found = match_exact(keymap, seq, reader);
     // Control held through Vim's `Ctrl-w` chords: `Ctrl-w Ctrl-h` is
     // `Ctrl-w h`, unless something binds it.
     if let (SeqMatch::None, &[KeyId::Ctrl('w'), KeyId::Ctrl(key)]) = (found, seq) {
-        return match_exact(keymap, &[KeyId::Ctrl('w'), KeyId::Char(key)]);
+        return match_exact(keymap, &[KeyId::Ctrl('w'), KeyId::Char(key)], reader);
     }
     found
 }
 
-fn match_exact(keymap: &Keymap, seq: &[KeyId]) -> SeqMatch {
+fn match_exact(keymap: &Keymap, seq: &[KeyId], reader: bool) -> SeqMatch {
     let mut prefix = false;
     for binding in &keymap.bindings {
+        if binding.keys.first() == Some(&KeyId::Char('z')) {
+            // The list uses `z` for full width. The reader uses it for folds.
+            if reader == (binding.keys.len() == 1) {
+                continue;
+            }
+        } else if binding.action.reader_only() && !reader {
+            continue;
+        }
         if binding.keys == seq {
             return SeqMatch::Action(binding.action);
         }
@@ -1065,13 +1152,19 @@ pub fn binding_text(keymap: &Keymap, action: Action) -> String {
         .bindings_for(action)
         .iter()
         .map(|binding| {
-            sequence_text(&binding.keys, |key| {
+            let keys = sequence_text(&binding.keys, |key| {
                 if action == Action::OpenDiagnosticLog {
                     binding_key_label(key, keymap)
                 } else {
                     key_label(key, &keymap.leader_name)
                 }
-            })
+            });
+            match binding.keys.as_slice() {
+                [KeyId::Char('z')] => format!("{keys} in the list"),
+                [KeyId::Char('z'), _] => format!("{keys} in the reader"),
+                _ if action.reader_only() => format!("{keys} in the reader"),
+                _ => keys,
+            }
         })
         .chain(
             keymap
@@ -1119,11 +1212,16 @@ pub fn prefix_text(keys: &[KeyId], leader_name: &str) -> String {
 }
 
 /// A key sequence as help, the palette and which-key write it. Vim's own
-/// two-key commands that start with `g` or `z` read as one chord (`gv`,
-/// `gg`, `gE`), as Vim's documentation writes them. Leader and `ctrl-w`
+/// two-key navigation and fold commands read as one chord (`gg`, `za`,
+/// `[[`), as Vim's documentation writes them. Leader and `ctrl-w`
 /// chords keep a space between keys, since they read as separate presses.
 pub fn sequence_text(keys: &[KeyId], label: impl Fn(KeyId) -> String) -> String {
-    let chord = matches!(keys, [KeyId::Char('g' | 'z'), KeyId::Char(_)]);
+    let chord = matches!(
+        keys,
+        [KeyId::Char('g' | 'z'), KeyId::Char(_)]
+            | [KeyId::Char('['), KeyId::Char('[')]
+            | [KeyId::Char(']'), KeyId::Char(']')]
+    );
     let mut out = String::new();
     for (index, key) in keys.iter().enumerate() {
         if index > 0 && !chord {
@@ -1217,6 +1315,91 @@ pub(crate) fn fuzzy_score(query: &[char], label: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_folds_are_reader_chords_and_discoverable() {
+        let keymap = Keymap::default();
+        let z = KeyId::Char('z');
+        assert_eq!(match_seq_in(&keymap, &[z], true), SeqMatch::Prefix);
+        assert_eq!(
+            match_seq(&keymap, &[z]),
+            SeqMatch::Action(Action::FullWidth)
+        );
+        let folds = which_key(&keymap, &[z]);
+        for (key, action) in [
+            ('a', Action::ToggleMessageFold),
+            ('o', Action::OpenMessageFold),
+            ('c', Action::CloseMessageFold),
+            ('R', Action::ExpandAllMessages),
+            ('M', Action::CollapseEarlierMessages),
+        ] {
+            let chord = [z, KeyId::Char(key)];
+            assert_eq!(
+                match_seq_in(&keymap, &chord, true),
+                SeqMatch::Action(action)
+            );
+            assert_eq!(match_seq(&keymap, &chord), SeqMatch::None);
+            let chord = [KeyId::Leader, z, KeyId::Char(key)];
+            assert_eq!(
+                match_seq_in(&keymap, &chord, true),
+                SeqMatch::Action(action)
+            );
+            assert_eq!(match_seq(&keymap, &chord), SeqMatch::None);
+            assert!(folds.iter().any(|item| item.key == key.to_string()
+                && item.label == action.label()
+                && !item.is_group));
+            assert!(
+                palette_items(&keymap, action.label(), &[])
+                    .iter()
+                    .any(|item| item.action == action
+                        && item.binding.contains(&format!("z{key} in the reader")))
+            );
+        }
+        assert_eq!(match_seq_in(&keymap, &[z, z], true), SeqMatch::None);
+        assert_eq!(folds.len(), 5);
+        for (key, action) in [(']', Action::NextMessage), ('[', Action::PreviousMessage)] {
+            let key = KeyId::Char(key);
+            assert_eq!(match_seq_in(&keymap, &[key], true), SeqMatch::Prefix);
+            assert_eq!(
+                match_seq_in(&keymap, &[key, key], true),
+                SeqMatch::Action(action)
+            );
+            assert_eq!(match_seq(&keymap, &[key, key]), SeqMatch::None);
+        }
+    }
+
+    #[test]
+    fn window_width_chords_work_in_both_panes_and_are_discoverable() {
+        let keymap = Keymap::default();
+        let prefix = KeyId::Ctrl('w');
+        let which = which_key(&keymap, &[prefix]);
+        for (key, action) in [('|', Action::FullWidth), ('=', Action::RestoreSplit)] {
+            for reader in [false, true] {
+                for suffix in [KeyId::Char(key), KeyId::Ctrl(key)] {
+                    assert_eq!(
+                        match_seq_in(&keymap, &[prefix, suffix], reader),
+                        SeqMatch::Action(action)
+                    );
+                }
+            }
+            assert!(which.iter().any(|item| item.key == key.to_string()
+                && item.label == action.label()
+                && !item.is_group));
+            assert!(
+                palette_items(&keymap, action.label(), &[])
+                    .iter()
+                    .any(|item| item.action == action
+                        && item.binding.contains(&format!("ctrl-w {key}")))
+            );
+        }
+        let leader = [KeyId::Leader, KeyId::Char('t'), KeyId::Char('z')];
+        for reader in [false, true] {
+            assert_eq!(
+                match_seq_in(&keymap, &leader, reader),
+                SeqMatch::Action(Action::FullWidth)
+            );
+        }
+    }
 
     #[test]
     fn leader_defaults_to_space_and_m_moves() {

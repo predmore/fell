@@ -75,6 +75,8 @@ pub struct ConvMessage {
     /// The message's HTML, once read from the store and prepared.
     pub rich: Rich,
     pub expanded: bool,
+    pub unread: bool,
+    pub has_attachment: bool,
     /// Only parts with the stored Attachment role, in MIME order.
     pub attachments: Vec<fell_core::MimePart>,
     /// Who else got the message. `None` when nothing is stored.
@@ -1074,6 +1076,8 @@ pub fn conversation(
                 ),
                 rich: Rich::Plain,
                 expanded: message.unread || index == last,
+                unread: message.unread,
+                has_attachment: message.has_attachment,
                 attachments: Vec::new(),
                 recipients: recipient_line(message, me),
                 context: None,
@@ -1819,6 +1823,8 @@ mod tests {
             body: render_stored_body(Some(body).filter(|text| !text.is_empty()), body, ""),
             rich: Rich::Plain,
             expanded: true,
+            unread: false,
+            has_attachment: false,
             attachments: Vec::new(),
             recipients: None,
             context: None,
