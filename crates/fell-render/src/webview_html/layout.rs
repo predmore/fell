@@ -1776,11 +1776,21 @@ enum FlowKind {
     TableRow,
 }
 
-#[derive(Debug)]
-enum ReaderMarginTop {
+#[derive(Clone, Copy, Debug)]
+enum ReaderMargin {
     Fixed(f32),
     ParagraphGap,
     ListGap,
+}
+
+impl ReaderMargin {
+    fn resolve(self, size: f32) -> f32 {
+        match self {
+            Self::Fixed(margin) => margin,
+            Self::ParagraphGap => super::reader_paragraph_gap(size),
+            Self::ListGap => super::reader_list_gap(size),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1802,8 +1812,8 @@ struct Flow {
     max_height: f32,
     reader_blank_line: bool,
     reader_spacer: Option<bool>,
-    reader_margin_top: Option<ReaderMarginTop>,
-    reader_paragraph_bottom: Option<bool>,
+    reader_margin_top: Option<ReaderMargin>,
+    reader_margin_bottom: Option<ReaderMargin>,
     reader_list_indent: Option<ReaderListIndent>,
 }
 
@@ -2367,16 +2377,18 @@ impl Layout {
         let reader_margin_top = if margin[0].is_some() {
             None
         } else if following_item || nested_list {
-            Some(ReaderMarginTop::ListGap)
+            Some(ReaderMargin::ListGap)
         } else if list_after_prose {
-            Some(ReaderMarginTop::ParagraphGap)
+            Some(ReaderMargin::ParagraphGap)
         } else if paragraph {
-            Some(ReaderMarginTop::Fixed(0.))
+            Some(ReaderMargin::Fixed(0.))
         } else {
             None
         };
-        let reader_paragraph_bottom = (paragraph && margin[2].is_none()).then(|| {
-            !nested_list
+        let reader_margin_bottom = (paragraph && margin[2].is_none()).then(|| {
+            if nested_list && element.attr("data-fell-reader-list-continuation").is_some() {
+                ReaderMargin::ListGap
+            } else if !nested_list
                 && node
                     .next_siblings()
                     .filter_map(|sibling| sibling.value().as_element())
@@ -2386,6 +2398,11 @@ impl Layout {
                     .is_some_and(|next| {
                         !(in_list_item && name == "p" && matches!(next.name(), "ul" | "ol"))
                     })
+            {
+                ReaderMargin::ParagraphGap
+            } else {
+                ReaderMargin::Fixed(0.)
+            }
         });
         let border = border_edges(&style, font);
         let cell = matches!(name, "td" | "th");
@@ -2654,7 +2671,7 @@ impl Layout {
             reader_blank_line: reader_blank_line && length("min-height").is_none(),
             reader_spacer,
             reader_margin_top,
-            reader_paragraph_bottom,
+            reader_margin_bottom,
             reader_list_indent,
         })))
     }
@@ -2988,24 +3005,23 @@ impl Flow {
         let [mut above, margin_right, mut below, margin_left] =
             self.margin.map(|edge| edge.resolve(width, font));
         if style.native_line_height.is_some() {
-            let gap = super::reader_paragraph_gap(BODY_FONT_SIZE * style.font_scale);
+            let size = BODY_FONT_SIZE * style.font_scale;
             if let Some(visible) = self.reader_spacer {
                 return Measured {
-                    height: if visible { gap } else { 0. },
+                    height: if visible {
+                        super::reader_paragraph_gap(size)
+                    } else {
+                        0.
+                    },
                     ..Measured::default()
                 };
             }
-            above = match self.reader_margin_top {
-                Some(ReaderMarginTop::Fixed(margin)) => margin,
-                Some(ReaderMarginTop::ParagraphGap) => gap,
-                Some(ReaderMarginTop::ListGap) => {
-                    super::reader_list_gap(BODY_FONT_SIZE * style.font_scale)
-                }
-                None => above,
-            };
-            if let Some(gap_after) = self.reader_paragraph_bottom {
-                below = if gap_after { gap } else { 0. };
-            }
+            above = self
+                .reader_margin_top
+                .map_or(above, |margin| margin.resolve(size));
+            below = self
+                .reader_margin_bottom
+                .map_or(below, |margin| margin.resolve(size));
         }
         let natural_width = (width - left - right - margin_left - margin_right).max(1.);
         let content_width = |hint: BoxWidth| {

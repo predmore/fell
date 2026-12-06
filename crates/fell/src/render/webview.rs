@@ -3176,21 +3176,46 @@ mod tests {
         let nested_paragraph = nested
             .replacen("<li><a", "<li><p><a", 1)
             .replace("Check the gate</a><ol>", "Check the gate</a></p><ol>");
-        for source in [nested, &nested_paragraph] {
+        let with_trailing = |trailing| {
+            nested.replace(
+                "<li>Unlock the gate</li><li>Leave it open</li></ol></li>",
+                &format!(
+                    "<li><a href='https://harbor.test/unlock'>Leave it open</a></li></ol>{trailing}</li>"
+                ),
+            )
+        };
+        let trailing_text = with_trailing("Pass the key to Jo.");
+        let trailing_paragraph =
+            with_trailing("<p><a href='https://harbor.test/return'>Pass the key to Jo.</a></p>");
+        for (source, trailing_link) in [
+            (nested, false),
+            (&nested_paragraph, false),
+            (&trailing_text, false),
+            (&trailing_paragraph, true),
+        ] {
             let body = prepare(source);
             assert!(body.web.mapped_history());
             let shot = colorless_snapshot(
                 body.web.page_with_style("light", Some(&style), |_| None),
                 600,
             );
-            let [item, subitem] = shot.links.as_ref() else {
+            let [item, subitem, rest @ ..] = shot.links.as_ref() else {
                 panic!("expected links from the parent item and its nested list");
             };
             let [item_x, item_y, ..] = css_rect(&shot, item.rects[0]);
             let [subitem_x, subitem_y, ..] = css_rect(&shot, subitem.rects[0]);
-            let item_to_sublist = line_height + fell_render::reader_list_gap(style.size);
+            let item_pitch = line_height + fell_render::reader_list_gap(style.size);
             assert!(subitem_x > item_x);
-            assert!((subitem_y - item_y - item_to_sublist).abs() <= 0.5);
+            assert!((subitem_y - item_y - item_pitch).abs() <= 0.5);
+            if trailing_link {
+                let [last, after] = rest else {
+                    panic!("expected links before and after the nested list ends");
+                };
+                let [last_x, last_y, ..] = css_rect(&shot, last.rects[0]);
+                let [after_x, after_y, ..] = css_rect(&shot, after.rects[0]);
+                assert!(after_x < last_x);
+                assert!((after_y - last_y - item_pitch).abs() <= 0.5);
+            }
             let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, 600.);
             assert_eq!(native, web);
             assert_eq!(

@@ -472,6 +472,7 @@ impl WebMail {
                      }}
                      li + li {{ margin-top: {list_gap}px; }}
                      li > :is(ul, ol) {{ margin-block: {list_gap}px 0; }}
+                     li > :is(ul, ol):where([data-fell-reader-list-continuation]) {{ margin-block-end: {list_gap}px; }}
                      :where(li > p:has(+ :is(ul, ol))) {{ margin-block-end: 0; }}
                      [data-fell-reader-extra-break] {{ display: none; }}
                      [data-fell-reader-spacer] {{ height: {paragraph_gap}px; margin: 0; overflow: hidden; }}
@@ -1239,6 +1240,17 @@ fn serialize_node(
                 if inline_prose_before_list(node, depth, history.as_deref()) {
                     out.push_str(" data-fell-reader-list-intro");
                 }
+                // CSS sibling selectors cannot see an item's trailing text.
+                if node
+                    .parent()
+                    .and_then(|parent| parent.value().as_element())
+                    .is_some_and(|parent| parent.name() == "li")
+                    && node
+                        .next_siblings()
+                        .any(|next| reader_content(&next) && !is_reader_spacer(next, depth))
+                {
+                    out.push_str(" data-fell-reader-list-continuation");
+                }
                 let bullets = compact_reader_list(node);
                 let digits = page
                     .no_author_styles
@@ -1295,6 +1307,7 @@ fn serialize_node(
                         | "data-fell-reader-compact-list"
                         | "data-fell-reader-bullet"
                         | "data-fell-reader-list-intro"
+                        | "data-fell-reader-list-continuation"
                         | "data-fell-reader-decimal"
                         | "data-fell-reader-root-list"
                         | "data-fell-reader-image"

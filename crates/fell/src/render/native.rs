@@ -1130,11 +1130,12 @@ fn render_child_blocks(
         let layout = later(layout, index, lead);
         let child = render_block_at(block, context, layout, probes.map(|probes| (probes, index)));
         if index > 0 {
+            let previous = &blocks[index - 1];
             let gap = nested_list_gap
-                .filter(|_| matches!(block, Block::List { .. }))
-                .unwrap_or_else(|| {
-                    gap_between(&blocks[index - 1], block, body_size, paragraph_gap)
-                });
+                .filter(|_| {
+                    matches!(block, Block::List { .. }) || matches!(previous, Block::List { .. })
+                })
+                .unwrap_or_else(|| gap_between(previous, block, body_size, paragraph_gap));
             if gap != paragraph_gap {
                 return div()
                     .mt(px(gap - paragraph_gap))

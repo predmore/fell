@@ -380,6 +380,9 @@ pub fn plain_list_runs(body: &str) -> Vec<(Range<usize>, Vec<Block>)> {
                 .and_then(|before| before.rsplit('\n').next())
                 .is_none_or(|before| before.trim().is_empty())
             && lines
+                .peek()
+                .is_some_and(|(_, next)| next.starts_with("2. "))
+            && lines
                 .clone()
                 .take_while(|(_, line)| !line.trim().is_empty())
                 .enumerate()
@@ -467,6 +470,7 @@ mod tests {
             blocks.as_slice(),
             [Block::List { ordered: true, start: 1, items, .. }] if items.len() == 2
         ));
+        assert!(plain_list_runs("1. See attached.").is_empty());
         assert!(plain_list_runs("1. One line.\n\n2. Another paragraph.").is_empty());
         assert!(plain_list_runs("1. Radio.\n3. Shoes.").is_empty());
         assert!(plain_list_runs("    1. An indented line.").is_empty());
