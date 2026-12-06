@@ -26,6 +26,15 @@ The before-centering captures use `25121615`. Each pair shows the same search re
 | Silt & Spindle | [Before](before-centering/1440-newsletter.png) · [After](after/1440-newsletter.png) | [Before](before-centering/1920-newsletter.png) · [After](after/1920-newsletter.png) | [Before](before-centering/760-newsletter.png) · [After](after/760-newsletter.png) |
 | Northpine Outfitters | [Before](before-centering/1440-northpine.png) · [After](after/1440-northpine.png) | [Before](before-centering/1920-northpine.png) · [After](after/1920-northpine.png) | [Before](before-centering/760-northpine.png) · [After](after/760-northpine.png) |
 
+## Newsletters laid out at the reader frame width
+
+The 560 px Silt & Spindle card and the 600 px Northpine card use their authored centering. At all three sizes the left and right gutters match within one pixel. The newsletters' own backgrounds, the remote-image banner and the reply bar span the frame. Each capture was checked against the subject and the rendered newsletter.
+
+| Newsletter | 1440 × 900 | 1920 × 1080 | 760 × 900 |
+| --- | --- | --- | --- |
+| Silt & Spindle | [1440](after-frame-web/1440-newsletter.png) | [1920](after-frame-web/1920-newsletter.png) | [760](after-frame-web/760-newsletter.png) |
+| Northpine Outfitters | [1440](after-frame-web/1440-northpine.png) | [1920](after-frame-web/1920-northpine.png) | [760](after-frame-web/760-northpine.png) |
+
 ## Verification with the automatic list split
 
 At 1920 × 1080, the automatic list is 600 px wide. The reader frame starts 32 px from the divider and stops at 1080 px. Silt & Spindle has 259 px of space on each side inside that frame.
