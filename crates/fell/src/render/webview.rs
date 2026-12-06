@@ -3089,6 +3089,8 @@ mod tests {
             border: 0x414868,
             inset: false,
         };
+        let line_height = fell_render::reader_line_height(style.size);
+        let intro_to_list = line_height + fell_render::reader_paragraph_gap(style.size);
         for (available, width, wrapped_lines) in [(600., 600, 4), (430., 430, 5)] {
             let shot = colorless_snapshot(
                 body.web.page_with_style("light", Some(&style), |_| None),
@@ -3099,7 +3101,7 @@ mod tests {
             };
             let [intro_x, intro_y, ..] = css_rect(&shot, intro.rects[0]);
             let [item_x, item_y, ..] = css_rect(&shot, item.rects[0]);
-            assert_eq!(item_y - intro_y, 46.);
+            assert_eq!(item_y - intro_y, intro_to_list);
             assert_eq!(item_x - intro_x, 24.);
             assert_eq!(route.rects.len(), wrapped_lines, "{width}px");
             let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, available);
@@ -3122,10 +3124,10 @@ mod tests {
         let authored =
             format!("<style>ul {{ padding-inline-start: 52px; margin-top: 12px }}</style>{html}");
         for (source, indent, gap) in [
-            (&ordered, 24., 46.),
-            (&spacer, 24., 46.),
-            (&reset, 24., 22.),
-            (&authored, 52., 34.),
+            (&ordered, 24., intro_to_list),
+            (&spacer, 24., intro_to_list),
+            (&reset, 24., line_height),
+            (&authored, 52., line_height + 12.),
         ] {
             let body = prepare(source);
             let shot = colorless_snapshot(
@@ -3148,7 +3150,7 @@ mod tests {
                 let [intro_x, intro_y, ..] = css_rect(&shot, shot.links[0].rects[0]);
                 let [item_x, item_y, ..] = css_rect(&shot, shot.links[1].rects[0]);
                 assert!((42. ..=43.).contains(&(item_x - intro_x)));
-                assert_eq!(item_y - intro_y, 46.);
+                assert_eq!(item_y - intro_y, intro_to_list);
                 let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, width as f32);
                 assert_eq!(native, web, "{width}px");
             }
@@ -3209,7 +3211,7 @@ mod tests {
             inset: false,
         };
         let paragraphs = "<p>First paragraph.</p><p>Second paragraph.</p>";
-        let reset = format!("<style>* {{ margin: 0 }}</style>{paragraphs}");
+        let reset = format!("<style>p {{ margin: 0 }}</style>{paragraphs}");
         let [[plain, plain_estimate], [reset, reset_estimate]] =
             [paragraphs, &reset].map(|source| {
                 let mail = fell_render::WebMail::prepare(source);
@@ -3220,7 +3222,7 @@ mod tests {
                     .unwrap();
                 [shot.display_height(430.), estimate]
             });
-        assert!(plain - reset >= 24.);
+        assert_eq!(plain - reset, fell_render::reader_paragraph_gap(style.size));
         // The estimator adds the same safety allowance to each uncollapsed page.
         assert_eq!(plain - reset, plain_estimate - reset_estimate);
     }
