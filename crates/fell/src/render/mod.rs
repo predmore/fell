@@ -155,7 +155,6 @@ impl Reader {
                 })
                 .await;
             let image = webview::render(webview::WebRequest {
-                viewport_width: None,
                 html,
                 width,
                 background,
@@ -548,7 +547,7 @@ pub(crate) fn web_snapshot(
             drawn_width,
             wide_document: snapshot.wide.then(|| (Arc::from(id), snapshot.css_width)),
         });
-    let image = if drawn_width > width + 0.5 {
+    let image = if snapshot.wide && drawn_width > width + 0.5 {
         let paper = snapshot.last_row_color.unwrap_or(fill);
         let edge = |left: bool| {
             let paper = gpui::Hsla {
@@ -623,7 +622,11 @@ pub(crate) fn web_snapshot(
                     ),
             )
     } else {
-        image.children(overlay)
+        // Clip the previous frame's raster while a resize capture is pending.
+        div()
+            .w(px(width))
+            .overflow_hidden()
+            .child(image.w(px(drawn_width)).children(overlay))
     };
     div().child(image).when(snapshot.clipped, |body| {
         body.child(continuation.unwrap_or_else(|| {

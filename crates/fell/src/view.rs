@@ -7355,8 +7355,7 @@ impl Render for Inbox {
         if !picker_holds_reader {
             self.painted_reader = panes.1.then_some(reader);
         }
-        self.web_mail.viewport_width =
-            Some(reader.columns.header.width.round().clamp(1., 1600.) as i32);
+        self.web_mail.viewport_width = Some(reader.columns.card.width.round().max(1.) as i32);
         let reveal_attachment = if reflow.is_some() && reveal_attachment {
             self.reveal_attachment = true;
             false
@@ -7622,7 +7621,7 @@ impl Render for Inbox {
                     &self.session.quotes_open,
                 ),
                 &self.theme,
-                reader.columns.header.width,
+                reader.columns.card.width,
                 (self.motion.motion, now, real),
                 cx,
             )
@@ -7631,7 +7630,7 @@ impl Render for Inbox {
                 self.web_mail.prefetch(
                     self.session.messages.get(self.session.message_cursor),
                     &self.theme,
-                    reader.columns.header.width,
+                    reader.columns.card.width,
                     cx,
                 );
             } else {
@@ -14740,7 +14739,7 @@ fn expanded_message(
                     .web
                     .get(&message.id)
                     .filter(|_| live.0)
-                    .and_then(|frame| frame.view_action(columns.card.width))
+                    .and_then(web_mail::Frame::view_action)
                     .map(|label| WebHeaderAction {
                         label,
                         inbox: cx.entity().downgrade(),
@@ -15185,12 +15184,9 @@ fn web_message_body(
         None
     };
     let mut layer = |shown: &Body, live, probes: Option<&NativeBodyProbes>| match shown {
-        Body::Placeholder => web_placeholder(
-            theme,
-            message,
-            web_mail::paper_column(body, folds.columns.card, theme.ui_px, web.selected_wide),
-            web.placeholder_height,
-        ),
+        Body::Placeholder => {
+            web_placeholder(theme, message, folds.columns.card, web.placeholder_height)
+        }
         Body::StoredText => native_link_scope(&message.id)
             .child(plain_message_body(
                 theme,
@@ -15238,7 +15234,7 @@ fn web_message_body(
             }
         }
         Body::Web(picture) => {
-            let paper = web_mail::snapshot_column(picture, folds.columns.card);
+            let column = folds.columns.card;
             let continuation = picture.clipped.then(|| {
                 let id = message.id.clone();
                 crate::render::web_continuation_row(
@@ -15276,7 +15272,7 @@ fn web_message_body(
                 .children(handoff.as_ref().map(crate::render::ImageHandoff::web_probe))
                 .child(crate::render::web_snapshot(
                     picture,
-                    paper.width,
+                    column.width,
                     folds.fill,
                     theme.dimmed,
                     live.then_some((message.id.as_str(), theme.accent)),
@@ -15305,7 +15301,7 @@ fn web_message_body(
                 })
                 .when(picture.clipped && live, |snapshot| {
                     let geometry = web.snapshot_geometry.clone();
-                    let height = picture.display_height(paper.width);
+                    let height = picture.display_height(column.width);
                     snapshot.child(
                         gpui::canvas(
                             move |bounds, window, _| {
@@ -15328,7 +15324,7 @@ fn web_message_body(
                     ElementId::from("snapshot-body"),
                     message.id.clone(),
                 )))
-                .child(paper.place(snapshot))
+                .child(column.place(snapshot))
                 .when(!picture.fallback_links.is_empty(), |card| {
                     card.child(div().mt(px(7.)).child(crate::render::blocks_column_spaced(
                         &picture.fallback_links,
@@ -15893,10 +15889,9 @@ pub(crate) fn gmail_reply_geometry(
                     div()
                         .text_size(px(theme.ui_px))
                         .when(web, |reply| {
-                            let paper = web_mail::snapshot_column(snapshot, columns.card);
-                            reply.child(paper.place(crate::render::web_snapshot(
+                            reply.child(columns.card.place(crate::render::web_snapshot(
                                 snapshot,
-                                paper.width,
+                                columns.card.width,
                                 theme.surface,
                                 theme.dimmed,
                                 None,

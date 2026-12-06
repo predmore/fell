@@ -50,19 +50,11 @@ pub(crate) fn wide_display_scale(card: f32, document: f32) -> f32 {
 }
 
 impl Snapshot {
-    pub(crate) fn slot_width(&self, frame: f32) -> f32 {
-        if self.wide {
-            frame
-        } else {
-            self.css_width.min(frame)
-        }
-    }
-
     pub fn display_width(&self, card: f32) -> f32 {
         if self.wide {
             self.css_width * wide_display_scale(card, self.css_width)
         } else {
-            card
+            self.css_width
         }
     }
 
@@ -95,7 +87,6 @@ struct Document {
     height: i32,
     scroll_width: u32,
     capture_width: u32,
-    surface_width: u32,
     pixel_ratio: f32,
     gutters: [u32; 2],
     paper: [Option<u32>; 2],
@@ -127,7 +118,6 @@ impl WebOutput {
 pub(crate) struct WebRequest {
     pub html: String,
     pub width: i32,
-    pub viewport_width: Option<i32>,
     pub background: Option<u32>,
     pub output: WebOutput,
 }
@@ -191,25 +181,17 @@ struct Load {
     settling: bool,
     background: Option<u32>,
     width: i32,
-    paper_width: i32,
     output: WebOutput,
 }
 
 impl Load {
-    fn new(
-        reply: Reply,
-        background: Option<u32>,
-        width: i32,
-        paper_width: i32,
-        output: WebOutput,
-    ) -> Self {
+    fn new(reply: Reply, background: Option<u32>, width: i32, output: WebOutput) -> Self {
         Self {
             reply,
             cancel: gtk::gio::Cancellable::new(),
             settling: false,
             background,
             width,
-            paper_width,
             output,
         }
     }
@@ -316,24 +298,15 @@ fn run(rx: glib::Receiver<()>, queue: Arc<JobQueue>) -> Result<(), Box<dyn std::
         let budget = job.request.load_budget();
         let WebRequest {
             html,
-            width: paper_width,
-            viewport_width,
+            width,
             background,
             output,
         } = job.request;
-        let width = viewport_width.unwrap_or(paper_width);
         widget.set_zoom_level(1.);
         widget.set_size_request(width, 1);
         window.resize(width, UNLAID_HEIGHT);
         styles.remove_all_style_sheets();
-        let image_limit = fell_render::WebMail::image_height_limit(paper_width as f32);
-        // Keep the outer viewport for media queries and viewport units. The
-        // document still lays out at its paper width and starts at x = 0.
-        let paper = if paper_width < width {
-            format!(":root {{ max-width: {paper_width}px !important; margin-inline: 0 !important; }}")
-        } else {
-            String::new()
-        };
+        let image_limit = fell_render::WebMail::image_height_limit(width as f32);
         let root = background.map_or_else(
             || "background-color: transparent".into(),
             |color| format!("background-color: #{color:06x}"),
@@ -341,7 +314,6 @@ fn run(rx: glib::Receiver<()>, queue: Arc<JobQueue>) -> Result<(), Box<dyn std::
         styles.add_style_sheet(&UserStyleSheet::new(
             &format!(
                 ":root {{ {root}; }}
-                 {paper}
                  img, span[data-fell-image-tile] {{ min-height: 0 !important; max-height: {image_limit}px !important; }}
                  body[data-fell-collapsed] [data-fell-folded] {{ display: none !important; }}
                  html::-webkit-scrollbar {{ display: none; }}"
@@ -358,7 +330,7 @@ fn run(rx: glib::Receiver<()>, queue: Arc<JobQueue>) -> Result<(), Box<dyn std::
             channel(0),
             f64::from(u8::from(background.is_some())),
         ));
-        let load = Load::new(job.reply, background, width, paper_width, output);
+        let load = Load::new(job.reply, background, width, output);
         let cancellable = load.cancel.clone();
         *active.borrow_mut() = Some(load);
         widget.load_html(&html, None);
@@ -403,7 +375,6 @@ impl TestWorker {
         *self.active.borrow_mut() = Some(Load::new(
             job.reply,
             job.request.background,
-            job.request.viewport_width.unwrap_or(job.request.width),
             job.request.width,
             job.request.output,
         ));
@@ -447,7 +418,7 @@ fn wait_for_images(
     // visible paint. Wait for resource completion and force rasterization
     // with a canvas read before giving the document a chance to paint.
     const READY: &str = r#"
-        ((requestedWidth, requestedHeight, paperWidth, collectLinks, readableWidth, wide) => {
+        ((requestedWidth, requestedHeight, collectLinks, wide) => {
             // WebKit may see the previous GTK allocation until the resize
             // reaches its process. Wait for this job's CSS viewport.
             const root = document.documentElement;
@@ -519,22 +490,17 @@ fn wait_for_images(
             // A full-document capture allocates its surface before Rust can
             // inspect or downsample it. Reject widths outside our raster budget.
             const body = document.body;
-            const surfaceWidth = Math.max(root.scrollWidth, body.scrollWidth);
-            const narrowerPaper = paperWidth < requestedWidth;
-            const width = narrowerPaper && surfaceWidth <= viewportWidth
-                ? Math.max(paperWidth, Math.ceil(body.getBoundingClientRect().left + body.scrollWidth))
-                : surfaceWidth;
+            const width = Math.max(root.scrollWidth, body.scrollWidth);
             const widthLimit = wide ? 2 * __WIDTH_LIMIT__ : __WIDTH_LIMIT__;
             const height = Math.max(1, root.scrollHeight, body.scrollHeight);
             const clipped = !wide && height > __HEIGHT_LIMIT__;
-            if (!clipped && width > widthLimit) return -1;
-            const visibleWidth = narrowerPaper ? Math.min(paperWidth, root.clientWidth) : root.clientWidth;
-            const captureWidth = clipped ? visibleWidth : width;
+            if (!clipped && (width > widthLimit || (!wide && width > viewportWidth))) return -1;
+            const captureWidth = clipped ? root.clientWidth : width;
             const losesColumns = clipped && width > captureWidth;
             let leftGutter = 0;
             let rightGutter = 0;
             let paper = [null, null];
-            if ((!clipped && width > visibleWidth) || (losesColumns && requestedHeight === __HEIGHT_LIMIT__)) {
+            if ((!clipped && width > viewportWidth) || (losesColumns && requestedHeight === __HEIGHT_LIMIT__)) {
                 // For a clipped page that would lose columns, these gutters
                 // describe the prospective Wide view raster only.
                 const limit = clipped ? 2 * __WIDTH_LIMIT__ : widthLimit;
@@ -558,7 +524,6 @@ fn wait_for_images(
                     paper = [bodyPaper, bodyPaper ?? color(getComputedStyle(root).backgroundColor)];
                 }
             }
-            if (!clipped && width + leftGutter + rightGutter > readableWidth) return -1;
             const links = [];
             const scrollAnchors = [];
             const remoteRasters = [];
@@ -725,7 +690,6 @@ fn wait_for_images(
                 }
             }
             return {height, scroll_width: width, capture_width: captureWidth,
-                surface_width: clipped ? root.clientWidth : surfaceWidth,
                 pixel_ratio: window.devicePixelRatio, gutters: [leftGutter, rightGutter],
                 paper, links, scroll_anchors: scrollAnchors, remote_rasters: remoteRasters, resume_heading: resumeHeading};
         })
@@ -744,23 +708,16 @@ fn wait_for_images(
             .replace("__CLIP_FADE__", &super::CLIP_FADE_HEIGHT.to_string())
     });
     let view = widget.clone();
-    let Some((width, paper_width, output)) = active
+    let Some((width, output)) = active
         .borrow()
         .as_ref()
-        .map(|load| (load.width, load.paper_width, load.output))
+        .map(|load| (load.width, load.output))
     else {
         return;
     };
     let height = capture_height.unwrap_or(UNLAID_HEIGHT);
-    let readable = if output.wide {
-        (2 * fell_render::WEB_SNAPSHOT_WIDTH_LIMIT) as f32
-    } else {
-        fell_render::web_snapshot_readable_width(paper_width as f32)
-    };
     let wide = output.wide;
-    let ready = format!(
-        "{ready}({width}, {height}, {paper_width}, {collect_geometry}, {readable}, {wide})"
-    );
+    let ready = format!("{ready}({width}, {height}, {collect_geometry}, {wide})");
     widget.run_javascript_in_world(
         &ready,
         "fell-snapshot",
@@ -1116,16 +1073,15 @@ fn surface_image(
         return None;
     };
     let css_width = document.capture_width;
-    let pixel_scale = width as f32 / document.surface_width.max(1) as f32;
-    let cropped_width = ((css_width as f32 * pixel_scale).round() as u32).min(width);
+    let pixel_scale = width as f32 / css_width.max(1) as f32;
     let [left, right] = document
         .gutters
         .map(|gutter| (gutter as f32 * pixel_scale).round() as u32);
-    if wide && !super::native::raster_allowed(cropped_width + left + right, height) {
+    if wide && !super::native::raster_allowed(width + left + right, height) {
         return None;
     }
-    let (dst_w, dst_h) = super::native::fit_snapshot(cropped_width + left + right, height);
-    let source_width = (cropped_width + left + right) as usize;
+    let (dst_w, dst_h) = super::native::fit_snapshot(width + left + right, height);
+    let source_width = (width + left + right) as usize;
     let left = left as usize;
     let paper = document.paper.map(|color| {
         let color = color.or(background);
@@ -1135,7 +1091,7 @@ fn surface_image(
     let opaque_pixels = image.format() == gtk::cairo::Format::Rgb24;
     let stride = image.stride() as usize;
     let data = image.data().ok()?;
-    let src_w = cropped_width as usize;
+    let src_w = width as usize;
     let src_h = height as usize;
     let dst_w_us = dst_w as usize;
     let dst_h_us = dst_h as usize;
@@ -1292,15 +1248,93 @@ fn snapshot_links(
 }
 
 #[cfg(test)]
-pub(crate) use tests::run_webkit_test;
-
-#[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
     use std::net::{TcpListener, UdpSocket};
 
     use super::*;
     use base64::Engine;
+
+    #[test]
+    fn responsive_mail_uses_the_full_reader_frame() {
+        run_webkit_test(
+            "render::webview::tests::responsive_mail_uses_the_full_reader_frame",
+            || {
+                let mail = fell_render::WebMail::prepare(concat!(
+                    "<style>.paper { width:100%; max-width:600px; background:#273d35; text-align:left }",
+                    ".mobile { display:none }",
+                    "@media (max-width:600px) { .desktop {display:none} .mobile {display:block} }",
+                    "</style><body style='margin:0'><table width='100%' cellspacing='0' cellpadding='0'>",
+                    "<tr><td align='center'><div class='paper'>",
+                    "<a class='desktop' href='https://example.test/desktop'>Desktop story</a>",
+                    "<a class='mobile' href='https://example.test/mobile'>Mobile story</a>",
+                    "</div></td></tr></table></body>",
+                ));
+                for (width, link, left) in [(1000, "desktop", 200.), (600, "mobile", 0.)] {
+                    let picture = futures::executor::block_on(render(WebRequest {
+                        html: mail.page("light", |_| None),
+                        width,
+                        background: Some(0xffffff),
+                        output: WebOutput::FITTED,
+                    }))
+                    .unwrap()
+                    .expect("WebKit painted the newsletter");
+                    assert_eq!(picture.css_width, width as f32);
+                    assert_eq!(picture.display_width(700.), width as f32);
+                    let [visible] = picture.links.as_ref() else {
+                        panic!("expected one visible link");
+                    };
+                    assert_eq!(visible.href, format!("https://example.test/{link}"));
+                    let [x, ..] = css_rect(&picture, visible.rects[0]);
+                    assert!((x - left).abs() <= 1., "expected {left}px, got {x}px");
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn short_and_tall_mail_keep_all_columns_that_fit_the_frame() {
+        run_webkit_test(
+            "render::webview::tests::short_and_tall_mail_keep_all_columns_that_fit_the_frame",
+            || {
+                for tall in [false, true] {
+                    let tail = if tall {
+                        "<div style='height:8300px'></div>"
+                    } else {
+                        ""
+                    };
+                    let html = format!(
+                        "<body style='margin:0'><div style='width:600px'>\
+                         <div style='width:800px;height:60px;background:#7a163f'>\
+                         <a style='margin-left:700px' href='https://example.test/story'>Story</a>\
+                         </div>{tail}</div></body>"
+                    );
+                    let mail = fell_render::WebMail::prepare(&html);
+                    assert!(mail.snapshot_height(1000., None).is_ok());
+                    let capture = |width| {
+                        futures::executor::block_on(render(WebRequest {
+                            html: mail.page("light", |_| None),
+                            width,
+                            background: Some(0xffffff),
+                            output: WebOutput::FITTED,
+                        }))
+                    };
+                    let picture = capture(1000)
+                        .unwrap()
+                        .expect("WebKit painted the full frame");
+                    assert_eq!(picture.css_width, 1000.);
+                    assert_eq!(picture.clipped, tall);
+                    let [link] = picture.links.as_ref() else {
+                        panic!("expected the link outside the 600px box");
+                    };
+                    assert_eq!(link.href, "https://example.test/story");
+                    let [x, ..] = css_rect(&picture, link.rects[0]);
+                    assert!((x - 700.).abs() <= 1., "the link uses CSS coordinates");
+                    assert!(matches!(capture(700), Err(RenderError::TooWide)));
+                }
+            },
+        );
+    }
 
     fn contains_display_color(picture: &Snapshot, rgb: [u8; 3]) -> bool {
         picture
@@ -1313,44 +1347,6 @@ mod tests {
             .any(|&[blue, green, red, alpha]| alpha == 255 && [red, green, blue] == rgb)
     }
 
-    #[test]
-    fn responsive_mail_uses_the_reader_viewport_and_keeps_its_paper_width() {
-        run_webkit_test(
-            "render::webview::tests::responsive_mail_uses_the_reader_viewport_and_keeps_its_paper_width",
-            || {
-                let mail = fell_render::WebMail::prepare(concat!(
-                    "<style>",
-                    ".paper { width:100%; max-width:600px; background:#273d35; text-align:left }",
-                    ".mobile { display:none }",
-                    "@media (max-width:600px) { .desktop {display:none} .mobile {display:block} }",
-                    "</style>",
-                    "<table width='100%'><tr><td align='center'><div class='paper'>",
-                    "<a class='desktop' href='https://example.test/desktop'>Desktop story</a>",
-                    "<a class='mobile' href='https://example.test/mobile'>Mobile story</a>",
-                    "</div></td></tr></table>",
-                ));
-                for (viewport, link) in [(Some(1000), "desktop"), (None, "mobile")] {
-                    let picture = futures::executor::block_on(render(WebRequest {
-                        html: mail.page("light", |_| None),
-                        width: 600,
-                        viewport_width: viewport,
-                        background: Some(0xffffff),
-                        output: WebOutput::FITTED,
-                    }))
-                    .unwrap()
-                    .expect("WebKit painted the newsletter");
-                    assert_eq!(picture.css_width, 600.);
-                    let [visible] = picture.links.as_ref() else {
-                        panic!("expected one visible link");
-                    };
-                    assert_eq!(visible.href, format!("https://example.test/{link}"));
-                    let [x, ..] = css_rect(&picture, visible.rects[0]);
-                    assert!(x < 20., "the paper starts at the left edge, x={x}");
-                }
-            },
-        );
-    }
-
     // Link rectangles are stored in raster pixels, including WebKit's
     // backing scale and any downsampling. Compare their CSS geometry.
     fn css_rect(picture: &Snapshot, rect: [f32; 4]) -> [f32; 4] {
@@ -1360,7 +1356,6 @@ mod tests {
 
     fn estimate_covers_snapshot(label: &str, mail: &fell_render::WebMail, width: i32) -> Snapshot {
         let picture = futures::executor::block_on(render(WebRequest {
-            viewport_width: None,
             html: mail.page("light", |_| None),
             width,
             background: Some(0xffffff),
@@ -1380,7 +1375,6 @@ mod tests {
         let queue = JobQueue::default();
         let [first, second, third] = ["first", "second", "third"].map(|html| {
             queue.submit(WebRequest {
-                viewport_width: None,
                 html: html.into(),
                 width: 440,
                 background: Some(0xffffff),
@@ -1425,7 +1419,6 @@ mod tests {
                 );
                 let render = |html| {
                     futures::executor::block_on(render(WebRequest {
-                        viewport_width: None,
                         html,
                         width: 440,
                         background: Some(0xffffff),
@@ -1500,7 +1493,6 @@ mod tests {
                                 <p>Work<b>bench</b></p>"#,
                         );
                         futures::executor::block_on(render(WebRequest {
-                            viewport_width: None,
                             html,
                             width: 440,
                             background: Some(0xffffff),
@@ -1529,7 +1521,6 @@ mod tests {
             "render::webview::tests::webkit_selection_keeps_flex_and_grid_rows",
             || {
                 let picture = futures::executor::block_on(render(WebRequest {
-                    viewport_width: None,
                     html: r#"<div style="display:flex"><b>THE LAKESIDE DISPATCH</b><span>No. 42</span></div>
                         <div style="display:flex;flex-wrap:wrap;width:140px"><span style="width:60px">East</span><span style="width:60px">Pier</span><span style="width:90px">Tomorrow</span></div>
                         <div style="display:grid;grid-template-columns:repeat(2,1fr)"><b>Name</b><span>Ada</span><b>Time</b><span>Today</span></div>
@@ -1575,7 +1566,6 @@ mod tests {
                 html.push_str("<footer>End of the dispatch.</footer>");
                 expected.push_str("End of the dispatch.");
                 let picture = futures::executor::block_on(render(WebRequest {
-                    viewport_width: None,
                     html,
                     width: 440,
                     background: Some(0xffffff),
@@ -1597,7 +1587,6 @@ mod tests {
             "render::webview::tests::webkit_selection_respects_pointer_disabled_clip_paths_at_wide_offsets",
             || {
                 let picture = futures::executor::block_on(render(WebRequest {
-                    viewport_width: None,
                     html: r#"<div style="width:1400px;font:16px/24px monospace">
                         <p style="clip-path:circle(80px at 64px 12px);pointer-events:none">Harbour<span style="margin-left:180px">Masked</span></p>
                         <p style="clip-path:circle(80px at 64px 12px);margin-left:650px;pointer-events:none!important">Ferry<span style="margin-left:180px">Secret</span></p>
@@ -1628,7 +1617,6 @@ mod tests {
             "render::webview::tests::webkit_selection_measures_proportional_graphemes",
             || {
                 let picture = futures::executor::block_on(render(WebRequest {
-                    viewport_width: None,
                     html: "<body style='font:32px sans-serif'><p>i\u{301}llWW</p><p dir='rtl'>וולשמ</p></body>"
                         .into(),
                     width: 440,
@@ -1672,7 +1660,6 @@ mod tests {
                     },
                 ] {
                     let picture = futures::executor::block_on(render(WebRequest {
-                        viewport_width: None,
                         html: html.into(),
                         width: 440,
                         background: Some(0xffffff),
@@ -1711,7 +1698,6 @@ mod tests {
                     inset: true,
                 };
                 let picture = futures::executor::block_on(render(WebRequest {
-                    viewport_width: None,
                     html: mail.page_with_style("light", Some(&text), |_| None),
                     width: 440,
                     background: Some(0xffffff),
@@ -1738,7 +1724,6 @@ mod tests {
                     <ol start="2147483647"><li>Next crossing</li><li>Return crossing</li></ol>
                     <ol start="-2147483648" reversed><li>Monday</li><li>Sunday</li></ol>"#;
                 let picture = futures::executor::block_on(render(WebRequest {
-                    viewport_width: None,
                     html: html.into(),
                     width: 440,
                     background: Some(0xffffff),
@@ -1794,7 +1779,6 @@ mod tests {
                     </body></html>"#;
                 for scale in [1., 1.25, 2.] {
                     let picture = futures::executor::block_on(render(WebRequest {
-                        viewport_width: None,
                         html: html.into(),
                         width: 440,
                         background: Some(0xffffff),
@@ -1849,7 +1833,6 @@ mod tests {
                     assert!(y + h < picture.height * picture.css_width / picture.width);
                 }
                 let clipped = futures::executor::block_on(render(WebRequest {
-                    viewport_width: None,
                     html: "<p>Visible text</p><p style='margin-top:9000px'>Off the snapshot</p>"
                         .into(),
                     width: 440,
@@ -1862,7 +1845,6 @@ mod tests {
                 assert_eq!(clipped.text.unwrap().text.as_ref(), "Visible text");
 
                 let animated = futures::executor::block_on(render(WebRequest {
-                    viewport_width: None,
                     html: r#"<style>
                         @keyframes across { from {left:0} to {left:240px} }
                         #moving {position:absolute;top:40px;animation:across 800ms linear infinite;
@@ -1892,7 +1874,6 @@ mod tests {
                 assert!(red.all(|x| x >= left - 2. && x <= left + width + 2.));
 
                 let revealed = futures::executor::block_on(render(WebRequest {
-                    viewport_width: None,
                     html: r#"<style>
                         @keyframes reveal { from {opacity:0} to {opacity:1} }
                         @media (min-height:150px) {
@@ -1911,7 +1892,7 @@ mod tests {
         );
     }
 
-    pub(crate) fn run_webkit_test(test: &str, check: fn()) {
+    fn run_webkit_test(test: &str, check: fn()) {
         use fell_core::test_support::skip_unless_available;
 
         const CHILD: &str = "FELL_WEBKIT_CORPUS_CHILD";
@@ -1994,7 +1975,6 @@ mod tests {
                 );
                 assert!(matches!(
                     futures::executor::block_on(render(WebRequest {
-                        viewport_width: None,
                         html: beyond_raster_limit.page("light", |_| None),
                         width: 432,
                         background: None,
@@ -2015,7 +1995,6 @@ mod tests {
                 ));
                 for device in [1., 1.25, 2.] {
                     let photo = futures::executor::block_on(render(WebRequest {
-                        viewport_width: None,
                         html: mail.page("light", |_| None),
                         width: 530,
                         background: Some(0xffffff),
@@ -2059,7 +2038,6 @@ mod tests {
                 };
                 let snapshot = |mail: &fell_render::WebMail, width, output| {
                     futures::executor::block_on(render(WebRequest {
-                        viewport_width: None,
                         html: mail.page("light", |_| None),
                         width,
                         background: Some(0xffffff),
@@ -2219,7 +2197,6 @@ mod tests {
         );
         let start = super::super::proxy::requests();
         let picture = futures::executor::block_on(render(WebRequest {
-            viewport_width: None,
             html,
             width: 440,
             background: Some(0xffffff),
@@ -2252,7 +2229,6 @@ mod tests {
             assert!(
                 matches!(
                     futures::executor::block_on(render(WebRequest {
-                        viewport_width: None,
                         html: too_wide.page("light", |_| None),
                         width: 440,
                         background: Some(0xffffff),
@@ -2264,16 +2240,10 @@ mod tests {
             );
         }
 
-        // A 490px window has a 432px card. The web view keeps snapshots at
-        // 60% scale or larger, and the newsletter adds its own paper inset.
+        // A fixed table fits at its authored width or switches to Wide view.
         for width in [432, 500] {
-            for (newsletter, accepted) in [
-                (600, true),
-                (650, true),
-                (700, width != 432),
-                (1200, false),
-                (2400, false),
-            ] {
+            for newsletter in [400, 450, 600, 1200, 2400] {
+                let accepted = newsletter + 14 <= width;
                 let mail = fell_render::WebMail::prepare(&format!(
                     "<table width='{newsletter}' bgcolor='white' cellspacing='0'><tr><td>Harbor news</td></tr></table>"
                 ));
@@ -2283,7 +2253,6 @@ mod tests {
                     accepted
                 );
                 let result = futures::executor::block_on(render(WebRequest {
-                    viewport_width: None,
                     html: mail.page("light", |_| None),
                     width,
                     background: Some(0xffffff),
@@ -2300,7 +2269,6 @@ mod tests {
                         "{newsletter}px in a {width}px card"
                     );
                     let wide = futures::executor::block_on(render(WebRequest {
-                        viewport_width: None,
                         html: mail.page("light", |_| None),
                         width,
                         background: Some(0xffffff),
@@ -2352,7 +2320,7 @@ mod tests {
         );
 
         let calibration = [
-            ("inline-styled ESP table", 493, String::from(
+            ("inline-styled ESP table", 640, String::from(
             r#"<style>.masthead {display:flex;gap:12px}</style>
             <table role="presentation" width="100%" cellspacing="0" style="background:#f3f0e8;color:#263950">
             <tr><td style="padding:20px 22px 16px;font:14px sans-serif">
@@ -2411,7 +2379,7 @@ mod tests {
                 r#"<style>p {{margin:0}} a:hover {{display:none}} img {{border:0}}</style>{}"#,
                 r#"<p style="text-align:left;font-family:serif;font-weight:normal"><a href="https://example.test">Around town</a> this week.</p>"#.repeat(8),
             )),
-            ("retail", 600, include_str!("../../../fell-render/fixtures/corpus/esp-marketing.html").into()),
+            ("retail", 680, include_str!("../../../fell-render/fixtures/corpus/esp-marketing.html").into()),
             ("ordinary newsletter", 680, include_str!("../../../fell-render/fixtures/web-newsletter.html").into()),
             ("newsletter with grouped breakpoints", 499, include_str!("../../../fell-render/fixtures/web-responsive-newsletter.html").into()),
             ("white article", 440, include_str!("../../../fell-render/fixtures/web-white-article.html").into()),
@@ -2419,17 +2387,17 @@ mod tests {
                 r#"<article><h1 style="margin:0 0 12px">A walk along the lake</h1>{}</article>"#,
                 "<p>On Saturday the first ferry left the harbor just after sunrise. The new footpath now follows the water from the boat landing to the old railway bridge.</p>".repeat(18),
             )),
-            ("fixed-width article", 493, include_str!("../../../fell-render/fixtures/web-fixed-article.html").into()),
-            ("SendGrid", 493, include_str!("../../../fell-render/fixtures/web-sendgrid.html").into()),
-            ("nested fixed cells", 493, include_str!("../../../fell-render/fixtures/web-nested-fixed.html").into()),
-            ("oversubscribed fixed cells", 493, include_str!("../../../fell-render/fixtures/web-nested-fixed.html")
+            ("fixed-width article", 640, include_str!("../../../fell-render/fixtures/web-fixed-article.html").into()),
+            ("SendGrid", 640, include_str!("../../../fell-render/fixtures/web-sendgrid.html").into()),
+            ("nested fixed cells", 680, include_str!("../../../fell-render/fixtures/web-nested-fixed.html").into()),
+            ("oversubscribed fixed cells", 700, include_str!("../../../fell-render/fixtures/web-nested-fixed.html")
                 .replace("padding:18px 10px 22px", "padding:18px 30px 22px")) ,
             ("oversized attribute width", 493, include_str!("../../../fell-render/fixtures/web-oversized-width.html").into()),
             ("oversized pixel minimum", 493, include_str!("../../../fell-render/fixtures/web-oversized-width.html")
                 .replace("width=\"100000\"", "").replace("style=\"background:#e8eeef", "style=\"min-width:100000px;background:#e8eeef")),
             ("oversized percentage minimum", 493, include_str!("../../../fell-render/fixtures/web-oversized-width.html")
                 .replace("width=\"100000\"", "").replace("style=\"background:#e8eeef", "style=\"min-width:100000%;background:#e8eeef")),
-            ("ESP grouped reset", 530, String::from(concat!(
+            ("ESP grouped reset", 640, String::from(concat!(
                 "<style>body, table, td { margin:0; padding:0 } p, h1, td { margin:0 } ",
                 ".card, .card:hover { height:400px } .card:hover { display:none }</style>",
                 r#"<table width="600" cellspacing="0" style="background:#e7e2d8"><tr><td class="card">"#,
@@ -2461,16 +2429,15 @@ mod tests {
                 fell_render::WebMail::calibration(&html)
             };
             let extra_widths: &[i32] = match label {
-                "inline-styled ESP table" => &[560],
+                "inline-styled ESP table" => &[960],
                 "desktop and mobile pair" => &[680],
                 "mobile reveal" => &[432, 490, 680],
                 "mobile reveal with padded columns" => &[490, 680],
-                "retail" => &[530, 680, 960],
+                "retail" => &[708, 960],
                 "newsletter with grouped breakpoints" => &[500],
-                "fixed-width article" | "SendGrid" => &[435, 472, 530, 960],
-                "nested fixed cells"
-                | "oversubscribed fixed cells"
-                | "oversized attribute width" => &[530, 960],
+                "fixed-width article" | "SendGrid" => &[708, 960],
+                "nested fixed cells" | "oversubscribed fixed cells" => &[960],
+                "oversized attribute width" => &[530, 960],
                 _ => &[],
             };
             for (scheme, background) in [("light", 0xffffff), ("dark", 0x24283b)] {
@@ -2478,7 +2445,6 @@ mod tests {
                 for width in std::iter::once(width).chain(extra_widths.iter().copied()) {
                     mail.prepare_width(width);
                     let picture = futures::executor::block_on(render(WebRequest {
-                        viewport_width: None,
                         html: if system_fonts {
                             mail.page(scheme, |_| None)
                         } else {
@@ -2503,7 +2469,7 @@ mod tests {
                         );
                     }
                     if matches!(label, "nested fixed cells" | "oversubscribed fixed cells") {
-                        assert_eq!(picture.css_width, width.max(668) as f32, "{label}");
+                        assert_eq!(picture.css_width, width as f32, "{label}");
                         assert!(picture.width >= picture.css_width, "{label}");
                     }
                     let delta = estimate - painted;
@@ -2532,11 +2498,10 @@ mod tests {
             "outside the 0–25px allowance: {outliers:?}"
         );
 
-        let dark_mail = |html| {
+        let dark_mail = |html, width| {
             let mail = fell_render::WebMail::prepare(html);
             let (scheme, background) = mail.appearance("dark", 0x24283b);
             let picture = futures::executor::block_on(render(WebRequest {
-                viewport_width: None,
                 html: mail.page_with_style(
                     scheme,
                     Some(&fell_render::WebTextStyle {
@@ -2549,26 +2514,33 @@ mod tests {
                     }),
                     |_| None,
                 ),
-                width: 440,
+                width,
                 background: mail.has_author_colors().then_some(background),
                 output: WebOutput::FITTED,
             }))
             .unwrap()
             .expect("WebKit painted mail in dark mode");
-            let estimate = mail.estimated_height(440.);
-            let height = picture.display_height(440.);
+            let estimate = mail.estimated_height(width as f32);
+            let height = picture.display_height(width as f32);
             assert!(estimate >= height, "{estimate}px < {height}px for {html}");
             picture
         };
-        let paper = dark_mail(concat!(
-            r##"<table width="600" bgcolor="#ffffff"><tr><td style="font:bold 24px sans-serif">"##,
-            r#"<div>News from the harbor</div><div style="color:#555">The ferry is open</div>"#,
-            r#"<div style="background:#e7e2d8"><a href="https://example.test">Timetable</a></div></td></tr></table>"#,
-        ));
-        let plain = dark_mail("<p>Bring the tide chart.</p><p>Meet at the harbor office.</p>");
-        let spaced = dark_mail(include_str!(
-            "../../../fell-render/fixtures/web-newline-spacers.html"
-        ));
+        let paper = dark_mail(
+            concat!(
+                r##"<table width="600" bgcolor="#ffffff"><tr><td style="font:bold 24px/31px sans-serif">"##,
+                r#"<div>News from the harbor</div><div style="color:#555">The ferry is open</div>"#,
+                r#"<div style="background:#e7e2d8"><a href="https://example.test">Timetable</a></div></td></tr></table>"#,
+            ),
+            640,
+        );
+        let plain = dark_mail(
+            "<p>Bring the tide chart.</p><p>Meet at the harbor office.</p>",
+            440,
+        );
+        let spaced = dark_mail(
+            include_str!("../../../fell-render/fixtures/web-newline-spacers.html"),
+            440,
+        );
         assert_eq!(plain.height, spaced.height);
         for (text, background) in [
             ([0, 0, 0], [255; 3]),
@@ -2585,6 +2557,7 @@ mod tests {
         }
         let personal = dark_mail(
             "<div><a href='https://example.test/'>Booked.</a> The hall opens at noon.</div>",
+            440,
         );
         assert!(personal.last_row_color.is_none());
         assert_eq!(personal.links.len(), 1);
@@ -2668,7 +2641,6 @@ mod tests {
         assert_eq!(padded(400) - default, 400.);
 
         let blank = futures::executor::block_on(render(WebRequest {
-            viewport_width: None,
             html: "<!doctype html><style>body { height: 240px; }</style>".into(),
             width: 360,
             background: Some(0xffffff),
@@ -2681,18 +2653,9 @@ mod tests {
     }
 
     fn colorless_snapshot(html: String, width: i32) -> Snapshot {
-        colorless_snapshot_in_viewport(html, width, None)
-    }
-
-    fn colorless_snapshot_in_viewport(
-        html: String,
-        width: i32,
-        viewport_width: Option<i32>,
-    ) -> Snapshot {
         futures::executor::block_on(render(WebRequest {
             html,
             width,
-            viewport_width,
             background: None,
             output: WebOutput::FITTED,
         }))
@@ -2851,11 +2814,13 @@ mod tests {
         ));
         assert!(mail.has_author_colors());
         let picture = futures::executor::block_on(render(WebRequest {
-            viewport_width: None,
             html: mail.page("light", |_| None),
             width: 500,
             background: Some(0xffffff),
-            output: WebOutput::FITTED,
+            output: WebOutput {
+                wide: true,
+                scale: 2.,
+            },
         }))
         .unwrap()
         .expect("author-coloured mail produced a snapshot");
@@ -2876,8 +2841,8 @@ mod tests {
             anchors,
             ["https://example.test/left", "https://example.test/right"]
         );
-        assert_eq!(css_rect(&picture, picture.links[0].rects[0])[0], 14.);
-        assert_eq!(css_rect(&picture, picture.links[1].rects[0])[0], 564.);
+        assert!((css_rect(&picture, picture.links[0].rects[0])[0] - 14.).abs() <= 1.);
+        assert!((css_rect(&picture, picture.links[1].rects[0])[0] - 564.).abs() <= 1.);
         assert_eq!(
             fell_render::StyledDocument::blocks_text(&picture.fallback_links),
             "Preferences"
@@ -3112,10 +3077,7 @@ mod tests {
         let prepare = |html| {
             crate::mail_body::prepare_html(html, &[("Subject".into(), "Re: Pier map".into())])
         };
-        // Give the Web paper its own bound so both readers wrap at the
-        // same measure even when the structural frame is wider.
-        let bounded = format!("<style>body {{ max-width:600px }}</style>{html}");
-        let body = prepare(&bounded);
+        let body = prepare(html);
         assert!(body.web.mapped_history());
         let style = fell_render::WebTextStyle {
             // GPUI's test shaper advances ASCII by 0.6 em. Use a WebKit face
@@ -3127,11 +3089,10 @@ mod tests {
             border: 0x414868,
             inset: false,
         };
-        for (available, width, wrapped_lines) in [(740., 600, 4), (430., 430, 5)] {
-            let shot = colorless_snapshot_in_viewport(
+        for (available, width, wrapped_lines) in [(600., 600, 4), (430., 430, 5)] {
+            let shot = colorless_snapshot(
                 body.web.page_with_style("light", Some(&style), |_| None),
                 width,
-                (available as i32 != width).then_some(available as i32),
             );
             let [intro, item, route] = shot.links.as_ref() else {
                 panic!("expected the intro, list item and route links");

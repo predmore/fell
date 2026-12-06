@@ -931,15 +931,15 @@ impl WebBodyPosition {
         &self,
         picture: &crate::render::webview::Snapshot,
         outgoing: Option<&crate::render::webview::Snapshot>,
-        frame: f32,
+        card: f32,
         replacement: bool,
         progress: f32,
     ) -> WebBodyProbes {
         WebBodyProbes {
             previous: self.clone(),
             body: LayoutSlot::default(),
-            raster: Rc::new(WebRasterGeometry::new(picture, frame)),
-            outgoing: outgoing.map(|picture| Rc::new(WebRasterGeometry::new(picture, frame))),
+            raster: Rc::new(WebRasterGeometry::new(picture, card)),
+            outgoing: outgoing.map(|picture| Rc::new(WebRasterGeometry::new(picture, card))),
             replacement,
             progress,
             revoked: None,
@@ -1082,8 +1082,7 @@ impl WebBodyProbes {
 }
 
 impl WebRasterGeometry {
-    fn new(picture: &crate::render::webview::Snapshot, frame: f32) -> Self {
-        let card = picture.slot_width(frame);
+    fn new(picture: &crate::render::webview::Snapshot, card: f32) -> Self {
         Self {
             image: Arc::downgrade(&picture.image),
             anchors: picture.scroll_anchors.clone(),
@@ -2267,7 +2266,7 @@ mod tests {
                 offset += delta;
             }
             let [outgoing_offset, incoming_offset] = probes.layer_offsets.get();
-            let see_line = |line, shift| body.top() + offset + px(line * card / 600.) + shift;
+            let see_line = |line, shift| body.top() + offset + px(line) + shift;
             let line = |raster: &Snapshot| raster.scroll_anchors[1].lines[0][0];
             let y = see_line(line(picture), incoming_offset);
             assert!(

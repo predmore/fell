@@ -410,7 +410,6 @@ fn positioned_link(
                         .w(rect.size.width)
                         .h(rect.size.height)
                         .id(ElementId::from((id.clone(), format!("link-fragment-{at}"))))
-                        .debug_selector(|| format!("mail-link-hit-{index}-{at}"))
                         .cursor(CursorStyle::PointingHand)
                         .when(focused, |hit| {
                             let clip = mask.left()..mask.right();
