@@ -17,4 +17,6 @@ The demo fixture is **Q1 offsite: venue, budget and agenda**. The before images 
 - [Full-width keyboard recording](after/1440-window-keys.mp4) shows `Ctrl-w |` and `Ctrl-w =` with Control held or released. See the [window which-key menu](after/1440-window-which-key.png) and the full-width reader at [1440 px](after/1440-full-width.png) and [1920 px](after/1920-full-width.png).
 - [Frame strip](after/1440-expand-frames.png) of `Enter` revealing earlier rows. This capture extends the fold duration tenfold using a temporary local change. The selected row stays at the same viewport height as Ruben’s header replaces the earlier-messages label.
 
+- [1440 px verification after rebasing](after/1440-thread12-post-rebase.png) on `cdc3112b`. The reader shows both the earlier-messages row and the quoted-history fold.
+
 [SHA-256 manifest](SHA256SUMS)
