@@ -2335,20 +2335,32 @@ impl Session {
             self.recipients_open.clear();
             return true;
         }
-        let cursor = self
+        let preserved = self
             .messages
             .get(self.message_cursor)
-            .and_then(|current| messages.iter().position(|message| message.id == current.id))
-            .unwrap_or(self.message_cursor);
-        let len = messages.len();
+            .and_then(|current| messages.iter().position(|message| message.id == current.id));
+        let cursor = preserved
+            .unwrap_or(self.message_cursor)
+            .min(messages.len().saturating_sub(1));
+        let rows = self.thread_folds.rows(&messages);
+        let cursor = if preserved.is_some()
+            && matches!(
+                rows.get(cursor),
+                Some(MessageRow::Earlier(_) | MessageRow::Hidden)
+            )
+            && self.message_at_row(self.message_cursor).is_some()
+        {
+            // Keep the selected header visible if sync grows its collapsed run.
+            self.thread_folds.reveal(&messages, cursor..cursor + 1);
+            cursor
+        } else {
+            visible_slot(&rows, cursor)
+        };
         for set in [&mut self.quotes_open, &mut self.recipients_open] {
             set.retain(|id| messages.iter().any(|message| &message.id == id));
         }
         self.messages = messages;
-        self.message_cursor = visible_slot(
-            &self.thread_folds.rows(&self.messages),
-            cursor.min(len.saturating_sub(1)),
-        );
+        self.message_cursor = cursor;
         if self.focused_attachment().is_none() {
             self.leave_attachments();
         }
@@ -7620,6 +7632,48 @@ mod tests {
         // the reader scrolled up, so another reply does not drive a landing.
         let newer = empty_message(true);
         assert!(!session.refresh_messages(vec![reply, newer], false));
+    }
+
+    #[test]
+    fn a_reread_keeps_the_selected_message_visible_when_a_run_grows() {
+        for position in 0..4 {
+            for arrival in [0, 4] {
+                let mut session = session();
+                session.pane = Pane::Conversation;
+                let mut messages: Vec<_> = (0..5).map(|index| empty_message(index == 4)).collect();
+                let selected = messages[position].id.clone();
+                session.set_messages(messages.clone());
+                session.message_cursor = position;
+                messages.insert(arrival, empty_message(false));
+
+                assert!(!session.refresh_messages(messages, true));
+                let cursor = session.message_cursor;
+                assert_eq!(session.messages[cursor].id, selected);
+                assert_eq!(
+                    session.thread_folds.rows(&session.messages)[cursor],
+                    MessageRow::Collapsed
+                );
+                assert_eq!(session.reply_target().unwrap().id, selected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reread_keeps_an_earlier_messages_row_folded_when_selected() {
+        let mut session = session();
+        session.pane = Pane::Conversation;
+        let mut messages: Vec<_> = (0..6).map(|index| empty_message(index == 5)).collect();
+        session.set_messages(messages.clone());
+        session.message_cursor = 1;
+        messages.insert(2, empty_message(false));
+
+        assert!(!session.refresh_messages(messages, true));
+        assert_eq!(session.message_cursor, 1);
+        assert_eq!(
+            session.thread_folds.rows(&session.messages)[1],
+            MessageRow::Earlier(3)
+        );
+        assert!(session.reply_target().is_none());
     }
 
     #[test]
