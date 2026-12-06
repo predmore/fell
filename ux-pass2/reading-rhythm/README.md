@@ -19,3 +19,5 @@ Search for the fixture by subject and use `Alt-l` to focus the conversation. Use
 - Visual selection with `v`, two forward paragraph motions, a backward paragraph motion and yank. [Recording](after/1440-paragraph-motions.mp4), [frame strip](after/1440-paragraph-motion-frames.png).
 - [Screenshot hashes](SHA256SUMS).
 - [Earlier 0.75 em comparison](https://github.com/predmore/fell/tree/a5b0662f3979ff540c45f87d0c11be4bf476a9b3/ux-pass2/reading-rhythm).
+
+The 1440 px letter was also opened by subject after rebasing onto the merged reader layout at `cdc3112b`. [Verification screenshot](rebased/1440-personal-letter.png).
