@@ -2266,7 +2266,7 @@ mod tests {
                 offset += delta;
             }
             let [outgoing_offset, incoming_offset] = probes.layer_offsets.get();
-            let see_line = |line, shift| body.top() + offset + px(line * card / 600.) + shift;
+            let see_line = |line, shift| body.top() + offset + px(line) + shift;
             let line = |raster: &Snapshot| raster.scroll_anchors[1].lines[0][0];
             let y = see_line(line(picture), incoming_offset);
             assert!(

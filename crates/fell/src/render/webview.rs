@@ -54,7 +54,7 @@ impl Snapshot {
         if self.wide {
             self.css_width * wide_display_scale(card, self.css_width)
         } else {
-            card
+            self.css_width
         }
     }
 
@@ -418,7 +418,7 @@ fn wait_for_images(
     // visible paint. Wait for resource completion and force rasterization
     // with a canvas read before giving the document a chance to paint.
     const READY: &str = r#"
-        ((requestedWidth, requestedHeight, collectLinks, readableWidth, wide) => {
+        ((requestedWidth, requestedHeight, collectLinks, wide) => {
             // WebKit may see the previous GTK allocation until the resize
             // reaches its process. Wait for this job's CSS viewport.
             const root = document.documentElement;
@@ -494,7 +494,7 @@ fn wait_for_images(
             const widthLimit = wide ? 2 * __WIDTH_LIMIT__ : __WIDTH_LIMIT__;
             const height = Math.max(1, root.scrollHeight, body.scrollHeight);
             const clipped = !wide && height > __HEIGHT_LIMIT__;
-            if (!clipped && width > widthLimit) return -1;
+            if (!clipped && (width > widthLimit || (!wide && width > viewportWidth))) return -1;
             const captureWidth = clipped ? root.clientWidth : width;
             const losesColumns = clipped && width > captureWidth;
             let leftGutter = 0;
@@ -524,7 +524,6 @@ fn wait_for_images(
                     paper = [bodyPaper, bodyPaper ?? color(getComputedStyle(root).backgroundColor)];
                 }
             }
-            if (!clipped && width + leftGutter + rightGutter > readableWidth) return -1;
             const links = [];
             const scrollAnchors = [];
             const remoteRasters = [];
@@ -717,13 +716,8 @@ fn wait_for_images(
         return;
     };
     let height = capture_height.unwrap_or(UNLAID_HEIGHT);
-    let readable = if output.wide {
-        (2 * fell_render::WEB_SNAPSHOT_WIDTH_LIMIT) as f32
-    } else {
-        fell_render::web_snapshot_readable_width(width as f32)
-    };
     let wide = output.wide;
-    let ready = format!("{ready}({width}, {height}, {collect_geometry}, {readable}, {wide})");
+    let ready = format!("{ready}({width}, {height}, {collect_geometry}, {wide})");
     widget.run_javascript_in_world(
         &ready,
         "fell-snapshot",
@@ -1260,6 +1254,87 @@ mod tests {
 
     use super::*;
     use base64::Engine;
+
+    #[test]
+    fn responsive_mail_uses_the_full_reader_frame() {
+        run_webkit_test(
+            "render::webview::tests::responsive_mail_uses_the_full_reader_frame",
+            || {
+                let mail = fell_render::WebMail::prepare(concat!(
+                    "<style>.paper { width:100%; max-width:600px; background:#273d35; text-align:left }",
+                    ".mobile { display:none }",
+                    "@media (max-width:600px) { .desktop {display:none} .mobile {display:block} }",
+                    "</style><body style='margin:0'><table width='100%' cellspacing='0' cellpadding='0'>",
+                    "<tr><td align='center'><div class='paper'>",
+                    "<a class='desktop' href='https://example.test/desktop'>Desktop story</a>",
+                    "<a class='mobile' href='https://example.test/mobile'>Mobile story</a>",
+                    "</div></td></tr></table></body>",
+                ));
+                for (width, link, left) in [(1000, "desktop", 200.), (600, "mobile", 0.)] {
+                    let picture = futures::executor::block_on(render(WebRequest {
+                        html: mail.page("light", |_| None),
+                        width,
+                        background: Some(0xffffff),
+                        output: WebOutput::FITTED,
+                    }))
+                    .unwrap()
+                    .expect("WebKit painted the newsletter");
+                    assert_eq!(picture.css_width, width as f32);
+                    assert_eq!(picture.display_width(700.), width as f32);
+                    let [visible] = picture.links.as_ref() else {
+                        panic!("expected one visible link");
+                    };
+                    assert_eq!(visible.href, format!("https://example.test/{link}"));
+                    let [x, ..] = css_rect(&picture, visible.rects[0]);
+                    assert!((x - left).abs() <= 1., "expected {left}px, got {x}px");
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn short_and_tall_mail_keep_all_columns_that_fit_the_frame() {
+        run_webkit_test(
+            "render::webview::tests::short_and_tall_mail_keep_all_columns_that_fit_the_frame",
+            || {
+                for tall in [false, true] {
+                    let tail = if tall {
+                        "<div style='height:8300px'></div>"
+                    } else {
+                        ""
+                    };
+                    let html = format!(
+                        "<body style='margin:0'><div style='width:600px'>\
+                         <div style='width:800px;height:60px;background:#7a163f'>\
+                         <a style='margin-left:700px' href='https://example.test/story'>Story</a>\
+                         </div>{tail}</div></body>"
+                    );
+                    let mail = fell_render::WebMail::prepare(&html);
+                    assert!(mail.snapshot_height(1000., None).is_ok());
+                    let capture = |width| {
+                        futures::executor::block_on(render(WebRequest {
+                            html: mail.page("light", |_| None),
+                            width,
+                            background: Some(0xffffff),
+                            output: WebOutput::FITTED,
+                        }))
+                    };
+                    let picture = capture(1000)
+                        .unwrap()
+                        .expect("WebKit painted the full frame");
+                    assert_eq!(picture.css_width, 1000.);
+                    assert_eq!(picture.clipped, tall);
+                    let [link] = picture.links.as_ref() else {
+                        panic!("expected the link outside the 600px box");
+                    };
+                    assert_eq!(link.href, "https://example.test/story");
+                    let [x, ..] = css_rect(&picture, link.rects[0]);
+                    assert!((x - 700.).abs() <= 1., "the link uses CSS coordinates");
+                    assert!(matches!(capture(700), Err(RenderError::TooWide)));
+                }
+            },
+        );
+    }
 
     fn contains_display_color(picture: &Snapshot, rgb: [u8; 3]) -> bool {
         picture
@@ -2165,16 +2240,10 @@ mod tests {
             );
         }
 
-        // A 490px window has a 432px card. The web view keeps snapshots at
-        // 60% scale or larger, and the newsletter adds its own paper inset.
+        // A fixed table fits at its authored width or switches to Wide view.
         for width in [432, 500] {
-            for (newsletter, accepted) in [
-                (600, true),
-                (650, true),
-                (700, width != 432),
-                (1200, false),
-                (2400, false),
-            ] {
+            for newsletter in [400, 450, 600, 1200, 2400] {
+                let accepted = newsletter + 14 <= width;
                 let mail = fell_render::WebMail::prepare(&format!(
                     "<table width='{newsletter}' bgcolor='white' cellspacing='0'><tr><td>Harbor news</td></tr></table>"
                 ));
@@ -2251,7 +2320,7 @@ mod tests {
         );
 
         let calibration = [
-            ("inline-styled ESP table", 493, String::from(
+            ("inline-styled ESP table", 640, String::from(
             r#"<style>.masthead {display:flex;gap:12px}</style>
             <table role="presentation" width="100%" cellspacing="0" style="background:#f3f0e8;color:#263950">
             <tr><td style="padding:20px 22px 16px;font:14px sans-serif">
@@ -2310,7 +2379,7 @@ mod tests {
                 r#"<style>p {{margin:0}} a:hover {{display:none}} img {{border:0}}</style>{}"#,
                 r#"<p style="text-align:left;font-family:serif;font-weight:normal"><a href="https://example.test">Around town</a> this week.</p>"#.repeat(8),
             )),
-            ("retail", 600, include_str!("../../../fell-render/fixtures/corpus/esp-marketing.html").into()),
+            ("retail", 680, include_str!("../../../fell-render/fixtures/corpus/esp-marketing.html").into()),
             ("ordinary newsletter", 680, include_str!("../../../fell-render/fixtures/web-newsletter.html").into()),
             ("newsletter with grouped breakpoints", 499, include_str!("../../../fell-render/fixtures/web-responsive-newsletter.html").into()),
             ("white article", 440, include_str!("../../../fell-render/fixtures/web-white-article.html").into()),
@@ -2318,17 +2387,17 @@ mod tests {
                 r#"<article><h1 style="margin:0 0 12px">A walk along the lake</h1>{}</article>"#,
                 "<p>On Saturday the first ferry left the harbor just after sunrise. The new footpath now follows the water from the boat landing to the old railway bridge.</p>".repeat(18),
             )),
-            ("fixed-width article", 493, include_str!("../../../fell-render/fixtures/web-fixed-article.html").into()),
-            ("SendGrid", 493, include_str!("../../../fell-render/fixtures/web-sendgrid.html").into()),
-            ("nested fixed cells", 493, include_str!("../../../fell-render/fixtures/web-nested-fixed.html").into()),
-            ("oversubscribed fixed cells", 493, include_str!("../../../fell-render/fixtures/web-nested-fixed.html")
+            ("fixed-width article", 640, include_str!("../../../fell-render/fixtures/web-fixed-article.html").into()),
+            ("SendGrid", 640, include_str!("../../../fell-render/fixtures/web-sendgrid.html").into()),
+            ("nested fixed cells", 680, include_str!("../../../fell-render/fixtures/web-nested-fixed.html").into()),
+            ("oversubscribed fixed cells", 700, include_str!("../../../fell-render/fixtures/web-nested-fixed.html")
                 .replace("padding:18px 10px 22px", "padding:18px 30px 22px")) ,
             ("oversized attribute width", 493, include_str!("../../../fell-render/fixtures/web-oversized-width.html").into()),
             ("oversized pixel minimum", 493, include_str!("../../../fell-render/fixtures/web-oversized-width.html")
                 .replace("width=\"100000\"", "").replace("style=\"background:#e8eeef", "style=\"min-width:100000px;background:#e8eeef")),
             ("oversized percentage minimum", 493, include_str!("../../../fell-render/fixtures/web-oversized-width.html")
                 .replace("width=\"100000\"", "").replace("style=\"background:#e8eeef", "style=\"min-width:100000%;background:#e8eeef")),
-            ("ESP grouped reset", 530, String::from(concat!(
+            ("ESP grouped reset", 640, String::from(concat!(
                 "<style>body, table, td { margin:0; padding:0 } p, h1, td { margin:0 } ",
                 ".card, .card:hover { height:400px } .card:hover { display:none }</style>",
                 r#"<table width="600" cellspacing="0" style="background:#e7e2d8"><tr><td class="card">"#,
@@ -2360,16 +2429,15 @@ mod tests {
                 fell_render::WebMail::calibration(&html)
             };
             let extra_widths: &[i32] = match label {
-                "inline-styled ESP table" => &[560],
+                "inline-styled ESP table" => &[960],
                 "desktop and mobile pair" => &[680],
                 "mobile reveal" => &[432, 490, 680],
                 "mobile reveal with padded columns" => &[490, 680],
-                "retail" => &[530, 680, 960],
+                "retail" => &[708, 960],
                 "newsletter with grouped breakpoints" => &[500],
-                "fixed-width article" | "SendGrid" => &[435, 472, 530, 960],
-                "nested fixed cells"
-                | "oversubscribed fixed cells"
-                | "oversized attribute width" => &[530, 960],
+                "fixed-width article" | "SendGrid" => &[708, 960],
+                "nested fixed cells" | "oversubscribed fixed cells" => &[960],
+                "oversized attribute width" => &[530, 960],
                 _ => &[],
             };
             for (scheme, background) in [("light", 0xffffff), ("dark", 0x24283b)] {
@@ -2401,7 +2469,7 @@ mod tests {
                         );
                     }
                     if matches!(label, "nested fixed cells" | "oversubscribed fixed cells") {
-                        assert_eq!(picture.css_width, width.max(668) as f32, "{label}");
+                        assert_eq!(picture.css_width, width as f32, "{label}");
                         assert!(picture.width >= picture.css_width, "{label}");
                     }
                     let delta = estimate - painted;
@@ -2430,7 +2498,7 @@ mod tests {
             "outside the 0–25px allowance: {outliers:?}"
         );
 
-        let dark_mail = |html| {
+        let dark_mail = |html, width| {
             let mail = fell_render::WebMail::prepare(html);
             let (scheme, background) = mail.appearance("dark", 0x24283b);
             let picture = futures::executor::block_on(render(WebRequest {
@@ -2446,26 +2514,33 @@ mod tests {
                     }),
                     |_| None,
                 ),
-                width: 440,
+                width,
                 background: mail.has_author_colors().then_some(background),
                 output: WebOutput::FITTED,
             }))
             .unwrap()
             .expect("WebKit painted mail in dark mode");
-            let estimate = mail.estimated_height(440.);
-            let height = picture.display_height(440.);
+            let estimate = mail.estimated_height(width as f32);
+            let height = picture.display_height(width as f32);
             assert!(estimate >= height, "{estimate}px < {height}px for {html}");
             picture
         };
-        let paper = dark_mail(concat!(
-            r##"<table width="600" bgcolor="#ffffff"><tr><td style="font:bold 24px sans-serif">"##,
-            r#"<div>News from the harbor</div><div style="color:#555">The ferry is open</div>"#,
-            r#"<div style="background:#e7e2d8"><a href="https://example.test">Timetable</a></div></td></tr></table>"#,
-        ));
-        let plain = dark_mail("<p>Bring the tide chart.</p><p>Meet at the harbor office.</p>");
-        let spaced = dark_mail(include_str!(
-            "../../../fell-render/fixtures/web-newline-spacers.html"
-        ));
+        let paper = dark_mail(
+            concat!(
+                r##"<table width="600" bgcolor="#ffffff"><tr><td style="font:bold 24px/31px sans-serif">"##,
+                r#"<div>News from the harbor</div><div style="color:#555">The ferry is open</div>"#,
+                r#"<div style="background:#e7e2d8"><a href="https://example.test">Timetable</a></div></td></tr></table>"#,
+            ),
+            640,
+        );
+        let plain = dark_mail(
+            "<p>Bring the tide chart.</p><p>Meet at the harbor office.</p>",
+            440,
+        );
+        let spaced = dark_mail(
+            include_str!("../../../fell-render/fixtures/web-newline-spacers.html"),
+            440,
+        );
         assert_eq!(plain.height, spaced.height);
         for (text, background) in [
             ([0, 0, 0], [255; 3]),
@@ -2482,6 +2557,7 @@ mod tests {
         }
         let personal = dark_mail(
             "<div><a href='https://example.test/'>Booked.</a> The hall opens at noon.</div>",
+            440,
         );
         assert!(personal.last_row_color.is_none());
         assert_eq!(personal.links.len(), 1);
@@ -2741,7 +2817,10 @@ mod tests {
             html: mail.page("light", |_| None),
             width: 500,
             background: Some(0xffffff),
-            output: WebOutput::FITTED,
+            output: WebOutput {
+                wide: true,
+                scale: 2.,
+            },
         }))
         .unwrap()
         .expect("author-coloured mail produced a snapshot");
@@ -2762,8 +2841,8 @@ mod tests {
             anchors,
             ["https://example.test/left", "https://example.test/right"]
         );
-        assert_eq!(css_rect(&picture, picture.links[0].rects[0])[0], 14.);
-        assert_eq!(css_rect(&picture, picture.links[1].rects[0])[0], 564.);
+        assert!((css_rect(&picture, picture.links[0].rects[0])[0] - 14.).abs() <= 1.);
+        assert!((css_rect(&picture, picture.links[1].rects[0])[0] - 564.).abs() <= 1.);
         assert_eq!(
             fell_render::StyledDocument::blocks_text(&picture.fallback_links),
             "Preferences"
@@ -3010,7 +3089,7 @@ mod tests {
             border: 0x414868,
             inset: false,
         };
-        for (available, width, wrapped_lines) in [(740., 600, 4), (430., 430, 5)] {
+        for (available, width, wrapped_lines) in [(600., 600, 4), (430., 430, 5)] {
             let shot = colorless_snapshot(
                 body.web.page_with_style("light", Some(&style), |_| None),
                 width,

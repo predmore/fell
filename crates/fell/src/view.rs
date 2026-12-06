@@ -2780,6 +2780,7 @@ impl Inbox {
         &mut self,
         width: f32,
         (show_list, show_conv, list_width): (bool, bool, f32),
+        columns: ReaderColumns,
         animating: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2795,11 +2796,6 @@ impl Inbox {
         let theme = self.theme.clone();
         let now = self.frame_now;
         let idle = self.warm_idle_since.elapsed();
-        let conv_width = if show_list && show_conv {
-            width - list_width - SPLITTER_PX
-        } else {
-            width
-        };
         let part = if self.warm_selected
             && show_list
             && !show_conv
@@ -2821,7 +2817,7 @@ impl Inbox {
                     &self.motion,
                     now,
                     None,
-                    ReaderColumns::split(conv_width, theme.ui_px),
+                    columns,
                     Live(false),
                     &frame,
                     window,
@@ -2896,7 +2892,7 @@ impl Inbox {
                         &self.motion,
                         now,
                         None,
-                        ReaderColumns::split(conv_width, theme.ui_px),
+                        columns,
                         Live(false),
                         &frame,
                         window,
@@ -7329,8 +7325,10 @@ impl Render for Inbox {
             0.0
         };
         let scale = window.scale_factor();
-        self.motion.reading_slide_limit =
-            ReaderColumns::reading_slide_limit(width, split_width, scale, self.theme.ui_px);
+        (
+            self.motion.reading_entry_limit,
+            self.motion.reading_fit_limit,
+        ) = ReaderColumns::reading_slide_limits(width, split_width, scale, self.theme.ui_px);
         self.motion.observe_layout(&self.session, panes, now);
         let reflow = self.motion.reading_reflow(now);
         let reading = self.motion.reading_progress(now);
@@ -7350,11 +7348,14 @@ impl Render for Inbox {
                 .pane_focus(agent_layout::Focus::Conversation, now),
             message_cursor: self.session.message_cursor,
         };
+        let reader_resized = self.painted_reader.is_some_and(|previous| {
+            previous.columns.card.width != reader.columns.card.width
+                || previous.columns.prose.width != reader.columns.prose.width
+        });
         if !picker_holds_reader {
             self.painted_reader = panes.1.then_some(reader);
         }
-        self.web_mail.viewport_width =
-            Some(reader.columns.header.width.round().clamp(1., 1600.) as i32);
+        self.web_mail.viewport_width = Some(reader.columns.card.width.round().max(1.) as i32);
         let reveal_attachment = if reflow.is_some() && reveal_attachment {
             self.reveal_attachment = true;
             false
@@ -7407,7 +7408,9 @@ impl Render for Inbox {
             self.reveal_reader(window);
         }
         let layout_anchor = || {
-            if (previous_reading != self.motion.reading_target() || self.motion.reading_sliding())
+            if (reader_resized
+                || previous_reading != self.motion.reading_target()
+                || self.motion.reading_sliding())
                 && self.conv_layout_current
                 && self.motion.conv_glide.is_none()
             {
@@ -7618,7 +7621,7 @@ impl Render for Inbox {
                     &self.session.quotes_open,
                 ),
                 &self.theme,
-                reader.columns.header.width,
+                reader.columns.card.width,
                 (self.motion.motion, now, real),
                 cx,
             )
@@ -7627,7 +7630,7 @@ impl Render for Inbox {
                 self.web_mail.prefetch(
                     self.session.messages.get(self.session.message_cursor),
                     &self.theme,
-                    reader.columns.header.width,
+                    reader.columns.card.width,
                     cx,
                 );
             } else {
@@ -7771,6 +7774,9 @@ impl Render for Inbox {
             )
             && std::mem::take(&mut self.summary.scroll_to_card);
         self.conv_message_start = usize::from(note_slot) + usize::from(summary.is_some());
+        let (subject_rule, subject_rule_animating) = self
+            .motion
+            .subject_rule(panes.1 && !picker_holds_reader, now);
         let opening_title = self.active_opening_reader();
         // The pane transition already provides the narrow reader's title fade.
         let animate_title = width >= present::NARROW_WIDTH && animate;
@@ -7839,6 +7845,9 @@ impl Render for Inbox {
             body_scroll,
             continuation_key,
             syncing: self.pending_bodies.downloading(&self.session.sync),
+            subject_rule,
+            subject_rule_scroll: (panes.1 && !picker_holds_reader)
+                .then(|| self.motion.subject_rule_scroll()),
             missing_fade: self.pending_bodies.fade(now),
             feedback,
             agent_note,
@@ -8032,7 +8041,7 @@ impl Render for Inbox {
             | self.search_view.animating(now)
             | (self.session.overlay == Overlay::Help && self.help_scroll.running(now))
             | self.reader_selection.animating(now);
-        if animating || guarding_switch {
+        if animating || guarding_switch || subject_rule_animating {
             window.request_animation_frame();
         } else {
             self.motion.clock.idle();
@@ -8213,13 +8222,19 @@ impl Render for Inbox {
         let warm = self.warm_layer(
             width,
             (panes.0, panes.1, list_width),
+            reader.columns,
             animating || opening_pending,
             window,
             cx,
         );
         let subject = self.shown_subject();
-        let cached_preview =
-            self.search_preview_for(panes, animating || refreshing_body, &subject, &conv.web);
+        let cached_preview = self.search_preview_for(
+            panes,
+            animating || refreshing_body || reader_resized,
+            &subject,
+            (reader.columns, conv.subject_rule),
+            &conv.web,
+        );
         let search_width = if split_width > 0.0 { list_width } else { width };
         let cached_search_rows = self.search_rows_for(animating, search_width);
         let background = theme.background;
@@ -8571,6 +8586,8 @@ struct ConvFrame {
     reveal_attachment: bool,
     opening_card: Option<OpeningCard>,
     title_opacity: Option<f32>,
+    subject_rule: f32,
+    subject_rule_scroll: Option<Rc<Cell<bool>>>,
     preview_current: bool,
     quiet_preview: bool,
     match_line: search::MatchLineFrame,
@@ -12253,6 +12270,7 @@ fn empty_state(theme: &Theme, banner: Banner, actions: Option<gpui::Div>) -> gpu
 }
 
 const SPLITTER_PX: f32 = 7.;
+const SPLITTER_GRAB_PX: f32 = SPLITTER_PX - 1.;
 
 fn splitter(theme: &Theme, cx: &mut Context<Inbox>) -> impl IntoElement {
     div()
@@ -12277,24 +12295,30 @@ fn splitter(theme: &Theme, cx: &mut Context<Inbox>) -> impl IntoElement {
         .child(div().w(px(1.)).h_full().bg(rgb(theme.border)))
 }
 
-const CONVERSATION_LEFT_GUTTER_PX: f32 = 2.;
-const CONVERSATION_PAD_PX: f32 = 20.;
+const CONVERSATION_PAD_PX: f32 = space::MD;
 const CONVERSATION_TOP_PX: f32 = 6.;
 const CONVERSATION_BOTTOM_PX: f32 = 28.;
 const MESSAGE_GAP_PX: f32 = 8.;
-const MESSAGE_PAD_PX: f32 = 8.;
+const MESSAGE_PAD_PX: f32 = space::SM;
 const COLLAPSED_GAP_PX: f32 = 12.;
 const COLLAPSED_NARROW_GAP_PX: f32 = 8.;
 const COLLAPSED_SENDER_PX: f32 = 140.;
 
-fn message_content_width(conv_width: f32) -> f32 {
-    (conv_width - CONVERSATION_LEFT_GUTTER_PX - 2. * (CONVERSATION_PAD_PX + MESSAGE_PAD_PX)).max(0.)
+fn reader_inset(window: f32) -> f32 {
+    if window < present::NARROW_WIDTH {
+        space::XL
+    } else {
+        space::XXL
+    }
 }
 
-const READING_WIDE_PX: f32 = 1040.;
-const READING_GUTTER_PX: f32 = 48.;
+fn message_content_width(pane: f32, inset: f32) -> f32 {
+    (pane - 2. * inset).max(0.)
+}
 
-#[derive(Clone, Copy)]
+const STRUCTURAL_MEASURE_EM: f32 = 72.;
+
+#[derive(Clone, Copy, PartialEq)]
 struct ReaderColumn {
     width: f32,
     inset: f32,
@@ -12306,9 +12330,9 @@ impl ReaderColumn {
     }
 }
 
-/// Column positions are interpolated in window coordinates. Each element
-/// uses the difference from the sliding pane's left edge as its inset.
-#[derive(Clone, Copy)]
+/// Columns share a fixed origin inside the pane. Reading mode reflows
+/// between the split and full-pane measures as the pane slides.
+#[derive(Clone, Copy, PartialEq)]
 struct ReaderColumns {
     header: ReaderColumn,
     prose: ReaderColumn,
@@ -12316,8 +12340,7 @@ struct ReaderColumns {
     wide: ReaderColumn,
     split_width: f32,
     measure: f32,
-    reading_prose: f32,
-    reading_wide: f32,
+    reading_width: f32,
     pane_right: f32,
     progress: f32,
     reflow: Option<motion::ReadingReflow>,
@@ -12332,23 +12355,22 @@ impl ReaderColumns {
         motion::snap(split * (1.0 - progress), scale)
     }
 
-    fn reading_wide(window: f32, split: f32, measure: f32) -> f32 {
-        message_content_width(window).min(
-            READING_WIDE_PX
-                .min((window - 2.0 * READING_GUTTER_PX).max(split))
-                .max(measure),
-        )
-    }
-
-    fn reading_slide_limit(window: f32, split_left: f32, scale: f32, ui_px: f32) -> f32 {
+    fn reading_slide_limits(window: f32, split_left: f32, scale: f32, ui_px: f32) -> (f32, f32) {
         if split_left == 0.0 {
-            return 0.0;
+            return (0.0, 0.0);
         }
-        let split = message_content_width(window - Self::pane_left(split_left, 0.0, scale));
-        let wide = Self::reading_wide(window, split, reading_measure(ui_px));
-        // Reserve half a device pixel for the snapped pane edge.
-        let spare = message_content_width(window) - wide - 0.5 / scale;
-        (1.0 - spare.max(0.0) / split_left).max(0.0)
+        let progress = |left: f32| {
+            let snapped = (left * scale).floor() / scale;
+            (1.0 - snapped / split_left).max(0.0)
+        };
+        let full = message_content_width(window, reader_inset(window));
+        let spare = (full - STRUCTURAL_MEASURE_EM * ui_px).max(0.0);
+        // Entry aligns the frame at the window inset. During exit the wide
+        // layer can travel into the spare space while its full width fits.
+        (
+            progress(SPLITTER_GRAB_PX),
+            progress(SPLITTER_GRAB_PX + spare),
+        )
     }
 
     fn new(
@@ -12362,36 +12384,30 @@ impl ReaderColumns {
     ) -> Self {
         let pane_left = Self::pane_left(split_left, progress, scale);
         let split_edge = Self::pane_left(split_left, 0.0, scale);
-        let split = message_content_width(window - split_edge);
-        let full = message_content_width(window);
-        let available = message_content_width(window - pane_left);
+        let edge = reader_inset(window);
+        // The visible rule is at the start of the splitter's hit area.
+        let grab = pane_left.min(SPLITTER_GRAB_PX);
+        let available = message_content_width(window - pane_left + grab, edge);
+        let cap = STRUCTURAL_MEASURE_EM * ui_px;
+        let split_width =
+            message_content_width(window - split_edge + split_edge.min(SPLITTER_GRAB_PX), edge)
+                .min(cap);
+        let reading_width = message_content_width(window, edge).min(cap);
         let measure = reading_measure(ui_px);
-        let reading_prose = full.min(measure);
-        let reading_wide = Self::reading_wide(window, split, measure);
         let card_progress = reflow.map_or(progress, |frame| frame.card);
-        let center = |room: f32, width: f32| motion::snap(((room - width) * 0.5).round(), scale);
-        let centered_inset = |from: f32, to_width: f32| {
-            let left = motion::lerp(from, center(full, to_width), card_progress);
-            (left - pane_left).max(0.0)
-        };
-        let split_prose = split.min(measure);
-        let width = motion::lerp(split_prose, reading_prose, card_progress).min(available);
-        let inset = centered_inset(split_edge + center(split, split_prose), reading_prose)
-            .min((available - width).max(0.0));
+        let width = motion::lerp(split_width, reading_width, card_progress).min(available);
+        // The scrollport and message content already contribute their padding.
+        let inset = edge - grab - CONVERSATION_PAD_PX - MESSAGE_PAD_PX;
         let card = ReaderColumn { width, inset };
         Self {
             header: card,
             prose: card,
             card,
-            wide: ReaderColumn {
-                width: reading_wide,
-                inset: centered_inset(split_edge, reading_wide),
-            },
-            split_width: split,
+            wide: card,
+            split_width,
             measure,
-            reading_prose,
-            reading_wide,
-            pane_right: available,
+            reading_width,
+            pane_right: available + inset,
             progress: card_progress,
             reflow,
         }
@@ -12399,21 +12415,17 @@ impl ReaderColumns {
     }
 
     fn at_measure(mut self, reading: bool) -> Self {
-        self.header.width = if reading {
-            self.reading_prose
+        self.wide.width = if reading {
+            self.reading_width
         } else {
-            self.split_width.min(self.measure)
+            self.split_width
         };
+        self.header.width = self.wide.width;
         // Keep the wider layout's text inside the moving card.
         if self.reflow.is_some() {
             self.header.width = self.header.width.min(self.card.width);
         }
-        self.prose.width = self.header.width;
-        self.wide.width = if reading {
-            self.reading_wide
-        } else {
-            self.split_width
-        };
+        self.prose.width = self.header.width.min(self.measure);
         self
     }
 
@@ -12459,11 +12471,10 @@ impl ReaderColumns {
             crate::render::BlockColumn::reading(
                 (columns.wide.width, columns.wide.inset),
                 (columns.prose.width, columns.prose.inset, columns.measure),
-                (columns.reading_wide, columns.progress),
+                columns.progress,
                 (columns.card_right(), columns.pane_right),
                 fill,
             )
-            .center_wide()
         };
         match self.reflow {
             Some(frame) => crate::render::BlockColumns::reflow(
@@ -13241,6 +13252,9 @@ fn conversation(
             title.min(frame.account_opacity.unwrap_or(1.))
         })
     };
+    let subject_rule = leaving.map_or(frame.subject_rule, |(reader, _)| {
+        f32::from(reader.offset < -0.5)
+    });
     let selection = frame
         .selection
         .clone()
@@ -13257,12 +13271,19 @@ fn conversation(
             cx.notify();
         })
     });
+    // The subject is outside the padded scrollport. Translate its columns
+    // to pane coordinates so the text and the sticky rule share a frame.
+    let title_padding = CONVERSATION_PAD_PX + MESSAGE_PAD_PX;
+    let mut title_columns = columns;
+    title_columns.card.inset += title_padding;
+    title_columns.header.inset = title_columns.card.inset;
+    title_columns.pane_right += title_padding;
     let render_title = |title: &str, selectable: bool| {
         let title_width = columns.reflow.map_or(f32::INFINITY, |_| {
             let style = conversation_line_style(window, theme, px(theme.ui_px + 5.0));
             line_px_with_style(window, &style, title, FontWeight::SEMIBOLD).ceil() + 4.0
         });
-        columns.flow(
+        title_columns.flow(
             |columns| ReaderColumn {
                 width: columns.header.width.min(title_width),
                 ..columns.header
@@ -13491,6 +13512,9 @@ fn conversation(
         .when(!subject.is_empty(), |pane| {
             pane.child(
                 div()
+                    .relative()
+                    .flex_none()
+                    .bg(rgb(theme.background))
                     .pt(px(20.))
                     .pb(px(10.))
                     .text_size(px(theme.ui_px + 5.0))
@@ -13499,7 +13523,6 @@ fn conversation(
                     .child(
                         div()
                             .relative()
-                            .px(px(CONVERSATION_PAD_PX + MESSAGE_PAD_PX))
                             .when(title_opacity < 1.0, |text| text.opacity(title_opacity))
                             .map(|title| {
                                 let swap = regroup
@@ -13538,13 +13561,25 @@ fn conversation(
                                         div()
                                             .absolute()
                                             .top_0()
-                                            .left(px(CONVERSATION_PAD_PX + MESSAGE_PAD_PX))
-                                            .right(px(CONVERSATION_PAD_PX + MESSAGE_PAD_PX))
+                                            .left_0()
+                                            .right_0()
                                             .opacity(alpha)
                                             .child(render_title(old, false))
                                     }))
                             }),
-                    ),
+                    )
+                    .when(subject_rule > 0., |header| {
+                        header.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left(px(title_columns.card.inset))
+                                .w(px(title_columns.card.width))
+                                .h(px(1.))
+                                .opacity(subject_rule)
+                                .bg(rgb(theme.border)),
+                        )
+                    }),
             )
         })
         .children(
@@ -13640,6 +13675,21 @@ fn conversation(
                 }
             }
         })
+        .when_some(
+            scroll
+                .clone()
+                .filter(|_| leaving.is_none())
+                .zip(frame.subject_rule_scroll.clone()),
+            |content, (scroll, shown)| {
+                content.on_children_prepainted(move |_, window, _| {
+                    // The scrollport has landed and clamped this thread's offset.
+                    let scrolled = clamped_offset(&scroll) < px(-0.5);
+                    if shown.replace(scrolled) != scrolled {
+                        window.request_animation_frame();
+                    }
+                })
+            },
+        )
         .into_any_element();
     let content = match selection {
         Some(((state, (color, head), motion), now)) => {
@@ -13685,7 +13735,6 @@ fn conversation(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .pl(px(CONVERSATION_LEFT_GUTTER_PX))
         .child(content)
         .children(reply_bar)
         .when(retained, |pane| {
@@ -14690,7 +14739,7 @@ fn expanded_message(
                     .web
                     .get(&message.id)
                     .filter(|_| live.0)
-                    .and_then(|frame| frame.view_action(columns.card.width))
+                    .and_then(web_mail::Frame::view_action)
                     .map(|label| WebHeaderAction {
                         label,
                         inbox: cx.entity().downgrade(),
@@ -14751,36 +14800,33 @@ fn expanded_message(
                     })),
             ),
         )
-        .children(
-            frame
-                .web_frame(&message.id)
-                .and_then(|frame| frame.prompt.as_ref())
-                .map(|prompt| {
-                    columns.card.place(web_mail::prompt(
-                        prompt,
-                        theme,
-                        &message.id,
-                        (
-                            live.0,
-                            ((live.0 && frame.preview_current || session.search.is_some())
-                                && web_mail::reading_key_target(session)
-                                    == Some(message.id.as_str()))
-                            .then(|| web_mail::PromptKeys {
-                                keymap: &session.keymap,
-                                search_alpha: session.search.as_ref().map(|search| {
-                                    if search.editing {
-                                        0.
-                                    } else {
-                                        frame.search_action_alpha.unwrap_or(1.)
-                                    }
-                                }),
+        .children(frame.web_frame(&message.id).and_then(|web| {
+            let prompt = web.prompt.as_ref()?;
+            Some(
+                columns.card.place(web_mail::prompt(
+                    prompt,
+                    theme,
+                    &message.id,
+                    (
+                        live.0,
+                        ((live.0 && frame.preview_current || session.search.is_some())
+                            && web_mail::reading_key_target(session) == Some(message.id.as_str()))
+                        .then(|| web_mail::PromptKeys {
+                            keymap: &session.keymap,
+                            search_alpha: session.search.as_ref().map(|search| {
+                                if search.editing {
+                                    0.
+                                } else {
+                                    frame.search_action_alpha.unwrap_or(1.)
+                                }
                             }),
-                        ),
-                        columns.card.width,
-                        cx,
-                    ))
-                }),
-        )
+                        }),
+                    ),
+                    columns.card.width,
+                    cx,
+                )),
+            )
+        }))
         // `q` opens every collapsed block in the message at once, so only
         // the first fold of the reader's message names the key.
         .when(frame.warm_card.is_none_or(|(_, body)| body), |card| {
@@ -15138,7 +15184,9 @@ fn web_message_body(
         None
     };
     let mut layer = |shown: &Body, live, probes: Option<&NativeBodyProbes>| match shown {
-        Body::Placeholder => web_placeholder(theme, message, folds.columns, web.placeholder_height),
+        Body::Placeholder => {
+            web_placeholder(theme, message, folds.columns.card, web.placeholder_height)
+        }
         Body::StoredText => native_link_scope(&message.id)
             .child(plain_message_body(
                 theme,
@@ -15186,6 +15234,7 @@ fn web_message_body(
             }
         }
         Body::Web(picture) => {
+            let column = folds.columns.card;
             let continuation = picture.clipped.then(|| {
                 let id = message.id.clone();
                 crate::render::web_continuation_row(
@@ -15223,7 +15272,7 @@ fn web_message_body(
                 .children(handoff.as_ref().map(crate::render::ImageHandoff::web_probe))
                 .child(crate::render::web_snapshot(
                     picture,
-                    folds.columns.card.width,
+                    column.width,
                     folds.fill,
                     theme.dimmed,
                     live.then_some((message.id.as_str(), theme.accent)),
@@ -15252,7 +15301,7 @@ fn web_message_body(
                 })
                 .when(picture.clipped && live, |snapshot| {
                     let geometry = web.snapshot_geometry.clone();
-                    let height = picture.display_height(folds.columns.card.width);
+                    let height = picture.display_height(column.width);
                     snapshot.child(
                         gpui::canvas(
                             move |bounds, window, _| {
@@ -15275,7 +15324,7 @@ fn web_message_body(
                     ElementId::from("snapshot-body"),
                     message.id.clone(),
                 )))
-                .child(folds.columns.card.place(snapshot))
+                .child(column.place(snapshot))
                 .when(!picture.fallback_links.is_empty(), |card| {
                     card.child(div().mt(px(7.)).child(crate::render::blocks_column_spaced(
                         &picture.fallback_links,
@@ -15379,12 +15428,11 @@ fn native_link_scope(message_id: &str) -> gpui::Stateful<gpui::Div> {
 fn web_placeholder(
     theme: &Theme,
     message: &ConvMessage,
-    columns: ReaderColumns,
+    column: ReaderColumn,
     height: f32,
 ) -> gpui::AnyElement {
     let line_height = theme.ui_px * 1.45;
-    columns
-        .card
+    column
         .place(
             div()
                 .h(px(height))
@@ -15803,14 +15851,14 @@ fn html_sections(
 pub(crate) fn gmail_reply_geometry(
     body: &HtmlBody,
     snapshot: &crate::render::webview::Snapshot,
-    card: f32,
+    available: f32,
 ) -> [(f32, f32); 2] {
     use gpui::{VisualTestContext, point, size};
 
     let (mut app, inbox) = tests::pending_inbox();
     let entity = inbox.root(&mut app).unwrap();
     let mut app = VisualTestContext::from_window(*inbox, &app);
-    let width = card + CONVERSATION_LEFT_GUTTER_PX + 2. * (CONVERSATION_PAD_PX + MESSAGE_PAD_PX);
+    let width = available + 2. * space::XL;
     let columns = ReaderColumns::split(width, 15.);
     [false, true].map(|web| {
         let measured = Rc::new(Cell::new(None));
@@ -15840,8 +15888,8 @@ pub(crate) fn gmail_reply_geometry(
                     };
                     div()
                         .text_size(px(theme.ui_px))
-                        .when(web, |body| {
-                            body.child(columns.card.place(crate::render::web_snapshot(
+                        .when(web, |reply| {
+                            reply.child(columns.card.place(crate::render::web_snapshot(
                                 snapshot,
                                 columns.card.width,
                                 theme.surface,
@@ -22258,6 +22306,7 @@ mod tests {
     #[test]
     fn copying_a_whole_clipped_sender_field_keeps_the_full_address() {
         let (mut app, inbox, _) = header_reader();
+        app.simulate_window_resize(inbox.into(), gpui::size(gpui::px(440.), gpui::px(720.)));
         let email = format!("{}@example.test", "m".repeat(64));
         inbox
             .update(&mut app, |inbox, _, cx| {
@@ -25661,6 +25710,106 @@ mod tests {
     }
 
     #[test]
+    fn reading_slide_reaches_the_window_inset_before_the_reading_layer_appears() {
+        let mut session = crate::model::Session::new(
+            "Demo",
+            "demo@example.test",
+            SyncKind::FixtureOffline,
+            Default::default(),
+        );
+        session.pane = Pane::Conversation;
+        let now = Instant::now();
+        let ui_px = 15.;
+        for (width, scale) in [(1440., 1.), (1920., 1.), (1920., 1.25)] {
+            let split = super::list_width(width, None) + super::SPLITTER_PX;
+            let mut inbox_motion = super::InboxMotion::new(motion::Motion::new(true));
+            (
+                inbox_motion.reading_entry_limit,
+                inbox_motion.reading_fit_limit,
+            ) = ReaderColumns::reading_slide_limits(width, split, scale, ui_px);
+            session.full_width = false;
+            inbox_motion.observe_layout(&session, (true, true), now);
+            session.full_width = true;
+            inbox_motion.observe_layout(&session, (false, true), now);
+
+            assert_eq!(inbox_motion.reading_progress(now), 0.);
+            let mut reveals_reading_layer = false;
+            for ms in 1..motion::READING_REFLOW.as_millis() as u64 {
+                let at = now + Duration::from_millis(ms);
+                let reflow = inbox_motion.reading_reflow(at).unwrap();
+                if reflow.alpha[1] > 0. {
+                    reveals_reading_layer = true;
+                    let progress = inbox_motion.reading_progress(at);
+                    let pane_left = ReaderColumns::pane_left(split, progress, scale);
+                    let columns = ReaderColumns::new(
+                        width,
+                        split,
+                        true,
+                        progress,
+                        scale,
+                        ui_px,
+                        Some(reflow),
+                    );
+                    let inset = pane_left
+                        + columns.card.inset
+                        + super::CONVERSATION_PAD_PX
+                        + MESSAGE_PAD_PX;
+                    assert!(
+                        (inset - super::reader_inset(width)).abs() < 0.001,
+                        "{width}px at {ms}ms: reader inset {inset}px",
+                    );
+                }
+            }
+            assert!(reveals_reading_layer);
+            assert_eq!(
+                inbox_motion.reading_progress(now + motion::READING_REFLOW),
+                1.
+            );
+        }
+    }
+
+    #[test]
+    fn leaving_reading_mode_reveals_the_list_on_the_first_frame() {
+        let mut session = crate::model::Session::new(
+            "Demo",
+            "demo@example.test",
+            SyncKind::FixtureOffline,
+            Default::default(),
+        );
+        session.pane = Pane::Conversation;
+        let now = Instant::now();
+        for width in [1440., 1920.] {
+            let split = super::list_width(width, None) + super::SPLITTER_PX;
+            let mut inbox_motion = super::InboxMotion::new(motion::Motion::new(true));
+            (
+                inbox_motion.reading_entry_limit,
+                inbox_motion.reading_fit_limit,
+            ) = ReaderColumns::reading_slide_limits(width, split, 1., 15.);
+            session.full_width = true;
+            inbox_motion.observe_layout(&session, (false, true), now);
+
+            let exit = now + motion::READING_REFLOW;
+            session.full_width = false;
+            inbox_motion.observe_layout(&session, (true, true), exit);
+            assert_eq!(inbox_motion.reading_progress(exit), 1.);
+
+            let first_frame = exit + Duration::from_millis(16);
+            let progress = inbox_motion.reading_progress(first_frame);
+            assert!(progress < 1., "{width}px: the pane has not started moving");
+            assert!(
+                ReaderColumns::pane_left(split, progress, 1.) > super::SPLITTER_PX,
+                "{width}px: the list is still hidden at progress {progress}",
+            );
+            assert!(inbox_motion.reading_list_opacity(first_frame) > 0.);
+            assert!(inbox_motion.reading_reflow(first_frame).unwrap().alpha[1] < 1.);
+            assert_eq!(
+                inbox_motion.reading_progress(exit + motion::READING_REFLOW),
+                0.
+            );
+        }
+    }
+
+    #[test]
     fn visible_reading_measures_fit_the_card_and_pane_through_toggles_and_reversals() {
         let now = Instant::now();
         let duration = motion::READING_REFLOW;
@@ -25684,7 +25833,8 @@ mod tests {
                 } else {
                     super::list_width(width, Some(ratio)) + super::SPLITTER_PX
                 };
-                let limit = ReaderColumns::reading_slide_limit(width, split, scale, ui_px);
+                let (entry_limit, fit_limit) =
+                    ReaderColumns::reading_slide_limits(width, split, scale, ui_px);
                 let card_edges = [false, true].map(|reading| {
                     let progress = f32::from(reading);
                     let columns =
@@ -25697,6 +25847,7 @@ mod tests {
                     let start = usize::from(!reading) as f32;
                     let frames = |from: motion::ReadingReflow, start, reading, now| {
                         let slide = from.slide(start, reading, split > 0.0, now);
+                        let limit = if reading { entry_limit } else { fit_limit };
                         let fade = motion::Transition::new(now, duration);
                         (0..=duration.as_millis() as u64).map(move |ms| {
                             let at = now + Duration::from_millis(ms);
@@ -25709,7 +25860,7 @@ mod tests {
                     };
                     let check = |reading, frame: motion::ReadingReflow, progress: f32| {
                         if frame.alpha[1] > 0.0 {
-                            assert!(progress >= limit - 0.000_001);
+                            assert!(progress >= fit_limit - 0.000_001);
                         }
                         let columns = ReaderColumns::new(
                             width,
@@ -25758,18 +25909,16 @@ mod tests {
                             pane_left + columns.card.inset,
                             pane_left + columns.card_right(),
                         ];
-                        if ratio == 0.4 && [760.0, 1000.0, 1440.0].contains(&width) {
-                            for (index, edge) in [left, right].into_iter().enumerate() {
-                                let expected = motion::lerp(
-                                    card_edges[0][index],
-                                    card_edges[1][index],
-                                    frame.card,
-                                );
-                                // Only the pane clip can move an edge away
-                                // from the curve, within one rounding step.
-                                assert!((edge - expected).abs() <= 0.501 / scale);
-                            }
-                        }
+                        let inset = super::reader_inset(width)
+                            - pane_left.min(super::SPLITTER_GRAB_PX)
+                            - super::CONVERSATION_PAD_PX
+                            - MESSAGE_PAD_PX;
+                        assert_eq!(left, pane_left + inset);
+                        let from = card_edges[0][1] - card_edges[0][0];
+                        let to = card_edges[1][1] - card_edges[1][0];
+                        let expected =
+                            motion::lerp(from, to, frame.card).min(columns.pane_right - inset);
+                        assert!((right - left - expected).abs() < 0.001);
                         [left, right]
                     };
                     let mut previous: Option<[f32; 2]> = None;
@@ -25825,23 +25974,19 @@ mod tests {
                     let [header, prose, card, wide] =
                         [columns.header, columns.prose, columns.card, columns.wide];
                     assert_eq!(header.inset, prose.inset);
+                    assert_eq!(header.inset, wide.inset);
                     assert_eq!(dates.inset, header.inset + MESSAGE_PAD_PX);
                     let card_right = card.inset + card.width + 2.0 * MESSAGE_PAD_PX;
                     assert!(
                         (dates.inset + dates.width - (card_right - MESSAGE_PAD_PX)).abs() < 0.001
                     );
-                    assert!(
-                        pane_left + card.inset + card.width <= message_content_width(width) + 0.01
-                    );
+                    assert!(card.inset + card.width <= columns.pane_right + 0.01);
                     for (column, destination) in
                         [(header, end.header), (prose, end.prose), (wide, end.wide)]
                     {
                         assert_eq!(column.width, destination.width);
                         if step == 100 {
-                            assert!(
-                                pane_left + column.inset + column.width
-                                    <= message_content_width(width) + 0.51
-                            );
+                            assert!(column.inset + column.width <= columns.pane_right + 0.01);
                         }
                     }
                     let origins = [pane_left + header.inset, pane_left + wide.inset];
@@ -25859,25 +26004,57 @@ mod tests {
             let reading = ReaderColumns::new(width, split, true, 1.0, scale, 15.0, None);
             assert_eq!(
                 reading.prose.width,
-                message_content_width(width).min(super::reading_measure(15.0))
+                message_content_width(width, super::reader_inset(width))
+                    .min(super::reading_measure(15.0))
             );
-            assert_eq!(reading.card.width, reading.prose.width);
-            assert!(reading.wide.width >= reading.prose.width);
-            if split == 0.0 {
-                assert_eq!(reading.card.inset, motion::snap(reading.card.inset, scale));
-            }
+            assert_eq!(reading.card.width, reading.wide.width);
+            assert!(reading.card.width >= reading.prose.width);
         }
     }
 
     #[test]
-    fn split_reader_centers_the_prose_and_header_at_the_themed_measure() {
+    fn reader_anchors_the_frame_and_prose_at_each_pane_inset() {
+        let base = super::CONVERSATION_PAD_PX + MESSAGE_PAD_PX;
+        for (window, inset, frame_width) in
+            [(1440., 32., 775.), (1920., 32., 1080.), (760., 24., 712.)]
+        {
+            let split = if window < crate::present::NARROW_WIDTH {
+                0.
+            } else {
+                super::list_width(window, None) + super::SPLITTER_PX
+            };
+            let columns = ReaderColumns::new(window, split, false, 0., 1., 15., None);
+            let grab = split.min(super::SPLITTER_GRAB_PX);
+            for column in [columns.header, columns.card, columns.prose, columns.wide] {
+                assert_eq!(grab + base + column.inset, inset);
+            }
+            assert_eq!(columns.card.width, frame_width);
+            assert_eq!(columns.header.width, frame_width);
+            assert_eq!(columns.prose.width, 600.);
+            let date = columns.date_column();
+            assert_eq!(
+                super::CONVERSATION_PAD_PX + date.inset + date.width,
+                inset - grab + frame_width
+            );
+        }
+    }
+
+    #[test]
+    fn the_structural_cap_leaves_extra_room_to_the_right() {
         for ui_px in [15.0, 18.0, 20.0] {
-            let split = ReaderColumns::new(1500.0, 430.0, false, 0.0, 1.0, ui_px, None);
-            assert_eq!(split.card.width, ui_px * 40.0);
-            assert_eq!(split.header.width, split.card.width);
-            assert_eq!(split.prose.width, split.card.width);
-            assert!(split.wide.width > split.card.width);
-            assert!((split.prose.inset - (split.wide.width - split.prose.width) / 2.).abs() <= 0.5);
+            let columns = ReaderColumns::new(3000., 1000., false, 0., 1., ui_px, None);
+            assert_eq!(columns.card.width, ui_px * 72.);
+            assert_eq!(columns.header.width, columns.card.width);
+            assert_eq!(columns.wide.width, columns.card.width);
+            assert_eq!(columns.prose.width, ui_px * 40.);
+            assert_eq!(columns.prose.inset, columns.card.inset);
+            assert_eq!(
+                super::SPLITTER_GRAB_PX
+                    + super::CONVERSATION_PAD_PX
+                    + MESSAGE_PAD_PX
+                    + columns.card.inset,
+                32.
+            );
         }
     }
 

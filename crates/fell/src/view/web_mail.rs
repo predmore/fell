@@ -1126,17 +1126,12 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    pub(super) fn view_action(&self, width: f32) -> Option<&'static str> {
+    pub(super) fn view_action(&self) -> Option<&'static str> {
         if self.selected_wide {
             return Some(SIMPLE_VIEW);
         }
         match &self.body {
-            Body::Web(picture)
-                if !picture.clipped
-                    && (picture.wide || picture.display_width(width) < 0.8 * picture.css_width) =>
-            {
-                Some(SIMPLE_VIEW)
-            }
+            Body::Web(picture) if picture.wide => Some(SIMPLE_VIEW),
             Body::Native if self.offer_wide => Some(WIDE_VIEW),
             _ => None,
         }
@@ -2040,7 +2035,7 @@ impl Reader {
         self.shown.clear();
         self.image_downloads.cancel_unshown(|_| false);
         self.native_images.cancel();
-        let width = width.round().clamp(1., 1600.) as i32;
+        let width = width.round().max(1.) as i32;
         let key = message
             .and_then(|message| self.snapshot_key(message, theme, width))
             .map(|key| Key {
@@ -2094,7 +2089,7 @@ impl Reader {
             return self.previous_frames(now);
         };
         let card_width = width;
-        let width = card_width.round().clamp(1., 1600.) as i32;
+        let width = card_width.round().max(1.) as i32;
         if self.pan_focus.as_deref() != messages.get(cursor).map(|message| message.id.as_str()) {
             self.pan_focus = None;
         }
@@ -2946,7 +2941,7 @@ impl Inbox {
                 return;
             }
             let toggle = self.painted_reader.map_or(ViewToggle::Switch, |reader| {
-                let width = reader.columns.header.width.round().clamp(1., 1600.) as i32;
+                let width = reader.columns.card.width.round().max(1.) as i32;
                 let open = self.session.is_open(id);
                 let key = self.web_mail.key(
                     &self.session.messages[index],
@@ -5022,13 +5017,25 @@ mod tests {
             // Exercise cache identity independently of the animation gate.
             let mut web = HashMap::from([("newer".into(), opening)]);
             let (opening_revision, _) = inbox
-                .search_preview_for((true, true), false, "Subject", &web)
+                .search_preview_for(
+                    (true, true),
+                    false,
+                    "Subject",
+                    (super::super::ReaderColumns::split(800., 15.), 0.),
+                    &web,
+                )
                 .unwrap();
 
             shown.finish_body_fade();
             web.insert("newer".into(), shown.frame(now));
             let (settled_revision, _) = inbox
-                .search_preview_for((true, true), false, "Subject", &web)
+                .search_preview_for(
+                    (true, true),
+                    false,
+                    "Subject",
+                    (super::super::ReaderColumns::split(800., 15.), 0.),
+                    &web,
+                )
                 .unwrap();
             assert_ne!(opening_revision, settled_revision);
         });
@@ -5055,12 +5062,24 @@ mod tests {
             assert_eq!(settled.prompt.as_ref().unwrap().height, 1.);
             let mut web = HashMap::from([("newer".into(), opening)]);
             let (opening_revision, _) = inbox
-                .search_preview_for((true, true), false, "Subject", &web)
+                .search_preview_for(
+                    (true, true),
+                    false,
+                    "Subject",
+                    (super::super::ReaderColumns::split(800., 15.), 0.),
+                    &web,
+                )
                 .unwrap();
 
             web.insert("newer".into(), settled);
             let (settled_revision, _) = inbox
-                .search_preview_for((true, true), false, "Subject", &web)
+                .search_preview_for(
+                    (true, true),
+                    false,
+                    "Subject",
+                    (super::super::ReaderColumns::split(800., 15.), 0.),
+                    &web,
+                )
                 .unwrap();
             assert_ne!(opening_revision, settled_revision);
         });
@@ -5332,10 +5351,10 @@ mod tests {
                     .painted_reader
                     .unwrap()
                     .columns
-                    .header
+                    .card
                     .width
                     .round()
-                    .clamp(1., 1600.) as i32;
+                    .max(1.) as i32;
                 let mut key = inbox
                     .web_mail
                     .key(message, body, &inbox.theme, width, false);
@@ -6262,14 +6281,11 @@ mod tests {
             assert!(!inbox.web_mail.pan_focused());
             let loading_wide = frame(inbox, cx);
             assert!(matches!(loading_wide.body, Body::Native));
-            assert_eq!(loading_wide.view_action(width as f32), Some(SIMPLE_VIEW));
+            assert_eq!(loading_wide.view_action(), Some(SIMPLE_VIEW));
             inbox.html_reading_action(&id, Action::ToggleWebView, cx);
-            assert_eq!(frame(inbox, cx).view_action(width as f32), Some(WIDE_VIEW));
+            assert_eq!(frame(inbox, cx).view_action(), Some(WIDE_VIEW));
             inbox.html_reading_action(&id, Action::ToggleWebView, cx);
-            assert_eq!(
-                frame(inbox, cx).view_action(width as f32),
-                Some(SIMPLE_VIEW)
-            );
+            assert_eq!(frame(inbox, cx).view_action(), Some(SIMPLE_VIEW));
             let key = inbox.web_mail.key(
                 &inbox.session.messages[0],
                 &body,
@@ -6297,7 +6313,7 @@ mod tests {
                 image_failure: None,
             });
             let painted = frame(inbox, cx);
-            assert_eq!(painted.view_action(1100.), Some("Simple view"));
+            assert_eq!(painted.view_action(), Some("Simple view"));
             assert!(matches!(painted.body, Body::Web(shown) if shown.image.id == picture.image.id));
             assert!(inbox.web_mail.pan_focused());
             assert_eq!(inbox.web_mail.pan_scroll_key(KeyId::Char('j')), KeyId::Down);
@@ -6349,7 +6365,7 @@ mod tests {
             });
             let refused = frame(inbox, cx);
             assert!(matches!(refused.body, Body::Native));
-            assert_eq!(refused.view_action(width as f32), Some(SIMPLE_VIEW));
+            assert_eq!(refused.view_action(), Some(SIMPLE_VIEW));
             assert!(matches!(
                 refused.prompt.unwrap().incoming,
                 Some(Prompt::WideRasterTooLarge { .. })
@@ -6411,7 +6427,7 @@ mod tests {
             };
             let blocked = frame(inbox, cx);
             assert!(matches!(blocked.body, Body::Native));
-            assert_eq!(blocked.view_action(width), None);
+            assert_eq!(blocked.view_action(), None);
             assert!(matches!(
                 blocked.prompt.unwrap().incoming,
                 Some(Prompt::RasterTooLarge {

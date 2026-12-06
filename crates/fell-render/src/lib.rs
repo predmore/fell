@@ -57,5 +57,5 @@ pub use webview_html::{
     READER_LIST_GAP, READER_LIST_INDENT, READER_MARKER_GAP, WEB_SNAPSHOT_WIDTH_LIMIT,
     WebHeightLimit, WebMail, WebTextStyle, address_is_blocked, reader_decimal_indent,
     reader_line_height, reader_paragraph_gap, remote_image_key, remote_image_url, sanitize_html,
-    strip_remote_css_urls, targets_private_network, web_snapshot_readable_width,
+    strip_remote_css_urls, targets_private_network,
 };

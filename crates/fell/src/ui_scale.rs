@@ -17,8 +17,7 @@ pub(crate) mod space {
     pub const LG: f32 = 16.;
     /// 24 px.
     pub const XL: f32 = 24.;
-    /// 32 px. Part of the scale; no surface in this pass uses it yet.
-    #[allow(dead_code)]
+    /// 32 px.
     pub const XXL: f32 = 32.;
 }
 

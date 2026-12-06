@@ -14,11 +14,6 @@ pub(crate) use layout::{LayoutStyles, VisibilityRules, has_visible_padding};
 /// Largest scroll width that can be captured in a single raster.
 pub const WEB_SNAPSHOT_WIDTH_LIMIT: i32 = 8192;
 
-/// Keep a 15 px body font at about 9 px or larger when fitting the snapshot.
-pub fn web_snapshot_readable_width(viewport: f32) -> f32 {
-    viewport / 0.6
-}
-
 /// Line height shared by the simple reader and themed web snapshots.
 pub fn reader_line_height(size: f32) -> f32 {
     22. * size / layout::BODY_FONT_SIZE
@@ -2560,7 +2555,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_overflow_reserves_a_paper_gutter_on_each_edge() {
+    fn a_short_page_reserves_height_at_the_frame_width() {
         let mail = WebMail::prepare("<div style='width:600px;height:1800px'>Letter</div>");
         let style = WebTextStyle {
             family: None,
@@ -2570,9 +2565,10 @@ mod tests {
             border: 0x414868,
             inset: false,
         };
+        assert_eq!(mail.estimated_height_with_style(400., Some(&style)), None);
         assert_eq!(
-            mail.estimated_height_with_style(400., Some(&style)),
-            Some((1800. + 8.) * 400. / 628. + 13.)
+            mail.estimated_height_with_style(600., Some(&style)),
+            Some(1820.)
         );
     }
 

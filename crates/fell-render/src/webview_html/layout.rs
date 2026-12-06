@@ -22,7 +22,6 @@ use super::WebMail;
 const MAX_ESTIMATED_HEIGHT: f32 = 8_192.;
 // Allow for font metrics and line rounding across WebKit installations.
 const HEIGHT_ALLOWANCE: f32 = 12.;
-const FIT_ROUNDING_ALLOWANCE: f32 = 1.;
 
 pub(super) const BODY_PAD_X: f32 = 14.;
 pub(super) const BODY_PAD_Y: f32 = 12.;
@@ -264,12 +263,10 @@ impl Estimate {
         let Some(layout) = layout else {
             return Ok(HEIGHT_ALLOWANCE);
         };
-        // Overflow ends at the last painted box, before trailing body
-        // spacing. Match the extra paper WebKit's capture needs on each side.
-        let [leading_inset, trailing_inset] = layout.paper_insets(width, style);
+        // Overflow ends at the last painted box, before trailing body spacing.
+        let trailing_inset = layout.trailing_inset(width, style);
         let outer_width = layout.overflow_width(width, style);
         let scroll_width = outer_width - trailing_inset;
-        let limit = super::WEB_SNAPSHOT_WIDTH_LIMIT as f32;
         let footer = if style.native_line_height.is_some() && self.native_body_inset && !body_inset
         {
             READER_BOTTOM_PAD
@@ -286,32 +283,11 @@ impl Estimate {
                 Err(WebHeightLimit::ClippedWidth)
             };
         }
-        if scroll_width.round() > limit {
+        if scroll_width.round() > width {
             return Err(WebHeightLimit::Width);
         }
-        let raster_width = if scroll_width.round() > width {
-            let left = (BODY_PAD_X - leading_inset.round()).clamp(0., BODY_PAD_X);
-            (scroll_width + left + BODY_PAD_X).min(limit)
-        } else {
-            width.max(scroll_width)
-        };
-        if raster_width.round() > super::web_snapshot_readable_width(width) {
-            return Err(WebHeightLimit::Width);
-        }
-        let height = measured * width / raster_width;
-        let allowance = if collapsed {
-            0.
-        } else {
-            // The second WebKit layout and the fitted raster each round
-            // dimensions. Leave one logical pixel for their combined error.
-            HEIGHT_ALLOWANCE
-                + if raster_width > width {
-                    FIT_ROUNDING_ALLOWANCE
-                } else {
-                    0.
-                }
-        };
-        Ok((height + allowance).min(MAX_ESTIMATED_HEIGHT))
+        let allowance = if collapsed { 0. } else { HEIGHT_ALLOWANCE };
+        Ok((measured + allowance).min(MAX_ESTIMATED_HEIGHT))
     }
 }
 
@@ -2688,18 +2664,17 @@ impl Layout {
         }
     }
 
-    fn paper_insets(&self, width: f32, style: MeasureStyle) -> [f32; 2] {
+    fn trailing_inset(&self, width: f32, style: MeasureStyle) -> f32 {
         let Self::Flow(root) = self else {
-            return [0.; 2];
+            return 0.;
         };
         // from_node skips head and its children. The first box under html is body.
         let Some(Self::Flow(body)) = root.children.first() else {
-            return [0.; 2];
+            return 0.;
         };
         let padding = body.padding(style);
         let font = body.border.font_size(style);
-        [3, 1]
-            .map(|edge| padding[edge].resolve(width, font) + body.margin[edge].resolve(width, font))
+        padding[1].resolve(width, font) + body.margin[1].resolve(width, font)
     }
 
     fn measure(&self, width: f32, style: MeasureStyle) -> Measured {
@@ -3266,7 +3241,7 @@ fn gmail_reply_estimates_the_simple_reader_height_before_the_fold() {
 
 #[cfg(test)]
 #[test]
-fn fixed_table_widths_are_measured_before_scaling_to_the_pane() {
+fn fixed_table_widths_must_fit_the_pane() {
     let body = r#"<body style="color:#222"><table cellpadding="0" cellspacing="0" {table}>
         <tr><td {cell}><div style="height:420px">Story</div></td></tr></table></body>"#;
     for (table, cell, outer_width) in [
@@ -3287,18 +3262,12 @@ fn fixed_table_widths_are_measured_before_scaling_to_the_pane() {
         ("style='min-width:100000%'", "", 480.),
     ] {
         let mail = WebMail::prepare(&body.replace("{table}", table).replace("{cell}", cell));
-        let allowance = HEIGHT_ALLOWANCE
-            + if outer_width > 480. {
-                FIT_ROUNDING_ALLOWANCE
-            } else {
-                0.
-            };
-        let expected = (422. + 2. * BODY_PAD_Y) * (480. / outer_width) + allowance;
-        assert!(
-            (mail.estimated_height(480.) - expected).abs() < 0.001,
-            "{table} {cell}: expected {expected}, got {}",
-            mail.estimated_height(480.)
-        );
+        let height = if outer_width > 480. {
+            Err(WebHeightLimit::Width)
+        } else {
+            Ok(422. + 2. * BODY_PAD_Y + HEIGHT_ALLOWANCE)
+        };
+        assert_eq!(mail.snapshot_height(480., None), height, "{table} {cell}");
     }
 }
 
@@ -3327,8 +3296,8 @@ fn logical_border_shorthand_resolves_em_on_both_edges() {
     };
     assert_eq!(estimate("border-block:1em solid") - estimate(""), 38.);
     let wide = WebMail::prepare("<div style='width:40em;height:120px'>Story</div>");
-    assert!(wide.estimated_height_with_style(440., None).is_some());
-    assert_eq!(wide.estimated_height_with_style(440., Some(&style)), None);
+    assert!(wide.estimated_height_with_style(700., None).is_some());
+    assert_eq!(wide.estimated_height_with_style(700., Some(&style)), None);
 }
 
 #[cfg(test)]
@@ -3403,11 +3372,7 @@ fn nested_viewport_widths_resolve_against_the_reader() {
         "<div style='width:200px'>",
         "<div style='min-width:140vw;height:300px'>Harbor news</div></div>"
     ));
-    let expected = (300. + 2. * BODY_PAD_Y) * 480. / (480. * 1.4 + 2. * BODY_PAD_X);
-    assert!(
-        (mail.estimated_height(480.) - expected - HEIGHT_ALLOWANCE - FIT_ROUNDING_ALLOWANCE).abs()
-            < 0.001
-    );
+    assert_eq!(mail.snapshot_height(480., None), Err(WebHeightLimit::Width));
 }
 
 #[cfg(test)]
@@ -3416,8 +3381,11 @@ fn overflowing_mail_keeps_authored_leading_spacing() {
     let mail = WebMail::prepare(
         "<body style='padding:20px;margin:5px'><div style='width:600px;height:420px'>Story</div></body>",
     );
-    let expected = 470. * 440. / 639. + HEIGHT_ALLOWANCE + FIT_ROUNDING_ALLOWANCE;
-    assert!((mail.estimated_height(440.) - expected).abs() < 0.001);
+    assert_eq!(mail.snapshot_height(624., None), Err(WebHeightLimit::Width));
+    assert_eq!(
+        mail.snapshot_height(625., None),
+        Ok(470. + HEIGHT_ALLOWANCE)
+    );
 }
 
 #[cfg(test)]
