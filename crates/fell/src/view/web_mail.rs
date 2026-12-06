@@ -2598,7 +2598,7 @@ impl Reader {
                                 frame.height_progress,
                             )
                             .with_reader_line(key.text.as_ref().map(|text| {
-                                px(fell_render::reader_line_height(text.size)
+                                px(fell_render::ReaderText::Body.line_height(text.size)
                                     * picture.display_width(card_width)
                                     / picture.css_width)
                             }))

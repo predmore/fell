@@ -746,6 +746,38 @@ impl Leaf {
         }
     }
 
+    fn line_boxes(&self) -> super::LineBoxes<'_> {
+        match &self.lines {
+            Lines::Mail { wrapped, .. } => wrapped.line_boxes(self.line_height),
+            _ => super::LineBoxes {
+                pitch: self.line_height,
+                edges: &[],
+            },
+        }
+    }
+
+    fn line_top(&self, line: usize) -> Pixels {
+        self.bounds.top() + self.line_boxes().top(line)
+    }
+
+    fn line_bottom(&self, line: usize) -> Pixels {
+        self.line_top(line + 1)
+    }
+
+    fn line_centre(&self, line: usize) -> Pixels {
+        self.line_top(line) + self.line_boxes().height(line) / 2.
+    }
+
+    fn line_at(&self, y: Pixels) -> usize {
+        self.line_boxes()
+            .line_at(y - self.bounds.top())
+            .min(self.line_count().saturating_sub(1))
+    }
+
+    fn first_line_at_or_after(&self, y: Pixels) -> usize {
+        self.line_boxes().first_at_or_after(y - self.bounds.top())
+    }
+
     fn line_range(&self, line: usize) -> Range<usize> {
         match &self.lines {
             Lines::Mail { wrapped, .. } => wrapped.lines[line].range.clone(),
@@ -789,7 +821,7 @@ impl Leaf {
     }
 
     fn shape(&self, line: usize, window: &Window) -> (Shaped<'_>, Point<Pixels>) {
-        let top = self.bounds.top() + self.line_height * line as f32;
+        let top = self.line_top(line);
         match &self.lines {
             Lines::Mail {
                 wrapped,
@@ -851,9 +883,7 @@ impl Leaf {
         if count == 0 || position.y < self.bounds.top() || position.y >= self.bounds.bottom() {
             return false;
         }
-        let line = (f32::from(position.y - self.bounds.top()) / f32::from(self.line_height))
-            .floor()
-            .clamp(0., (count - 1) as f32) as usize;
+        let line = self.line_at(position.y);
         if self.line_range(line).is_empty() {
             return false;
         }
@@ -884,9 +914,7 @@ impl Leaf {
                 .map_or(0, |(at, _)| at);
             return LineHit { caret: len, under };
         }
-        let line = (f32::from(position.y - self.bounds.top()) / f32::from(self.line_height))
-            .floor()
-            .clamp(0., (count - 1) as f32) as usize;
+        let line = self.line_at(position.y);
         let range = self.line_range(line);
         if range.is_empty() {
             return LineHit {
@@ -1542,7 +1570,7 @@ impl ReaderSelection {
         let (row, range) = leaf.line_of(offset);
         let (shaped, origin) = leaf.shape(row, window);
         let x = shaped.layout().x_for_index(offset - range.start);
-        Some(point(origin.x + x, origin.y + leaf.line_height / 2.))
+        Some(point(origin.x + x, leaf.line_centre(row)))
     }
 }
 

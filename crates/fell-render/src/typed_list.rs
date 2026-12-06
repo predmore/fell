@@ -328,6 +328,18 @@ fn plain_item(line: &str) -> Option<Marker<'_>> {
     (!marker.content.is_empty() && marker.has_padding()).then_some(marker)
 }
 
+fn single_space_decimal(line: &str) -> Option<Marker<'_>> {
+    let item = marker(line)?;
+    (line.starts_with(item.token)
+        && item.gap == " "
+        && !item.content.is_empty()
+        && item
+            .label
+            .ordinal
+            .is_some_and(|ordinal| ordinal.style == ListLabelStyle::Decimal))
+    .then_some(item)
+}
+
 // Word's plain alternative can lose the leading indentation but keep the
 // usual second- and third-level glyphs. Read them relative to the first
 // item so a run of the same glyph always stays at one level.
@@ -359,7 +371,32 @@ pub fn plain_list_runs(body: &str) -> Vec<(Range<usize>, Vec<Block>)> {
     let mut lists: Vec<(Range<usize>, Vec<Block>)> = Vec::new();
     while let Some((start, line)) = lines.next() {
         let indent = plain_indent(line);
-        let Some(marker) = plain_item(line) else {
+        // A single-space list needs a whole paragraph of consecutive
+        // numbers. A hard-wrapped item may continue at the left edge.
+        let numbered_paragraph = line.starts_with("1. ")
+            && single_space_decimal(line).is_some()
+            && body[..start]
+                .strip_suffix('\n')
+                .and_then(|before| before.rsplit('\n').next())
+                .is_none_or(|before| before.trim().is_empty())
+            && lines
+                .peek()
+                .is_some_and(|(_, next)| next.starts_with("2. "))
+            && lines
+                .clone()
+                .take_while(|(_, line)| !line.trim().is_empty())
+                .enumerate()
+                .all(|(at, (_, line))| {
+                    single_space_decimal(line)
+                        .and_then(|item| item.label.ordinal)
+                        .is_some_and(|ordinal| ordinal.value == at as u64 + 2)
+                });
+        let item = if numbered_paragraph {
+            single_space_decimal
+        } else {
+            plain_item
+        };
+        let Some(marker) = item(line) else {
             continue;
         };
         let first_indent = indent;
@@ -375,7 +412,7 @@ pub fn plain_list_runs(body: &str) -> Vec<(Range<usize>, Vec<Block>)> {
         let mut end = start + line.len();
         while let Some(&(at, line)) = lines.peek() {
             let indent = plain_indent(line);
-            if let Some(marker) = plain_item(line) {
+            if let Some(marker) = item(line) {
                 let level = if first_indent == 0 && indent == 0 {
                     word_bullet_level(marker.token).saturating_sub(first_level)
                 } else {
@@ -412,4 +449,36 @@ pub fn plain_list_runs(body: &str) -> Vec<(Range<usize>, Vec<Block>)> {
         }
     }
     lists
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_space_numbered_lines_need_a_consecutive_run() {
+        let body = "Agenda\n\n1. Bring the plans.\n2. Check the budget.\n\nThanks.";
+        let lists = plain_list_runs(body);
+        let [(range, blocks)] = lists.as_slice() else {
+            panic!("expected one list, got {lists:?}");
+        };
+        assert_eq!(
+            &body[range.clone()],
+            "1. Bring the plans.\n2. Check the budget.\n"
+        );
+        assert!(matches!(
+            blocks.as_slice(),
+            [Block::List { ordered: true, start: 1, items, .. }] if items.len() == 2
+        ));
+        assert!(plain_list_runs("1. See attached.").is_empty());
+        assert!(plain_list_runs("1. One line.\n\n2. Another paragraph.").is_empty());
+        assert!(plain_list_runs("1. Radio.\n3. Shoes.").is_empty());
+        assert!(plain_list_runs("    1. An indented line.").is_empty());
+        assert!(plain_list_runs(
+            "1. Bring the plans for the meeting and the\nbudget sheet.\n2. Check the room.\n3. Send the notes."
+        ).is_empty());
+        assert!(plain_list_runs(
+            "1. Bring the plans.\n2. Check the room, the projector and\nthe chairs.\n3. Send the notes."
+        ).is_empty());
+    }
 }

@@ -265,6 +265,8 @@ pub(super) fn link_controls(
 
     let mut controls = LinkControls::default();
     let scope = mail.id.as_ref().expect("interactive mail text has an ID");
+    let wrapped = mail.wrapped.borrow();
+    let boxes = wrapped.line_boxes(mail.line_height);
     for (index, (link, rects)) in mail.links.iter().zip(fragments).enumerate() {
         if focus.handles[index].is_none() {
             focus.handles[index] = CACHED_ROW.with_borrow(|cached| {
@@ -286,16 +288,12 @@ pub(super) fn link_controls(
             window,
             cx,
         );
-        let first_line = mail
-            .wrapped
-            .borrow()
+        let first_line = wrapped
             .lines
             .partition_point(|line| line.range.end <= link.range.start);
-        let top = bounds.top() + mail.line_height * first_line as f32;
-        state
-            .place
-            .line
-            .set((top.into(), (top + mail.line_height).into()));
+        let top = bounds.top() + boxes.top(first_line);
+        let bottom = bounds.top() + boxes.top(first_line + 1);
+        state.place.line.set((top.into(), bottom.into()));
         if state.handle.is_focused(window) {
             controls.focused = Some(link.range.clone());
         }
@@ -306,7 +304,7 @@ pub(super) fn link_controls(
                     index,
                     state: state.clone(),
                     top: top.into(),
-                    bottom: (top + mail.line_height).into(),
+                    bottom: bottom.into(),
                 });
             }
         });
@@ -753,6 +751,38 @@ pub(super) mod tests {
     pub(in crate::render::native) struct OpenedLinks(pub Vec<Arc<str>>);
 
     impl gpui::Global for OpenedLinks {}
+
+    #[test]
+    fn plain_link_focus_uses_the_compact_blank_rows() {
+        struct Preview(PlainText);
+
+        impl gpui::Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let palette = crate::render::ThemeKind::Light.palette();
+                div()
+                    .text_size(px(15.))
+                    .line_height(px(24.))
+                    .child(crate::render::plain_text(
+                        &self.0,
+                        palette,
+                        (0, Default::default()),
+                        true,
+                    ))
+            }
+        }
+
+        let mut app = gpui::TestAppContext::single();
+        let preview = app.add_window(|_, _| {
+            Preview(PlainText::from("One\n\nTwo\n\nhttps://example.test/three"))
+        });
+        let mut window = gpui::VisualTestContext::from_window(preview.into(), &app);
+        let links = window.update(|window, cx| capture_links(|| window.draw(cx).clear()));
+        let [link] = links.as_slice() else {
+            panic!("expected one tab stop for the plain-text URL");
+        };
+        assert_eq!(link.placement().line.get(), (78., 102.));
+        assert_eq!((link.top, link.bottom), (78., 102.));
+    }
 
     #[test]
     fn snapshot_links_keep_their_targets_across_cards_and_over_native_links() {

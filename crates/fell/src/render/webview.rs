@@ -1470,6 +1470,7 @@ mod tests {
                 check_gmail_reply();
                 check_thunderbird_paragraphs();
                 check_colorless_reader_rhythm();
+                check_default_web_line_height();
                 check_authored_paragraph_end_height();
                 check_standalone_image_rhythm();
                 check_gmail_list_rhythm();
@@ -2757,11 +2758,15 @@ mod tests {
             ]
         );
 
+        // Image link rectangles follow the positioned boxes to their edges.
+        // Text link rectangles leave the font's line-height leading outside.
         let tall = fell_render::WebMail::prepare(concat!(
             "<div style='height:20000px'>First line</div>",
             "<h2 style='position:absolute;top:8160px;left:210px;margin:0'>Continue here</h2>",
-            "<a href='https://example.test/fixed' style='position:fixed;bottom:28px'>Fixed link</a>",
-            "<a href='https://example.test/vh' style='position:absolute;top:50vh'>Viewport link</a>",
+            "<a href='https://example.test/fixed' style='position:fixed;bottom:28px'>",
+            "<img src='cid:fixed' alt='Fixed link' style='display:block;width:72px;height:18px'></a>",
+            "<a href='https://example.test/vh' style='position:absolute;top:50vh'>",
+            "<img src='cid:vh' alt='Viewport link' style='display:block;width:72px;height:18px'></a>",
             "<a href='https://example.test/below'>Below the capture</a>",
         ));
         let picture = colorless_snapshot(tall.page("light", |_| None), 440);
@@ -2769,13 +2774,17 @@ mod tests {
         assert_eq!(picture.resume_heading.as_deref(), Some("Continue here"));
         assert_eq!(picture.links.len(), 2);
         let height = picture.display_height(440.);
+        assert_eq!(height, SNAPSHOT_HEIGHT_LIMIT as f32);
         let fixed = css_rect(&picture, picture.links[0].rects[0]);
         assert!(
             (fixed[1] + fixed[3] - (height - 28.)).abs() <= 2.,
-            "{fixed:?}"
+            "{fixed:?} in {height}px capture"
         );
         let vh = css_rect(&picture, picture.links[1].rects[0]);
-        assert!((vh[1] - height * 0.5).abs() <= 2., "{vh:?}");
+        assert!(
+            (vh[1] - height * 0.5).abs() <= 2.,
+            "{vh:?} in {height}px capture"
+        );
         assert_eq!(
             fell_render::StyledDocument::blocks_text(&picture.fallback_links),
             "Below the capture"
@@ -3089,6 +3098,8 @@ mod tests {
             border: 0x414868,
             inset: false,
         };
+        let line_height = fell_render::ReaderText::Body.line_height(style.size);
+        let intro_to_list = line_height + fell_render::reader_paragraph_gap(style.size);
         for (available, width, wrapped_lines) in [(600., 600, 4), (430., 430, 5)] {
             let shot = colorless_snapshot(
                 body.web.page_with_style("light", Some(&style), |_| None),
@@ -3099,7 +3110,7 @@ mod tests {
             };
             let [intro_x, intro_y, ..] = css_rect(&shot, intro.rects[0]);
             let [item_x, item_y, ..] = css_rect(&shot, item.rects[0]);
-            assert_eq!(item_y - intro_y, 46.);
+            assert_eq!(item_y - intro_y, intro_to_list);
             assert_eq!(item_x - intro_x, 24.);
             assert_eq!(route.rects.len(), wrapped_lines, "{width}px");
             let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, available);
@@ -3122,10 +3133,10 @@ mod tests {
         let authored =
             format!("<style>ul {{ padding-inline-start: 52px; margin-top: 12px }}</style>{html}");
         for (source, indent, gap) in [
-            (&ordered, 24., 46.),
-            (&spacer, 24., 46.),
-            (&reset, 24., 22.),
-            (&authored, 52., 34.),
+            (&ordered, 24., intro_to_list),
+            (&spacer, 24., intro_to_list),
+            (&reset, 24., line_height),
+            (&authored, 52., line_height + 12.),
         ] {
             let body = prepare(source);
             let shot = colorless_snapshot(
@@ -3148,10 +3159,69 @@ mod tests {
                 let [intro_x, intro_y, ..] = css_rect(&shot, shot.links[0].rects[0]);
                 let [item_x, item_y, ..] = css_rect(&shot, shot.links[1].rects[0]);
                 assert!((42. ..=43.).contains(&(item_x - intro_x)));
-                assert_eq!(item_y - intro_y, 46.);
+                assert_eq!(item_y - intro_y, intro_to_list);
                 let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, width as f32);
                 assert_eq!(native, web, "{width}px");
             }
+        }
+        let nested = concat!(
+            "<div>Meet at the pier.</div><ul>",
+            "<li><a href='https://harbor.test/gate'>Check the gate</a>",
+            "<ol><li><a href='https://harbor.test/key'>Bring the key</a></li>",
+            "<li>Unlock the gate</li><li>Leave it open</li></ol></li>",
+            "<li>Bring a lantern</li></ul>",
+            "<div class='gmail_quote'><div>On Monday, Jo wrote:</div>",
+            "<blockquote><p>Could you share the pier map?</p></blockquote></div>",
+        );
+        let nested_paragraph = nested
+            .replacen("<li><a", "<li><p><a", 1)
+            .replace("Check the gate</a><ol>", "Check the gate</a></p><ol>");
+        let with_trailing = |trailing| {
+            nested.replace(
+                "<li>Unlock the gate</li><li>Leave it open</li></ol></li>",
+                &format!(
+                    "<li><a href='https://harbor.test/unlock'>Leave it open</a></li></ol>{trailing}</li>"
+                ),
+            )
+        };
+        let trailing_text = with_trailing("Pass the key to Jo.");
+        let trailing_paragraph =
+            with_trailing("<p><a href='https://harbor.test/return'>Pass the key to Jo.</a></p>");
+        for (source, trailing_link) in [
+            (nested, false),
+            (&nested_paragraph, false),
+            (&trailing_text, false),
+            (&trailing_paragraph, true),
+        ] {
+            let body = prepare(source);
+            assert!(body.web.mapped_history());
+            let shot = colorless_snapshot(
+                body.web.page_with_style("light", Some(&style), |_| None),
+                600,
+            );
+            let [item, subitem, rest @ ..] = shot.links.as_ref() else {
+                panic!("expected links from the parent item and its nested list");
+            };
+            let [item_x, item_y, ..] = css_rect(&shot, item.rects[0]);
+            let [subitem_x, subitem_y, ..] = css_rect(&shot, subitem.rects[0]);
+            let item_pitch = line_height + fell_render::reader_list_gap(style.size);
+            assert!(subitem_x > item_x);
+            assert!((subitem_y - item_y - item_pitch).abs() <= 0.5);
+            if trailing_link {
+                let [last, after] = rest else {
+                    panic!("expected links before and after the nested list ends");
+                };
+                let [last_x, last_y, ..] = css_rect(&shot, last.rects[0]);
+                let [after_x, after_y, ..] = css_rect(&shot, after.rects[0]);
+                assert!(after_x < last_x);
+                assert!((after_y - last_y - item_pitch).abs() <= 0.5);
+            }
+            let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, 600.);
+            assert_eq!(native, web);
+            assert_eq!(
+                body.web.estimated_height_with_style(600., Some(&style)),
+                Some(native.0)
+            );
         }
         let big = fell_render::WebTextStyle { size: 22., ..style };
         let numbered = numbered.replace(
@@ -3199,6 +3269,28 @@ mod tests {
         }
     }
 
+    fn check_default_web_line_height() {
+        let style = fell_render::WebTextStyle {
+            family: None,
+            size: 15.,
+            foreground: 0x4c4f69,
+            link: 0x1758ad,
+            border: 0x414868,
+            inset: true,
+        };
+        let mut html = "<div>Keep walking along the pier.</div>".repeat(31);
+        html.push_str("<div><a href='https://harbor.test/end'>End of the pier</a></div>");
+        let mail = fell_render::WebMail::prepare(&html);
+        let default = estimate_covers_snapshot("default reader line height", &mail, 430);
+        let themed = colorless_snapshot(mail.page_with_style("light", Some(&style), |_| None), 430);
+        assert_eq!(default.height, themed.height);
+        assert_eq!(default.links[0].rects, themed.links[0].rects);
+        assert_eq!(
+            Some(mail.estimated_height(430.)),
+            mail.estimated_height_with_style(430., Some(&style)),
+        );
+    }
+
     fn check_authored_paragraph_end_height() {
         let style = fell_render::WebTextStyle {
             family: None,
@@ -3209,7 +3301,7 @@ mod tests {
             inset: false,
         };
         let paragraphs = "<p>First paragraph.</p><p>Second paragraph.</p>";
-        let reset = format!("<style>* {{ margin: 0 }}</style>{paragraphs}");
+        let reset = format!("<style>p {{ margin: 0 }}</style>{paragraphs}");
         let [[plain, plain_estimate], [reset, reset_estimate]] =
             [paragraphs, &reset].map(|source| {
                 let mail = fell_render::WebMail::prepare(source);
@@ -3220,7 +3312,7 @@ mod tests {
                     .unwrap();
                 [shot.display_height(430.), estimate]
             });
-        assert!(plain - reset >= 24.);
+        assert_eq!(plain - reset, fell_render::reader_paragraph_gap(style.size));
         // The estimator adds the same safety allowance to each uncollapsed page.
         assert_eq!(plain - reset, plain_estimate - reset_estimate);
     }
@@ -3296,7 +3388,10 @@ mod tests {
                     let reference = colorless_snapshot(reference.clone(), width);
                     assert_eq!(short.links[1].rects, long.links[1].rects);
                     let caption = css_rect(&long, long.links[0].rects[0]);
-                    assert_eq!(caption[3], fell_render::reader_line_height(style.size));
+                    assert_eq!(
+                        caption[3],
+                        fell_render::ReaderText::Body.line_height(style.size)
+                    );
                     assert!(caption[0] + caption[2] <= width as f32);
                     assert!(
                         long.image.as_bytes(0) == reference.image.as_bytes(0),

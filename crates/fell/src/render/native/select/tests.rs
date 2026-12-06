@@ -257,7 +257,7 @@ impl gpui::Render for Reader {
                     super::super::BlockColumns::from(layout)
                         .with_links(self.links)
                         .with_remote_images(images),
-                    super::super::BLOCK_GAP,
+                    fell_render::reader_paragraph_gap(15.),
                     &markers,
                 ))
         } else {
@@ -1833,6 +1833,22 @@ fn a_large_visual_line_count_walks_grid_and_stacked_table_cells() {
 fn visual_lines_and_paragraphs_cross_blocks_within_the_message() {
     let (_app, mut window, state) =
         reader("<p>First paragraph here.</p><p>Second one.</p><p>Third and last.</p>");
+    let size =
+        window.update(|window, _| window.text_style().font_size.to_pixels(window.rem_size()));
+    let leaves = leaf_bounds(&state);
+    for leaf in &leaves {
+        assert!(
+            (leaf.size.height - px(fell_render::ReaderText::Body.line_height(size.into()))).abs()
+                < px(0.51)
+        );
+    }
+    for pair in leaves.windows(2) {
+        assert!(
+            (pair[1].top() - pair[0].bottom() - px(fell_render::reader_paragraph_gap(size.into())))
+                .abs()
+                < px(0.51)
+        );
+    }
     assert!(state.start_visual("message", whole()));
     window.update(|window, cx| window.draw(cx).clear());
     moved(&mut window, &state, Move::Down, 1);
@@ -1850,6 +1866,27 @@ fn visual_lines_and_paragraphs_cross_blocks_within_the_message() {
     // A motion past the message's last character stays on it.
     moved(&mut window, &state, Move::Down, 9);
     assert!(state.text().unwrap().ends_with("Third and last."));
+}
+
+#[test]
+fn headings_and_list_items_use_their_own_spacing() {
+    let (_app, mut window, state) =
+        reader("<p>Intro</p><h2>Heading</h2><p>Prose</p><ul><li>First</li><li>Second</li></ul>");
+    let size: f32 = window
+        .update(|window, _| window.text_style().font_size.to_pixels(window.rem_size()))
+        .into();
+    let leaves = leaf_bounds(&state);
+    for (above, below, expected) in [
+        (0, 1, size),
+        (1, 2, size * 0.35),
+        (3, 4, fell_render::reader_list_gap(size)),
+    ] {
+        let gap = leaves[below].top() - leaves[above].bottom();
+        assert!(
+            (gap - px(expected)).abs() < px(0.51),
+            "{gap:?}, expected {expected}"
+        );
+    }
 }
 
 #[test]
@@ -4757,7 +4794,9 @@ fn paging_keeps_the_column_when_an_image_shares_the_target_row() {
         .update(|window, _| state.visual_page(distance, whole(), window))
         .unwrap();
     assert!(!state.head_is_object());
-    assert_eq!(state.head_line().unwrap().center().y, target);
+    // GPUI snaps layout bounds to the device grid, while the head uses the
+    // exact text pitch for its offset inside those bounds.
+    assert!((state.head_line().unwrap().center().y - target).abs() < px(0.51));
 }
 
 #[test]

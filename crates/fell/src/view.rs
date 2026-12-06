@@ -43,6 +43,7 @@ use fell_core::{
     FlagChange, FolderRole, FolderRoles, FolderSpan, ListKey, MessageId, OutboxKind, ThreadId,
     UnconfirmedServerMove, WriteBackStatus,
 };
+use fell_render::ReaderText;
 use futures::StreamExt;
 use gpui::{
     App, Application, AvailableSpace, Bounds, Context, ElementId, FocusHandle, FontWeight,
@@ -13393,9 +13394,10 @@ fn conversation(
     title_columns.card.inset += title_padding;
     title_columns.header.inset = title_columns.card.inset;
     title_columns.pane_right += title_padding;
+    let subject_size = theme.ui_px * 4. / 3.;
     let render_title = |title: &str, selectable: bool| {
         let title_width = columns.reflow.map_or(f32::INFINITY, |_| {
-            let style = conversation_line_style(window, theme, px(theme.ui_px + 5.0));
+            let style = conversation_line_style(window, theme, px(subject_size));
             line_px_with_style(window, &style, title, FontWeight::SEMIBOLD).ceil() + 4.0
         });
         title_columns.flow(
@@ -13461,7 +13463,7 @@ fn conversation(
                     session,
                     message,
                     slot,
-                    (cursor, marker),
+                    (cursor, marker, separator),
                     columns,
                     live,
                     frame,
@@ -13697,9 +13699,9 @@ fn conversation(
                     .bg(rgb(theme.background))
                     .pt(px(20.))
                     .pb(px(10.))
-                    .text_size(px(theme.ui_px + 5.0))
+                    .text_size(px(subject_size))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(px(theme.ui_px + 10.0))
+                    .line_height(px(ReaderText::Heading.line_height(subject_size)))
                     .child(
                         div()
                             .relative()
@@ -13979,12 +13981,13 @@ fn opening_reader_placeholder(
     } else {
         ((1. - opening.entrance) / (1. - motion::ARRIVE_FROM)).clamp(0., 1.)
     };
+    let pitch = ReaderText::Body.line_height(theme.ui_px);
     let card = div()
         .absolute()
         .top(px(CONVERSATION_TOP_PX))
         .left(px(CONVERSATION_PAD_PX + columns.card.inset))
         .w(px(columns.card.width + 2. * MESSAGE_PAD_PX))
-        .h(px(20. + 3. * fell_render::reader_line_height(theme.ui_px)))
+        .h(px(20. + 3. * pitch))
         .opacity(alpha)
         .when(opening.pending && focus > 0., |card| {
             card.child(message_cursor_mark(theme, focus, 0., 12.))
@@ -13993,7 +13996,7 @@ fn opening_reader_placeholder(
             card.child(
                 div()
                     .absolute()
-                    .top(px(14. + fell_render::reader_line_height(theme.ui_px)))
+                    .top(px(14. + pitch))
                     .left(px(MESSAGE_PAD_PX))
                     .text_color(rgb(theme.dimmed))
                     .text_size(px(theme.ui_px - 1.))
@@ -14643,14 +14646,14 @@ fn expanded_message_header(
     ),
     window: &Window,
 ) -> gpui::Div {
-    let style = conversation_line_style(window, theme, px(theme.ui_px - 1.));
+    let style = conversation_line_style(window, theme, px(theme.ui_px * 0.9));
     let sender_style = conversation_line_style(window, theme, px(theme.ui_px));
     // The live reader is built before the inbox font is active. The cached
     // search preview is built inside it, so both need the same themed height.
     let line_height = sender_style.line_height_in_pixels(window.rem_size());
     let now = now_unix();
     let date = present::relative_date(now, message.date_unix);
-    let date_width = line_px_with_style(window, &sender_style, &date, FontWeight::NORMAL).ceil();
+    let date_width = line_px_with_style(window, &style, &date, FontWeight::NORMAL).ceil();
     let web_alpha = web_action.as_ref().map_or_else(
         || web_frame.and_then(|frame| frame.web_tag).unwrap_or(0.),
         |_| 1.,
@@ -14863,7 +14866,7 @@ fn expanded_message_header(
         crate::render::join_header_text(row)
     });
     let date = fit(
-        &sender_style,
+        &style,
         &date,
         columns.header.width,
         FontWeight::NORMAL,
@@ -14948,7 +14951,7 @@ fn expanded_message(
     session: &Session,
     message: &ConvMessage,
     (id, index): (ElementId, usize),
-    (cursor, marker): (f32, GroupingMarker<'_>),
+    (cursor, marker, separator): (f32, GroupingMarker<'_>, f32),
     columns: ReaderColumns,
     live: Live,
     frame: &ConvFrame,
@@ -14973,7 +14976,8 @@ fn expanded_message(
     let card = div()
         .id(id)
         .px(px(MESSAGE_PAD_PX))
-        .py(px(10.))
+        .pt(px(10. + separator * (space::XL - 10.)))
+        .pb(px(10.))
         .mb(px(MESSAGE_GAP_PX))
         .relative()
         .when(live.0, |card| {
@@ -15446,7 +15450,7 @@ fn missing_message_body(
         |_, _| {
             div()
                 .pb(px(8.))
-                .line_height(px(theme.ui_px * 1.45))
+                .line_height(px(ReaderText::Body.line_height(theme.ui_px)))
                 .text_color(rgb(theme.dimmed))
                 .opacity(alpha)
                 .child(line.to_owned())
@@ -15730,7 +15734,7 @@ fn web_placeholder(
     column: ReaderColumn,
     height: f32,
 ) -> gpui::AnyElement {
-    let line_height = theme.ui_px * 1.45;
+    let line_height = ReaderText::Body.line_height(theme.ui_px);
     column
         .place(
             div()
@@ -15807,6 +15811,8 @@ fn plain_message_body(
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
     let blocks: Vec<_> = {
+        let pitch = px(ReaderText::Body.line_height(theme.ui_px));
+        let gap = fell_render::reader_paragraph_gap(theme.ui_px);
         // A signature and the quote next to it fold as one, as in HTML.
         // A draft's markdown is painted as its compose window shows it.
         let palette = mail_body::palette(theme);
@@ -15853,20 +15859,16 @@ fn plain_message_body(
             .enumerate()
             .map(|(run, (at, kind, texts))| match kind {
                 None if let BodyBlock::List(blocks) = &body.blocks[at] => div()
-                    .pt(px(14.))
-                    .pb(px(22.))
-                    .child(
-                        crate::render::blocks_column_spaced(
-                            blocks,
-                            &palette,
-                            false,
-                            &crate::render::ImageGallery::default(),
-                            folds.columns.blocks(folds.fill).with_links(folds.live),
-                            crate::render::BLOCK_GAP,
-                            &markers,
-                        )
-                        .line_height(px(theme.ui_px * 1.45)),
-                    )
+                    .pb(px(gap))
+                    .child(crate::render::blocks_column_spaced(
+                        blocks,
+                        &palette,
+                        false,
+                        &crate::render::ImageGallery::default(),
+                        folds.columns.blocks(folds.fill).with_links(folds.live),
+                        gap,
+                        &markers,
+                    ))
                     .into_any_element(),
                 None if let BodyBlock::Forward { summary, header } = &body.blocks[at] => {
                     fold_section(
@@ -15880,7 +15882,7 @@ fn plain_message_body(
                                 |columns| columns.prose,
                                 |_, live| {
                                     div()
-                                        .line_height(px(theme.ui_px * 1.4))
+                                        .line_height(pitch)
                                         .text_color(rgb(theme.dimmed))
                                         .child(crate::render::plain_text(
                                             header,
@@ -15905,7 +15907,7 @@ fn plain_message_body(
                             .child(
                                 history_rule(div(), rtl, crate::theme::strong_border(theme))
                                     .text_color(rgb(theme.dimmed))
-                                    .line_height(px(theme.ui_px * 1.4))
+                                    .line_height(pitch)
                                     .child(crate::render::plain_text(
                                         text,
                                         quiet,
@@ -15926,8 +15928,8 @@ fn plain_message_body(
                     |columns| columns.prose,
                     |_, live| {
                         div()
-                            .pb(px(8.))
-                            .line_height(px(theme.ui_px * 1.45))
+                            .pb(px(gap))
+                            .line_height(pitch)
                             .map(|block| match &body.blocks[at] {
                                 BodyBlock::Markdown { doc, agent } => block
                                     .child(crate::compose_ui::render_draft_doc(doc, *agent, theme)),
@@ -15955,7 +15957,6 @@ fn plain_message_body(
                         .iter()
                         .find(|text| text.chars().any(char::is_alphabetic))
                         .is_some_and(|text| crate::render::is_right_to_left(text));
-                    let line_height = px(theme.ui_px * 1.4);
                     fold_section(
                         theme,
                         FoldLabel::History {
@@ -15972,10 +15973,10 @@ fn plain_message_body(
                                 |_, live| {
                                     history_rule(div(), rtl, crate::theme::strong_border(theme))
                                         .text_color(rgb(theme.dimmed))
-                                        .line_height(line_height)
+                                        .line_height(pitch)
                                         .flex()
                                         .flex_col()
-                                        .gap(line_height)
+                                        .gap(px(gap))
                                         .children(texts.iter().enumerate().map(|(index, text)| {
                                             let quoted = matches!(
                                                 body.blocks[at + index],
@@ -16023,7 +16024,6 @@ fn html_sections(
 ) -> Vec<gpui::AnyElement> {
     let palette = mail_body::palette(theme);
     let quiet = mail_body::history_palette(theme);
-    let line = px(fell_render::reader_line_height(theme.ui_px));
     let folded = &body.folded;
     let top_level_markers = markers
         .with_reader_decimal_lists(body.web.has_reader_decimal_lists())
@@ -16073,18 +16073,15 @@ fn html_sections(
                     || {
                         div()
                             .text_color(rgb(theme.dimmed))
-                            .child(
-                                crate::render::blocks_column_with_headings(
-                                    blocks,
-                                    &quiet,
-                                    folds.image_consent,
-                                    &body.gallery,
-                                    layout.with_links(folds.live && folds.open),
-                                    (8., None, probes.as_ref()),
-                                    &top_level_markers,
-                                )
-                                .line_height(line),
-                            )
+                            .child(crate::render::blocks_column_with_headings(
+                                blocks,
+                                &quiet,
+                                folds.image_consent,
+                                &body.gallery,
+                                layout.with_links(folds.live && folds.open),
+                                (8., None, probes.as_ref()),
+                                &top_level_markers,
+                            ))
                             .into_any_element()
                     },
                     cx,
@@ -16097,22 +16094,19 @@ fn html_sections(
                     .when(section.quiet, |quiet| {
                         quiet.pt(px(16.)).text_color(rgb(theme.dimmed))
                     })
-                    .child(
-                        crate::render::blocks_column_with_headings(
-                            blocks,
-                            if section.quiet { &quiet } else { &palette },
-                            folds.image_consent,
-                            &body.gallery,
-                            layout,
-                            (
-                                fell_render::reader_paragraph_gap(theme.ui_px),
-                                continuation,
-                                probes.as_ref(),
-                            ),
-                            &top_level_markers,
-                        )
-                        .line_height(line),
-                    )
+                    .child(crate::render::blocks_column_with_headings(
+                        blocks,
+                        if section.quiet { &quiet } else { &palette },
+                        folds.image_consent,
+                        &body.gallery,
+                        layout,
+                        (
+                            fell_render::reader_paragraph_gap(theme.ui_px),
+                            continuation,
+                            probes.as_ref(),
+                        ),
+                        &top_level_markers,
+                    ))
                     .into_any_element(),
                 Some(kind) => {
                     let history = mail_body::history_palette(theme);
@@ -16279,8 +16273,7 @@ fn history_rule(block: gpui::Div, rtl: bool, color: u32) -> gpui::Div {
 /// History under its rule. A quote's own rule is the section's, so it is
 /// not drawn again, except where a signature shares the fold: there the
 /// quote keeps a rule of its own inside, so the sender's signature and the
-/// mail it answers read as two things. History reads as a block: lines
-/// closer than the sender's own paragraphs.
+/// mail it answers read as two things.
 fn history_blocks(
     blocks: &[fell_render::Block],
     kind: Option<fell_render::Fold>,
@@ -16300,7 +16293,7 @@ fn history_blocks(
         kind,
         Some(Fold::SignatureAndQuote | Fold::QuoteAndSignature)
     );
-    let line_height = px(theme.ui_px * 1.4);
+    let gap = fell_render::reader_paragraph_gap(theme.ui_px);
     let column = |run: &[Block], layout, probes: Option<&NativeElementProbes<'_>>| {
         crate::render::blocks_column_with_headings(
             run,
@@ -16308,15 +16301,14 @@ fn history_blocks(
             image_consent,
             gallery,
             layout,
-            (8., None, probes),
+            (gap, None, probes),
             markers,
         )
-        .line_height(line_height)
     };
     div()
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(gap))
         .children(blocks.iter().enumerate().map(|(index, block)| match block {
             Block::Quote { blocks } => {
                 let children = probes.map(|probes| probes.child(index));
@@ -16553,7 +16545,7 @@ fn recipient_lines(
             cx.notify();
         }
     });
-    let size = px(theme.ui_px - 1.0);
+    let size = px(theme.ui_px * 0.9);
     let style = conversation_line_style(window, theme, size);
     let space = line_px_with_style(window, &style, " ", FontWeight::NORMAL);
     let status_width = status.map_or(0.0, |(_, retry)| {
@@ -16773,7 +16765,7 @@ fn recipient_lines(
     };
     div()
         .w(px(width))
-        .pb(px(10.))
+        .pb(px(space::MD))
         .text_size(size)
         .child(
             div()
@@ -20649,7 +20641,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_reader_list_items_have_a_26_pixel_pitch() {
+    fn draft_reader_list_items_use_the_body_pitch_and_item_gap() {
         use gpui::{ParentElement, Styled, TestAppContext, div, point, px, size};
 
         let mut theme = crate::theme::load();
@@ -20671,7 +20663,7 @@ mod tests {
                     measured.set(f32::from(bounds[1].size.height - bounds[0].size.height));
                 })
         });
-        assert_eq!(pitch.get(), 26.);
+        assert!((pitch.get() - 27.75).abs() < 0.51);
     }
 
     #[test]
@@ -21993,6 +21985,54 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn a_wrapped_reader_subject_fits_its_font_on_every_line() {
+        use gpui::{px, size};
+
+        let (mut app, inbox, _) = header_reader();
+        app.simulate_window_resize(inbox.into(), size(px(760.), px(900.)));
+        let subject = concat!(
+            "Plans for the visiting crew and the harbor tour, ",
+            "including arrival times, the dock assignment and ",
+            "the keys to the office and the signal shed"
+        );
+        for ui_px in [13., 15., 30.] {
+            inbox
+                .update(&mut app, |inbox, _, cx| {
+                    inbox.theme.ui_px = ui_px;
+                    inbox.session.threads[0].subject = subject.into();
+                    cx.notify();
+                })
+                .unwrap();
+            draw_header_reader(&mut app, inbox);
+            let mut centers = inbox
+                .update(&mut app, |inbox, window, _| {
+                    subject
+                        .char_indices()
+                        .map(|(offset, _)| {
+                            inbox
+                                .reader_selection
+                                .point_in_text(subject, offset, window)
+                                .expect("the reader registered its subject")
+                                .y
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap();
+            centers.dedup();
+            assert!(centers.len() > 1, "{ui_px}px UI: subject must wrap");
+            let font_size = px(ui_px * 4. / 3.);
+            for pair in centers.windows(2) {
+                let pitch = pair[1] - pair[0];
+                assert!(pitch >= font_size, "{ui_px}px UI: {pitch:?}");
+                assert!(
+                    (pitch - font_size * 1.25).abs() < px(0.01),
+                    "{ui_px}px UI: {pitch:?}"
+                );
+            }
+        }
+    }
+
     fn header_point(
         app: &mut gpui::TestAppContext,
         inbox: gpui::WindowHandle<super::Inbox>,
@@ -23114,6 +23154,42 @@ mod tests {
                 assert_eq!(inbox.reader_selection.visual(), None);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn reader_paragraph_motions_keep_the_short_blank_line_and_copy_the_source() {
+        use gpui::px;
+
+        let (mut app, inbox, _) = visual_reader(&["One\nStill one\n\nTwo\nStill two"]);
+        let line = |app: &mut gpui::TestAppContext| {
+            inbox
+                .update(app, |inbox, _, _| {
+                    inbox.reader_selection.head_line().unwrap()
+                })
+                .unwrap()
+        };
+        let size = inbox
+            .update(&mut app, |inbox, _, _| inbox.theme.ui_px)
+            .unwrap();
+        let pitch = px(fell_render::ReaderText::Body.line_height(size));
+        let gap = px(fell_render::reader_paragraph_gap(size));
+        type_reader_keys(&mut app, inbox, "v");
+        let first = line(&mut app);
+        type_reader_keys(&mut app, inbox, "}");
+        let second = line(&mut app);
+        assert!((second.top() - first.top() - pitch * 2. - gap).abs() < px(0.01));
+        assert!((second.size.height - pitch).abs() < px(0.01));
+        type_reader_keys(&mut app, inbox, "{");
+        assert_eq!(line(&mut app), first);
+        type_reader_keys(&mut app, inbox, "2j");
+        let blank = line(&mut app);
+        assert!((blank.size.height - gap).abs() < px(0.01));
+        assert!((blank.bottom() - second.top()).abs() < px(0.01));
+        type_reader_keys(&mut app, inbox, "j$y");
+        assert_eq!(
+            clipboard_text(&app).as_deref(),
+            Some("One\nStill one\n\nTwo")
+        );
     }
 
     #[test]

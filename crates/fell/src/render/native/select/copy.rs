@@ -550,7 +550,7 @@ fn place(
             } else {
                 origin.x + shaped.layout().width
             };
-            (end, origin.y, leaf.line_height)
+            (end, origin.y, leaf.line_boxes().height(line))
         }
         _ => (
             region.bounds.right(),

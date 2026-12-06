@@ -190,14 +190,19 @@ impl Block {
             }
         }
 
-        let a_top = first.bounds.top() + first.line_height * first.line_of(anchor.1).0 as f32;
-        let h_top = last.bounds.top() + last.line_height * last.line_of(head.1).0 as f32;
+        let a_line = first.line_of(anchor.1).0;
+        let h_line = last.line_of(head.1).0;
+        let a_top = first.line_top(a_line);
+        let h_top = last.line_top(h_line);
         let (top, bottom) = if a_top < h_top {
-            (a_top, h_top + last.line_height)
+            (a_top, last.line_bottom(h_line))
         } else if a_top > h_top {
-            (h_top, a_top + first.line_height)
+            (h_top, first.line_bottom(a_line))
         } else {
-            (a_top, a_top + first.line_height.max(last.line_height))
+            (
+                a_top,
+                first.line_bottom(a_line).max(last.line_bottom(h_line)),
+            )
         };
         let a = CornerEdges::at(first, anchor.1, selection.block_edges[0], window);
         let h = CornerEdges::at(last, head.1, selection.block_edges[1], window);
@@ -224,10 +229,10 @@ impl Block {
                     && right.is_none_or(|right| leaf.bounds.left() < right);
                 (0, usize::from(overlaps))
             } else {
-                let height = f32::from(leaf.line_height);
-                let centre = leaf.bounds.top() + leaf.line_height / 2.;
-                let start = (f32::from(top - centre) / height).ceil() as usize;
-                let end = ((f32::from(bottom - centre) / height).floor() + 1.) as usize;
+                let first = leaf.line_at(top);
+                let last = leaf.line_at(bottom);
+                let start = first + usize::from(leaf.line_centre(first) < top);
+                let end = last + usize::from(leaf.line_centre(last) <= bottom);
                 (start, end)
             };
             let mut highlights = Vec::new();
@@ -250,7 +255,7 @@ impl Block {
                 };
                 highlights.extend(selected.iter().cloned());
                 lines.push((
-                    bounds.top() + leaf.line_height * row as f32,
+                    bounds.top() + leaf.line_boxes().top(row),
                     BlockLine {
                         at,
                         left: piece_left,

@@ -5,7 +5,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::scroll_anchor::NativeElementProbes;
-use fell_render::{Align, Block, ImageSource, Inline, ListItem, ListLabelStyle, StyledDocument};
+use fell_render::{
+    Align, Block, ImageSource, Inline, ListItem, ListLabelStyle, ReaderText, StyledDocument,
+};
 use gpui::{
     AnyElement, App, Bounds, Div, Element, ElementId, FontStyle, FontWeight, GlobalElementId,
     HighlightStyle, InspectorElementId, IntoElement, LayoutId, Pixels, RenderImage, SharedString,
@@ -276,13 +278,8 @@ fn walk_inlines_sources(inlines: &[Inline], visit: &mut impl FnMut(&ImageSource)
     }
 }
 
-/// Space between blocks. A short letter uses this rhythm instead of a
-/// closing rule.
-pub const BLOCK_GAP: f32 = 24.;
-
-/// A caption under a sketch uses half the paragraph rhythm, so it reads as
-/// a label for the drawing. The next block still gets [`BLOCK_GAP`].
-const CAPTION_GAP: f32 = BLOCK_GAP / 2.;
+/// A caption under a sketch belongs to the drawing above it.
+const CAPTION_GAP: f32 = 8.;
 
 /// Native styled text. Compose paints markdown through this same function.
 pub fn document_column(
@@ -328,7 +325,7 @@ pub fn blocks_column(
         allow_remote,
         gallery,
         BlockColumn::full(width),
-        BLOCK_GAP,
+        fell_render::reader_paragraph_gap(markers.size().into()),
         &markers,
     )
 }
@@ -869,7 +866,7 @@ struct BlockPaint<'a> {
     markers: &'a ListMarkerFont<'a>,
 }
 
-/// [`blocks_column`] with `gap` between blocks instead of [`BLOCK_GAP`]:
+/// [`blocks_column`] with a custom gap between blocks:
 /// opened history sits tighter than the sender's own paragraphs.
 pub(crate) fn blocks_column_spaced<'a>(
     blocks: &[Block],
@@ -904,9 +901,11 @@ pub(crate) fn blocks_column_with_headings<'a>(
     ),
     markers: &ListMarkerFont,
 ) -> gpui::Div {
-    // A short letter should reach the lower part of the pane. The gaps and
-    // line height do that without adding a fake closing rule.
-    let mut column = div().flex().flex_col().line_height(px(22.));
+    let body_size = f32::from(markers.size());
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .line_height(px(ReaderText::Body.line_height(body_size)));
     let layout = layout.into();
     let context = BlockPaint {
         palette,
@@ -971,7 +970,7 @@ pub(crate) fn blocks_column_with_headings<'a>(
             {
                 STACKED_LINE_GAP
             } else {
-                gap_between(above, &blocks[start]) * gap
+                gap_between(above, &blocks[start], body_size, gap)
             }
         });
         let child = if let Some(continuation) = continuation
@@ -1004,13 +1003,12 @@ fn blocked_line(block: &Block, allow_remote: bool, gallery: &ImageGallery) -> bo
         || matches!(block, Block::Paragraph { inlines } if blocked_image_alts(inlines, allow_remote).is_some())
 }
 
-/// Space above `block`, as a share of the column's gap. A heading sits
-/// closer to the text it introduces than to the text before it.
-fn gap_between(above: &Block, block: &Block) -> f32 {
+/// A heading sits closer to the text it introduces than to the text before it.
+fn gap_between(above: &Block, block: &Block, body_size: f32, gap: f32) -> f32 {
     match (above, block) {
-        (_, Block::Heading { .. }) => 1.5,
-        (Block::Heading { .. }, _) => 0.5,
-        _ => 1.0,
+        (_, Block::Heading { .. }) => body_size,
+        (Block::Heading { .. }, _) => body_size * 0.35,
+        _ => gap,
     }
 }
 
@@ -1119,7 +1117,10 @@ fn render_child_blocks(
     context: BlockPaint<'_>,
     layout: BlockColumn<'_>,
     probes: Option<&NativeElementProbes<'_>>,
+    paragraph_gap: f32,
+    nested_list_gap: Option<f32>,
 ) -> impl Iterator<Item = AnyElement> {
+    let body_size = context.markers.size().into();
     blocks.iter().enumerate().map(move |(index, block)| {
         // Later blocks copy a blank line apart; a nested list continues
         // its list item on the next line.
@@ -1129,7 +1130,22 @@ fn render_child_blocks(
             Lead::Block
         };
         let layout = later(layout, index, lead);
-        render_block_at(block, context, layout, probes.map(|probes| (probes, index)))
+        let child = render_block_at(block, context, layout, probes.map(|probes| (probes, index)));
+        if index > 0 {
+            let previous = &blocks[index - 1];
+            let gap = nested_list_gap
+                .filter(|_| {
+                    matches!(block, Block::List { .. }) || matches!(previous, Block::List { .. })
+                })
+                .unwrap_or_else(|| gap_between(previous, block, body_size, paragraph_gap));
+            if gap != paragraph_gap {
+                return div()
+                    .mt(px(gap - paragraph_gap))
+                    .child(child)
+                    .into_any_element();
+            }
+        }
+        child
     })
 }
 
@@ -1145,6 +1161,8 @@ fn render_block(
         gallery,
         markers,
     } = context;
+    let body_size = f32::from(markers.size());
+    let paragraph_gap = fell_render::reader_paragraph_gap(body_size);
     match block {
         Block::Heading { level, inlines } => {
             let mut heading = div().font_weight(FontWeight::BOLD);
@@ -1154,6 +1172,9 @@ fn render_block(
                 _ => heading.text_base(),
             };
             heading
+                .line_height(gpui::DefiniteLength::Fraction(
+                    ReaderText::Heading.line_height_ratio(),
+                ))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -1179,19 +1200,28 @@ fn render_block(
             };
             div()
                 .text_size(px(FINE_PRINT_PX))
-                .line_height(px(18.))
+                .line_height(px(ReaderText::Body.line_height(FINE_PRINT_PX)))
                 .text_color(paint(palette.dimmed))
                 .flex()
                 .flex_col()
-                .gap(px(BLOCK_GAP / 2.))
-                .children(render_child_blocks(blocks, context, layout, probes))
+                .gap(px(12.))
+                .children(render_child_blocks(
+                    blocks, context, layout, probes, 12., None,
+                ))
                 .into_any_element()
         }
         Block::ReplyHeader { blocks } => div()
             .flex()
             .flex_col()
-            .gap(px(BLOCK_GAP))
-            .children(render_child_blocks(blocks, context, layout, probes))
+            .gap(px(paragraph_gap))
+            .children(render_child_blocks(
+                blocks,
+                context,
+                layout,
+                probes,
+                paragraph_gap,
+                None,
+            ))
             .into_any_element(),
         Block::Quote { blocks } => {
             let (quote, layout) =
@@ -1200,8 +1230,15 @@ fn render_block(
                 .text_color(paint(palette.foreground))
                 .flex()
                 .flex_col()
-                .gap_2()
-                .children(render_child_blocks(blocks, context, layout, probes))
+                .gap(px(paragraph_gap))
+                .children(render_child_blocks(
+                    blocks,
+                    context,
+                    layout,
+                    probes,
+                    paragraph_gap,
+                    None,
+                ))
                 .into_any_element()
         }
         Block::List {
@@ -1223,13 +1260,7 @@ fn render_block(
             div()
                 .flex()
                 .flex_col()
-                .map(|list| {
-                    if layout.reader.is_some() {
-                        list.gap(px(fell_render::READER_LIST_GAP))
-                    } else {
-                        list.gap_2()
-                    }
-                })
+                .gap(px(fell_render::reader_list_gap(body_size)))
                 .children(
                     items
                         .iter()
@@ -1366,6 +1397,8 @@ fn list_item(
     layout: BlockColumn,
     probes: Option<&NativeElementProbes<'_>>,
 ) -> AnyElement {
+    let body_size = context.markers.size().into();
+    let paragraph_gap = fell_render::reader_paragraph_gap(body_size);
     let nested = BlockColumn {
         list_depth: layout.list_depth + 1,
         select: TextCtx {
@@ -1402,8 +1435,15 @@ fn list_item(
                 .min_w(px(0.))
                 .flex()
                 .flex_col()
-                .gap_2()
-                .children(render_child_blocks(&item.blocks, context, nested, probes)),
+                .gap(px(paragraph_gap))
+                .children(render_child_blocks(
+                    &item.blocks,
+                    context,
+                    nested,
+                    probes,
+                    paragraph_gap,
+                    Some(fell_render::reader_list_gap(body_size)),
+                )),
         )
         .into_any_element()
 }
@@ -1685,7 +1725,9 @@ fn table_cell_content(
         .flex()
         .flex_col()
         .gap_2()
-        .children(render_child_blocks(blocks, context, column, probes))
+        .children(render_child_blocks(
+            blocks, context, column, probes, 8., None,
+        ))
         .into_any_element()
 }
 
@@ -2744,6 +2786,7 @@ pub(crate) fn plain_text(
     }
     let mut element = MailText::new(text.text.clone(), runs, palette, None);
     element.select = select;
+    element.compact_blank_lines = true;
     if live {
         element.id = Some(ElementId::named_usize("plain-mail-text", block));
     }
@@ -3114,12 +3157,67 @@ struct WrapKey {
     urls: Vec<Range<usize>>,
     size: Pixels,
     width: Option<Pixels>,
+    /// Stored plain text keeps its source lines but paints blank ones shorter.
+    plain_pitch: Option<Pixels>,
 }
 
 #[derive(Default)]
 struct WrappedMail {
     lines: Vec<MailLine>,
     width: Pixels,
+    /// Relative top of each row and the final bottom, when pitches differ.
+    row_edges: Vec<Pixels>,
+}
+
+#[derive(Clone, Copy)]
+struct LineBoxes<'a> {
+    pitch: Pixels,
+    edges: &'a [Pixels],
+}
+
+impl LineBoxes<'_> {
+    fn top(self, line: usize) -> Pixels {
+        self.edges
+            .get(line)
+            .copied()
+            .unwrap_or(self.pitch * line as f32)
+    }
+
+    fn height(self, line: usize) -> Pixels {
+        if self.edges.is_empty() {
+            self.pitch
+        } else {
+            self.top(line + 1) - self.top(line)
+        }
+    }
+
+    fn line_at(self, y: Pixels) -> usize {
+        if self.edges.is_empty() {
+            (f32::from(y) / f32::from(self.pitch).max(f32::EPSILON)).floor() as usize
+        } else {
+            self.edges
+                .partition_point(|&edge| edge <= y)
+                .saturating_sub(1)
+        }
+    }
+
+    /// First row whose top is at or after `y`.
+    fn first_at_or_after(self, y: Pixels) -> usize {
+        if self.edges.is_empty() {
+            (f32::from(y) / f32::from(self.pitch).max(f32::EPSILON)).ceil() as usize
+        } else {
+            self.edges.partition_point(|&edge| edge < y)
+        }
+    }
+}
+
+impl WrappedMail {
+    fn line_boxes(&self, pitch: Pixels) -> LineBoxes<'_> {
+        LineBoxes {
+            pitch,
+            edges: &self.row_edges,
+        }
+    }
 }
 
 /// MailText elements are rebuilt by their parent on animation frames. Keep
@@ -3152,6 +3250,7 @@ impl WrapCache {
         let size = |key: &WrapKey, body: &WrappedMail| {
             key.text.len()
                 + body.lines.len() * std::mem::size_of::<MailLine>()
+                + body.row_edges.len() * std::mem::size_of::<Pixels>()
                 + key.fonts.len() * std::mem::size_of::<(usize, gpui::Font)>()
                 + (key.keep.len() + key.urls.len()) * std::mem::size_of::<Range<usize>>()
         };
@@ -3194,6 +3293,7 @@ struct MailText {
     mono_family: Option<SharedString>,
     wrapped: Rc<RefCell<Rc<WrappedMail>>>,
     line_height: Pixels,
+    compact_blank_lines: bool,
     font_size: Pixels,
     text_runs: Rc<[gpui::TextRun]>,
     select: TextCtx,
@@ -3218,6 +3318,7 @@ impl MailText {
             mono_family,
             wrapped: Rc::default(),
             line_height: px(0.),
+            compact_blank_lines: false,
             font_size: px(0.),
             text_runs: Rc::new([]),
             select: TextCtx::default(),
@@ -3324,6 +3425,7 @@ impl Element for MailText {
             .map(|link| link.range.clone())
             .collect();
         let rtl = self.rtl;
+        let plain_pitch = self.compact_blank_lines.then_some(line_height);
         let measured = Rc::clone(&self.wrapped);
         let layout = window.request_measured_layout(
             gpui::Style::default(),
@@ -3339,13 +3441,15 @@ impl Element for MailText {
                     urls: urls.clone(),
                     size: font_size,
                     width,
+                    plain_pitch,
                 };
                 let wrapped = cx
                     .global::<MailWrapping>()
                     .0
                     .borrow_mut()
                     .get_or_wrap(key, |key| wrap_shaped_mail(key, &runs, rtl, window));
-                let size = gpui::size(wrapped.width, line_height * wrapped.lines.len() as f32);
+                let height = wrapped.line_boxes(line_height).top(wrapped.lines.len());
+                let size = gpui::size(wrapped.width, height);
                 *measured.borrow_mut() = wrapped;
                 size
             },
@@ -3424,13 +3528,13 @@ impl Element for MailText {
         let highlight = select::Highlight::for_leaf(prepainted.leaf, self.font_size);
         if let Some(highlight) = &highlight {
             // Blank lines have no glyphs to draw but are part of a selection.
-            self.for_blank_line(bounds, window, |line, origin, window| {
+            self.for_blank_line(bounds, window, |line, origin, height, window| {
                 highlight.paint_line(
                     &self.text,
                     line.range.clone(),
                     None,
                     origin,
-                    self.line_height,
+                    height,
                     self.rtl,
                     window,
                 );
@@ -3439,7 +3543,7 @@ impl Element for MailText {
                     line.range.clone(),
                     None,
                     origin,
-                    self.line_height,
+                    height,
                     self.rtl,
                     window,
                 );
@@ -3520,15 +3624,10 @@ impl MailText {
     /// `first..end` line indices.
     fn visible_lines(&self, bounds: Bounds<Pixels>, window: &Window) -> Range<usize> {
         let mask = window.content_mask().bounds;
-        let height = f32::from(self.line_height).max(1.0);
-        let first = (f32::from(mask.top() - bounds.top()) / height)
-            .floor()
-            .max(1.0) as usize
-            - 1;
-        let end = (f32::from(mask.bottom() - bounds.top()) / height)
-            .ceil()
-            .max(0.0) as usize
-            + 1;
+        let wrapped = self.wrapped.borrow();
+        let boxes = wrapped.line_boxes(self.line_height);
+        let first = boxes.line_at(mask.top() - bounds.top()).saturating_sub(1);
+        let end = boxes.first_at_or_after(mask.bottom() - bounds.top()) + 1;
         first..end
     }
 
@@ -3536,10 +3635,11 @@ impl MailText {
         &self,
         bounds: Bounds<Pixels>,
         window: &mut Window,
-        mut visit: impl FnMut(&MailLine, gpui::Point<Pixels>, &mut Window),
+        mut visit: impl FnMut(&MailLine, gpui::Point<Pixels>, Pixels, &mut Window),
     ) {
         let visible = self.visible_lines(bounds, window);
         let wrapped = self.wrapped.borrow();
+        let boxes = wrapped.line_boxes(self.line_height);
         for (at, line) in wrapped
             .lines
             .iter()
@@ -3553,8 +3653,8 @@ impl MailText {
                 } else {
                     bounds.left()
                 };
-                let origin = gpui::point(x, bounds.origin.y + self.line_height * at as f32);
-                visit(line, origin, window);
+                let origin = gpui::point(x, bounds.top() + boxes.top(at));
+                visit(line, origin, boxes.height(at), window);
             }
         }
     }
@@ -3568,6 +3668,7 @@ impl MailText {
     ) {
         let visible = self.visible_lines(bounds, window);
         let wrapped = self.wrapped.borrow();
+        let boxes = wrapped.line_boxes(self.line_height);
         for (at, line) in wrapped
             .lines
             .iter()
@@ -3592,7 +3693,7 @@ impl MailText {
             } else {
                 bounds.left()
             };
-            let origin = gpui::point(x, bounds.origin.y + self.line_height * at as f32);
+            let origin = gpui::point(x, bounds.top() + boxes.top(at));
             visit(line, shaped, origin, window);
         }
     }
@@ -3695,7 +3796,25 @@ fn wrap_measured_mail(
             .max()
             .unwrap_or(px(0.0))
     });
-    WrappedMail { lines, width }
+    let row_edges = if let Some(pitch) = key.plain_pitch
+        && lines.iter().any(|line| line.range.is_empty())
+    {
+        let gap = px(fell_render::reader_paragraph_gap(key.size.into()));
+        let mut top = px(0.);
+        std::iter::once(top)
+            .chain(lines.iter().map(|line| {
+                top += if line.range.is_empty() { gap } else { pitch };
+                top
+            }))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    WrappedMail {
+        lines,
+        width,
+        row_edges,
+    }
 }
 
 fn dimmed_line(line: String, palette: &Palette) -> gpui::Div {
@@ -4030,13 +4149,7 @@ impl Element for PreText {
             self.mono_family.as_ref().map(SharedString::as_str),
         );
         let font_size = style.font_size.to_pixels(window.rem_size()) + px(self.grow);
-        let line_height = if self.grow > 0. {
-            font_size * 1.4
-        } else {
-            style
-                .line_height
-                .to_pixels(font_size.into(), window.rem_size())
-        };
+        let line_height = px(ReaderText::Code.line_height(font_size.into()));
         let font_id = window.text_system().resolve_font(&font);
         let advance = window
             .text_system()
@@ -6127,6 +6240,7 @@ mod decode_tests {
                 urls: Vec::new(),
                 size: gpui::px(14.0),
                 width: Some(gpui::px(width)),
+                plain_pitch: None,
             };
             let shapes = Cell::new(0);
             let measure =
@@ -6206,6 +6320,7 @@ mod decode_tests {
             urls: Vec::new(),
             size: gpui::px(14.),
             width: Some(gpui::px(600.)),
+            plain_pitch: None,
         };
         let first = cache.get_or_wrap(key.clone(), |key| {
             let width = key.width.unwrap();
@@ -6216,7 +6331,11 @@ mod decode_tests {
                 &key.urls,
                 |range, _| range.len() as f32 * 7.0,
             );
-            WrappedMail { lines, width }
+            WrappedMail {
+                lines,
+                width,
+                ..WrappedMail::default()
+            }
         });
         assert!(first.lines.len() > 500);
         for _ in 0..12 {
@@ -6288,10 +6407,10 @@ mod decode_tests {
 
     #[test]
     fn blocked_caption_shares_the_sketch_and_the_quote_keeps_the_paragraph_gap() {
-        use super::{BLOCK_GAP, CAPTION_GAP, caption_under_sketch, column_runs};
+        use super::{CAPTION_GAP, caption_under_sketch, column_runs};
         use fell_render::ImageSource;
 
-        assert_eq!(CAPTION_GAP * 2., BLOCK_GAP);
+        assert!(CAPTION_GAP < fell_render::reader_paragraph_gap(15.));
 
         let doc = html_to_document(include_str!(
             "../../../fell-render/fixtures/native-personal-reply.html"
