@@ -14,9 +14,25 @@ pub(crate) use layout::{LayoutStyles, VisibilityRules, has_visible_padding};
 /// Largest scroll width that can be captured in a single raster.
 pub const WEB_SNAPSHOT_WIDTH_LIMIT: i32 = 8192;
 
-/// Line height shared by the simple reader and themed web snapshots.
-pub fn reader_line_height(size: f32) -> f32 {
-    size * 1.6
+/// Typography shared by the reader and styled compose preview.
+pub enum ReaderText {
+    Body,
+    Heading,
+    Code,
+}
+
+impl ReaderText {
+    pub const fn line_height_ratio(self) -> f32 {
+        match self {
+            Self::Body => 1.6,
+            Self::Heading => 1.25,
+            Self::Code => 1.4,
+        }
+    }
+
+    pub const fn line_height(self, font_size: f32) -> f32 {
+        font_size * self.line_height_ratio()
+    }
 }
 
 /// Space between items in a native or colorless web list.
@@ -424,7 +440,7 @@ impl WebMail {
                 body_css.push_str(", ");
             }
             let size = text.map_or(layout::BODY_FONT_SIZE, |style| style.size);
-            let line_height = format!("{}px", reader_line_height(size));
+            let line_height = format!("{}px", ReaderText::Body.line_height(size));
             write!(
                 body_css,
                 "system-ui, sans-serif; font-size: {size}px; line-height: {line_height};",
@@ -2594,7 +2610,7 @@ mod tests {
             (15., 24., 15., 3.75),
             (18., 28.8, 18., 4.5),
         ] {
-            assert!((reader_line_height(size) - pitch).abs() < 0.001);
+            assert!((ReaderText::Body.line_height(size) - pitch).abs() < 0.001);
             assert_eq!(reader_paragraph_gap(size), paragraph_gap);
             assert_eq!(reader_list_gap(size), list_gap);
         }

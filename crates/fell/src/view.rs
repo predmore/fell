@@ -43,6 +43,7 @@ use fell_core::{
     FlagChange, FolderRole, FolderRoles, FolderSpan, ListKey, MessageId, OutboxKind, ThreadId,
     UnconfirmedServerMove, WriteBackStatus,
 };
+use fell_render::ReaderText;
 use futures::StreamExt;
 use gpui::{
     App, Application, AvailableSpace, Bounds, Context, ElementId, FocusHandle, FontWeight,
@@ -13393,9 +13394,10 @@ fn conversation(
     title_columns.card.inset += title_padding;
     title_columns.header.inset = title_columns.card.inset;
     title_columns.pane_right += title_padding;
+    let subject_size = theme.ui_px * 4. / 3.;
     let render_title = |title: &str, selectable: bool| {
         let title_width = columns.reflow.map_or(f32::INFINITY, |_| {
-            let style = conversation_line_style(window, theme, px(theme.ui_px + 5.0));
+            let style = conversation_line_style(window, theme, px(subject_size));
             line_px_with_style(window, &style, title, FontWeight::SEMIBOLD).ceil() + 4.0
         });
         title_columns.flow(
@@ -13697,9 +13699,9 @@ fn conversation(
                     .bg(rgb(theme.background))
                     .pt(px(20.))
                     .pb(px(10.))
-                    .text_size(px(theme.ui_px * 4. / 3.))
+                    .text_size(px(subject_size))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(px(theme.ui_px + 10.0))
+                    .line_height(px(ReaderText::Heading.line_height(subject_size)))
                     .child(
                         div()
                             .relative()
@@ -13979,12 +13981,13 @@ fn opening_reader_placeholder(
     } else {
         ((1. - opening.entrance) / (1. - motion::ARRIVE_FROM)).clamp(0., 1.)
     };
+    let pitch = ReaderText::Body.line_height(theme.ui_px);
     let card = div()
         .absolute()
         .top(px(CONVERSATION_TOP_PX))
         .left(px(CONVERSATION_PAD_PX + columns.card.inset))
         .w(px(columns.card.width + 2. * MESSAGE_PAD_PX))
-        .h(px(20. + 3. * fell_render::reader_line_height(theme.ui_px)))
+        .h(px(20. + 3. * pitch))
         .opacity(alpha)
         .when(opening.pending && focus > 0., |card| {
             card.child(message_cursor_mark(theme, focus, 0., 12.))
@@ -13993,7 +13996,7 @@ fn opening_reader_placeholder(
             card.child(
                 div()
                     .absolute()
-                    .top(px(14. + fell_render::reader_line_height(theme.ui_px)))
+                    .top(px(14. + pitch))
                     .left(px(MESSAGE_PAD_PX))
                     .text_color(rgb(theme.dimmed))
                     .text_size(px(theme.ui_px - 1.))
@@ -15447,7 +15450,7 @@ fn missing_message_body(
         |_, _| {
             div()
                 .pb(px(8.))
-                .line_height(px(theme.ui_px * 1.45))
+                .line_height(px(ReaderText::Body.line_height(theme.ui_px)))
                 .text_color(rgb(theme.dimmed))
                 .opacity(alpha)
                 .child(line.to_owned())
@@ -15731,7 +15734,7 @@ fn web_placeholder(
     column: ReaderColumn,
     height: f32,
 ) -> gpui::AnyElement {
-    let line_height = theme.ui_px * 1.45;
+    let line_height = ReaderText::Body.line_height(theme.ui_px);
     column
         .place(
             div()
@@ -15808,7 +15811,7 @@ fn plain_message_body(
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
     let blocks: Vec<_> = {
-        let pitch = px(fell_render::reader_line_height(theme.ui_px));
+        let pitch = px(ReaderText::Body.line_height(theme.ui_px));
         let gap = fell_render::reader_paragraph_gap(theme.ui_px);
         // A signature and the quote next to it fold as one, as in HTML.
         // A draft's markdown is painted as its compose window shows it.
@@ -15879,7 +15882,7 @@ fn plain_message_body(
                                 |columns| columns.prose,
                                 |_, live| {
                                     div()
-                                        .line_height(px(theme.ui_px * 1.4))
+                                        .line_height(pitch)
                                         .text_color(rgb(theme.dimmed))
                                         .child(crate::render::plain_text(
                                             header,
@@ -21982,6 +21985,54 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn a_wrapped_reader_subject_fits_its_font_on_every_line() {
+        use gpui::{px, size};
+
+        let (mut app, inbox, _) = header_reader();
+        app.simulate_window_resize(inbox.into(), size(px(760.), px(900.)));
+        let subject = concat!(
+            "Plans for the visiting crew and the harbor tour, ",
+            "including arrival times, the dock assignment and ",
+            "the keys to the office and the signal shed"
+        );
+        for ui_px in [13., 15., 30.] {
+            inbox
+                .update(&mut app, |inbox, _, cx| {
+                    inbox.theme.ui_px = ui_px;
+                    inbox.session.threads[0].subject = subject.into();
+                    cx.notify();
+                })
+                .unwrap();
+            draw_header_reader(&mut app, inbox);
+            let mut centers = inbox
+                .update(&mut app, |inbox, window, _| {
+                    subject
+                        .char_indices()
+                        .map(|(offset, _)| {
+                            inbox
+                                .reader_selection
+                                .point_in_text(subject, offset, window)
+                                .expect("the reader registered its subject")
+                                .y
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap();
+            centers.dedup();
+            assert!(centers.len() > 1, "{ui_px}px UI: subject must wrap");
+            let font_size = px(ui_px * 4. / 3.);
+            for pair in centers.windows(2) {
+                let pitch = pair[1] - pair[0];
+                assert!(pitch >= font_size, "{ui_px}px UI: {pitch:?}");
+                assert!(
+                    (pitch - font_size * 1.25).abs() < px(0.01),
+                    "{ui_px}px UI: {pitch:?}"
+                );
+            }
+        }
+    }
+
     fn header_point(
         app: &mut gpui::TestAppContext,
         inbox: gpui::WindowHandle<super::Inbox>,
@@ -23120,7 +23171,7 @@ mod tests {
         let size = inbox
             .update(&mut app, |inbox, _, _| inbox.theme.ui_px)
             .unwrap();
-        let pitch = px(fell_render::reader_line_height(size));
+        let pitch = px(fell_render::ReaderText::Body.line_height(size));
         let gap = px(fell_render::reader_paragraph_gap(size));
         type_reader_keys(&mut app, inbox, "v");
         let first = line(&mut app);

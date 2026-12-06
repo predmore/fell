@@ -235,7 +235,7 @@ impl Estimate {
             },
             body_inset,
             native_line_height: (native_line && !self.author_colors)
-                .then(|| super::reader_line_height(font_size)),
+                .then(|| super::ReaderText::Body.line_height(font_size)),
             root_decimal_digits: self.root_decimal_digits,
         };
         let collapsed = native_line && !self.collapsed_layouts.is_empty();
@@ -1629,7 +1629,7 @@ impl LineHeight {
 
     fn resolve(self, size: f32, metrics: TextMetrics) -> f32 {
         match self {
-            Self::Body => super::reader_line_height(BODY_FONT_SIZE),
+            Self::Body => super::ReaderText::Body.line_height(BODY_FONT_SIZE),
             Self::Normal => (metrics.normal_line)(size),
             Self::Ratio(ratio) => ratio * size,
             Self::Px(pixels) => pixels,
@@ -3241,7 +3241,7 @@ fn gmail_reply_estimates_the_simple_reader_height_before_the_fold() {
     ));
     assert_eq!(fold.fold, Some(crate::Fold::SignatureAndQuote));
     let lines = blocks.len() as f32;
-    let simple_fold_y = lines * super::reader_line_height(style.size)
+    let simple_fold_y = lines * super::ReaderText::Body.line_height(style.size)
         + (lines - 1.) * super::reader_paragraph_gap(style.size)
         + READER_BOTTOM_PAD;
     let with_inline_break = html.replace(
@@ -3420,7 +3420,7 @@ fn structural_selectors_and_negated_hover_apply_at_rest() {
         r#"<table cellspacing="0"><tr><td class="section">In town</td></tr></table>"#,
         r#"<div class="idle"></div>"#,
     ));
-    let cell_height = 80. + super::reader_line_height(BODY_FONT_SIZE) + 1.;
+    let cell_height = 80. + super::ReaderText::Body.line_height(BODY_FONT_SIZE) + 1.;
     assert_eq!(
         mail.estimated_height(440.),
         280. + 40. + cell_height + 300. + HEIGHT_ALLOWANCE + 2. * BODY_PAD_Y
@@ -3545,7 +3545,7 @@ fn height_estimates_respect_stylesheets_escapes_and_clipped_height() {
         <aside class="clipped">{hidden}</aside>
         <aside style="max-height:10px;overflow:hidden">{hidden}</aside>"#
     );
-    let paragraph = super::reader_line_height(BODY_FONT_SIZE) + 2. * BODY_FONT_SIZE;
+    let paragraph = super::ReaderText::Body.line_height(BODY_FONT_SIZE) + 2. * BODY_FONT_SIZE;
     assert_eq!(
         WebMail::prepare(&html).estimated_height(440.),
         paragraph + 20. + HEIGHT_ALLOWANCE + 2. * BODY_PAD_Y
@@ -3630,7 +3630,7 @@ fn height_estimates_keep_author_reveals_and_spacer_boxes() {
     let reveal = WebMail::prepare(
         r#"<style>.show {display:block !important}</style><div class="show" hidden>Story</div>"#,
     );
-    let line_height = super::reader_line_height(BODY_FONT_SIZE);
+    let line_height = super::ReaderText::Body.line_height(BODY_FONT_SIZE);
     assert_eq!(
         reveal.estimated_height(440.),
         line_height + HEIGHT_ALLOWANCE + 2. * BODY_PAD_Y

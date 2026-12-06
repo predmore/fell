@@ -1838,7 +1838,8 @@ fn visual_lines_and_paragraphs_cross_blocks_within_the_message() {
     let leaves = leaf_bounds(&state);
     for leaf in &leaves {
         assert!(
-            (leaf.size.height - px(fell_render::reader_line_height(size.into()))).abs() < px(0.51)
+            (leaf.size.height - px(fell_render::ReaderText::Body.line_height(size.into()))).abs()
+                < px(0.51)
         );
     }
     for pair in leaves.windows(2) {

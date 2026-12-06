@@ -5,7 +5,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::scroll_anchor::NativeElementProbes;
-use fell_render::{Align, Block, ImageSource, Inline, ListItem, ListLabelStyle, StyledDocument};
+use fell_render::{
+    Align, Block, ImageSource, Inline, ListItem, ListLabelStyle, ReaderText, StyledDocument,
+};
 use gpui::{
     AnyElement, App, Bounds, Div, Element, ElementId, FontStyle, FontWeight, GlobalElementId,
     HighlightStyle, InspectorElementId, IntoElement, LayoutId, Pixels, RenderImage, SharedString,
@@ -903,7 +905,7 @@ pub(crate) fn blocks_column_with_headings<'a>(
     let mut column = div()
         .flex()
         .flex_col()
-        .line_height(px(fell_render::reader_line_height(body_size)));
+        .line_height(px(ReaderText::Body.line_height(body_size)));
     let layout = layout.into();
     let context = BlockPaint {
         palette,
@@ -1170,6 +1172,9 @@ fn render_block(
                 _ => heading.text_base(),
             };
             heading
+                .line_height(gpui::DefiniteLength::Fraction(
+                    ReaderText::Heading.line_height_ratio(),
+                ))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -1195,7 +1200,7 @@ fn render_block(
             };
             div()
                 .text_size(px(FINE_PRINT_PX))
-                .line_height(px(18.))
+                .line_height(px(ReaderText::Body.line_height(FINE_PRINT_PX)))
                 .text_color(paint(palette.dimmed))
                 .flex()
                 .flex_col()
@@ -4144,7 +4149,7 @@ impl Element for PreText {
             self.mono_family.as_ref().map(SharedString::as_str),
         );
         let font_size = style.font_size.to_pixels(window.rem_size()) + px(self.grow);
-        let line_height = font_size * 1.4;
+        let line_height = px(ReaderText::Code.line_height(font_size.into()));
         let font_id = window.text_system().resolve_font(&font);
         let advance = window
             .text_system()

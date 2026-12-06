@@ -3098,7 +3098,7 @@ mod tests {
             border: 0x414868,
             inset: false,
         };
-        let line_height = fell_render::reader_line_height(style.size);
+        let line_height = fell_render::ReaderText::Body.line_height(style.size);
         let intro_to_list = line_height + fell_render::reader_paragraph_gap(style.size);
         for (available, width, wrapped_lines) in [(600., 600, 4), (430., 430, 5)] {
             let shot = colorless_snapshot(
@@ -3388,7 +3388,10 @@ mod tests {
                     let reference = colorless_snapshot(reference.clone(), width);
                     assert_eq!(short.links[1].rects, long.links[1].rects);
                     let caption = css_rect(&long, long.links[0].rects[0]);
-                    assert_eq!(caption[3], fell_render::reader_line_height(style.size));
+                    assert_eq!(
+                        caption[3],
+                        fell_render::ReaderText::Body.line_height(style.size)
+                    );
                     assert!(caption[0] + caption[2] <= width as f32);
                     assert!(
                         long.image.as_bytes(0) == reference.image.as_bytes(0),

@@ -23,6 +23,7 @@ use fell_core::{
     AccountId, Draft, MailBackend,
     compose::{AttachmentView, FileStamp},
 };
+use fell_render::ReaderText;
 use gpui::{
     Context, FocusHandle, FontWeight, KeyDownEvent, Pixels, RenderImage, SharedString,
     StatefulInteractiveElement, Window, deferred, div, img, prelude::*, px, rems, rgb,
@@ -7435,7 +7436,7 @@ fn text_safe(text: &str) -> String {
 }
 
 fn render_doc(doc: &StyledDoc, folder: &Path, mut paint: Paint<'_>, colors: Palette) -> gpui::Div {
-    let pitch = px(fell_render::reader_line_height(paint.text_px));
+    let pitch = px(ReaderText::Body.line_height(paint.text_px));
     paint.reading = true;
     paint.line_height = pitch;
     render_blocks(
@@ -7446,6 +7447,52 @@ fn render_doc(doc: &StyledDoc, folder: &Path, mut paint: Paint<'_>, colors: Pale
         colors,
         None,
     )
+}
+
+#[cfg(test)]
+#[test]
+fn a_wrapped_preview_heading_fits_its_font_on_every_line() {
+    use std::{cell::Cell, rc::Rc};
+
+    let mut app = gpui::TestAppContext::single();
+    let window = app.add_empty_window();
+    for ui_px in [13., 15., 30.] {
+        let font_size = px(ui_px * 1.75);
+        let width = font_size * 4.;
+        let heights = Rc::new(Cell::new([px(0.); 2]));
+        let measured = heights.clone();
+        window.draw(
+            gpui::point(px(0.), px(0.)),
+            gpui::size(width, px(300.)),
+            |_, _| {
+                div()
+                    .w(width)
+                    .flex()
+                    .flex_col()
+                    .children(["# Gate", "# Gate Gate Gate"].map(|source| {
+                        render_doc(
+                            &markdown_to_doc(source),
+                            Path::new(""),
+                            Paint::compose(Links::Target, ui_px),
+                            palette(ThemeKind::Dark),
+                        )
+                    }))
+                    .on_children_prepainted(move |bounds, _, _| {
+                        measured.set([bounds[0].size.height, bounds[1].size.height]);
+                    })
+            },
+        );
+        let [one_line, wrapped] = heights.get();
+        assert!(one_line >= font_size, "{ui_px}px UI: {one_line:?}");
+        assert!(
+            (one_line - font_size * 1.25).abs() <= px(0.5),
+            "{ui_px}px UI"
+        );
+        assert!(
+            (wrapped - one_line * 3.).abs() <= px(1.),
+            "{ui_px}px UI: {wrapped:?}"
+        );
+    }
 }
 
 fn quote_scroll_fade(scroll: gpui::ScrollHandle, background: u32, top: bool) -> impl IntoElement {
@@ -7622,12 +7669,18 @@ fn render_block_with_source(
         None => element,
     };
     match &block.body {
-        BlockBody::Heading { level, inlines } => clickable(
-            div()
-                .font_weight(FontWeight(680.))
-                .text_size(px(paint.text_px * if *level <= 1 { 1.75 } else { 1.375 }))
-                .child(render_inlines(inlines, links, colors)),
-        ),
+        BlockBody::Heading { level, inlines } => {
+            let font_size = paint.text_px * if *level <= 1 { 1.75 } else { 1.375 };
+            clickable(
+                div()
+                    .font_weight(FontWeight(680.))
+                    .text_size(px(font_size))
+                    .when(paint.reading, |heading| {
+                        heading.line_height(px(ReaderText::Heading.line_height(font_size)))
+                    })
+                    .child(render_inlines(inlines, links, colors)),
+            )
+        }
         BlockBody::Paragraph {
             inlines,
             break_rows,
@@ -7861,7 +7914,7 @@ fn quoted_tabs_keep_empty_table_columns_in_the_composer() {
 }
 
 fn body_line_height(text_px: f32) -> gpui::Pixels {
-    px(fell_render::reader_line_height(text_px).round())
+    px(ReaderText::Body.line_height(text_px).round())
 }
 
 fn list_label(ordered: bool, start: u64, index: usize) -> String {
