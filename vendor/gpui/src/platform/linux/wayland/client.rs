@@ -248,6 +248,8 @@ pub(crate) struct WaylandClientState {
     /// Protocol axes (bit 0 vertical, bit 1 horizontal) that moved since
     /// their last axis_stop. The fingers lifted once all have stopped.
     scrolling_axes: u8,
+    /// Axes with a non-zero value in the current frame.
+    frame_axes: u8,
     /// Compositor time of the latest axis event, and of an axis_stop in the
     /// current pointer frame.
     axis_time: u32,
@@ -642,6 +644,7 @@ impl WaylandClient {
             scroll_event_received: false,
             axis_source: None,
             scrolling_axes: 0,
+            frame_axes: 0,
             axis_time: 0,
             axis_stop: None,
             kinetic: KineticScroll::default(),
@@ -1818,7 +1821,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             } => {
                 state.axis_time = time;
                 if value != 0.0 {
-                    state.scrolling_axes |= axis_bit(axis);
+                    state.frame_axes |= axis_bit(axis);
                 }
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
@@ -1920,6 +1923,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
                 let coasts =
                     !wheel && matches!(source, Some(AxisSource::Finger | AxisSource::Continuous));
+                // Only finger and continuous frames make a gesture whose
+                // stops we wait for. Any other scrolling starts over, so an
+                // axis whose stop never came can't block later coasts.
+                let frame_axes = std::mem::take(&mut state.frame_axes);
+                if coasts {
+                    state.scrolling_axes |= frame_axes;
+                } else if frame_axes != 0 {
+                    state.scrolling_axes = 0;
+                }
                 // Hyprland sends a zero value with the stop. It is not movement.
                 let moved = state
                     .continuous_scroll_delta
