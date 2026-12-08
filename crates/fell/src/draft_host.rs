@@ -733,7 +733,6 @@ fn follow_theme(cx: &mut App, window: Rc<RefCell<Option<WindowHandle<ComposeView
                 .spawn(async move {
                     let snapshot = previous.reload(path.as_deref(), defaults);
                     let values = snapshot.values;
-                    gpui::set_kinetic_scrolling(values.touchpad_momentum);
                     (
                         snapshot,
                         crate::theme::load_with(values),
@@ -742,6 +741,8 @@ fn follow_theme(cx: &mut App, window: Rc<RefCell<Option<WindowHandle<ComposeView
                 })
                 .await;
             previous = snapshot;
+            // Here rather than in the reload, so it lands in order on this thread.
+            gpui::set_kinetic_scrolling(previous.values.touchpad_momentum);
             let Some(handle) = *window.borrow() else {
                 continue;
             };

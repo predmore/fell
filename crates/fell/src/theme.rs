@@ -514,7 +514,6 @@ pub fn follow<V: 'static>(
                 .spawn(async move {
                     let snapshot = previous.reload(path.as_deref(), defaults);
                     let settings = snapshot.values;
-                    gpui::set_kinetic_scrolling(settings.touchpad_momentum);
                     (
                         snapshot,
                         load_with(settings),
@@ -523,6 +522,8 @@ pub fn follow<V: 'static>(
                 })
                 .await;
             previous = snapshot;
+            // Here rather than in the reload, so it lands in order on this thread.
+            gpui::set_kinetic_scrolling(previous.values.touchpad_momentum);
             if this
                 .update(cx, |view, cx| update(view, next, motion, cx))
                 .is_err()
