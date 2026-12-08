@@ -1300,6 +1300,7 @@ impl Inbox {
             SyncKind::LocalOffline
         };
         let motion = Motion::for_preference(values.reduce_motion);
+        gpui::set_kinetic_scrolling(values.touchpad_momentum);
         let mut session = Session::new(name, email, initial, startup.keymap);
         session.loading = true;
         session.read_dwell_ms = values.read_dwell_ms;

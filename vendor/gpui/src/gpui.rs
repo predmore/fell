@@ -28,6 +28,8 @@ mod global;
 mod input;
 mod inspector;
 mod interactive;
+#[doc(hidden)]
+pub mod kinetic_scroll;
 mod key_dispatch;
 mod keymap;
 mod path_builder;
@@ -86,6 +88,7 @@ pub use http_client;
 pub use input::*;
 pub use inspector::*;
 pub use interactive::*;
+pub use kinetic_scroll::{kinetic_scrolling_enabled, set_kinetic_scrolling};
 use key_dispatch::*;
 pub use keymap::*;
 pub use path_builder::*;

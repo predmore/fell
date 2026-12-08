@@ -74,6 +74,7 @@ impl Section {
                 Value(PaneSplit),
                 Value(AgentPanelWidth),
                 Value(ReduceMotion),
+                Value(TouchpadMomentum),
             ],
             Self::Reading => &[Value(ReadDwell), Value(WebViewDefault), Value(RemoteImages)],
             Self::Keymap => &[Value(WhichKey), EffectiveBindings, EditKeymap],

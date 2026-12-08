@@ -42,6 +42,9 @@ use wayland_protocols::wp::cursor_shape::v1::client::{
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
+use wayland_protocols::wp::pointer_gestures::zv1::client::{
+    zwp_pointer_gesture_hold_v1, zwp_pointer_gestures_v1,
+};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
     self, ZwpPrimarySelectionOfferV1,
 };
@@ -70,6 +73,7 @@ use super::{
     window::{ImeInput, WaylandWindowStatePtr},
 };
 
+use crate::kinetic_scroll::KineticScroll;
 use crate::platform::{PlatformWindow, blade::BladeContext};
 use crate::{
     AnyWindowHandle, Bounds, Capslock, CursorStyle, DOUBLE_CLICK_INTERVAL, DevicePixels, DisplayId,
@@ -117,6 +121,8 @@ pub struct Globals {
     pub decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     pub blur_manager: Option<org_kde_kwin_blur_manager::OrgKdeKwinBlurManager>,
     pub text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+    /// Version 3, for hold gestures: fingers resting on the touchpad stop a coast.
+    pub pointer_gestures: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
     pub executor: ForegroundExecutor,
 }
 
@@ -154,6 +160,13 @@ impl Globals {
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
             blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
+            pointer_gestures: globals
+                .bind(
+                    &qh,
+                    zwp_pointer_gestures_v1::REQ_GET_HOLD_GESTURE_SINCE..=3,
+                    (),
+                )
+                .ok(),
             executor,
             qh,
         }
@@ -196,6 +209,7 @@ pub(crate) struct WaylandClientState {
     gpu_context: BladeContext,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
+    pointer_hold: Option<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1>,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
@@ -218,6 +232,11 @@ pub(crate) struct WaylandClientState {
     pub modifiers: Modifiers,
     pub capslock: Capslock,
     axis_source: AxisSource,
+    /// Compositor time of the latest axis event, and of an axis_stop in the
+    /// current pointer frame.
+    axis_time: u32,
+    axis_stop: Option<u32>,
+    kinetic: KineticScroll,
     pub mouse_location: Option<Point<Pixels>>,
     continuous_scroll_delta: Option<Point<Pixels>>,
     discrete_scroll_delta: Option<Point<f32>>,
@@ -561,6 +580,7 @@ impl WaylandClient {
             gpu_context,
             wl_seat: seat,
             wl_pointer: None,
+            pointer_hold: None,
             wl_keyboard: None,
             cursor_shape_device: None,
             data_device,
@@ -603,6 +623,9 @@ impl WaylandClient {
             capslock: Capslock { on: false },
             scroll_event_received: false,
             axis_source: AxisSource::Wheel,
+            axis_time: 0,
+            axis_stop: None,
+            kinetic: KineticScroll::default(),
             mouse_location: None,
             continuous_scroll_delta: None,
             discrete_scroll_delta: None,
@@ -967,6 +990,7 @@ delegate_noop!(WaylandClientStatePtr: ignore wp_fractional_scale_manager_v1::WpF
 delegate_noop!(WaylandClientStatePtr: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore org_kde_kwin_blur_manager::OrgKdeKwinBlurManager);
 delegate_noop!(WaylandClientStatePtr: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+delegate_noop!(WaylandClientStatePtr: ignore zwp_pointer_gestures_v1::ZwpPointerGesturesV1);
 delegate_noop!(WaylandClientStatePtr: ignore org_kde_kwin_blur::OrgKdeKwinBlur);
 delegate_noop!(WaylandClientStatePtr: ignore wp_viewporter::WpViewporter);
 delegate_noop!(WaylandClientStatePtr: ignore wp_viewport::WpViewport);
@@ -985,9 +1009,27 @@ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
         let Some(window) = get_window(&mut state, surface_id) else {
             return;
         };
-        drop(state);
 
         if let wl_callback::Event::Done { .. } = event {
+            // A touchpad coast moves once per frame of the window it scrolls,
+            // just before that frame draws. Nothing runs here when idle.
+            let coast = state
+                .mouse_focused_window
+                .as_ref()
+                .is_some_and(|focused| focused.ptr_eq(&window))
+                .then(|| state.kinetic.tick(Instant::now()))
+                .flatten()
+                .zip(state.mouse_location);
+            let modifiers = state.modifiers;
+            drop(state);
+            if let Some(([x, y], position)) = coast {
+                window.handle_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(x), px(y))),
+                    modifiers,
+                    touch_phase: TouchPhase::Moved,
+                }));
+            }
             window.frame();
         }
     }
@@ -1194,10 +1236,18 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     .as_ref()
                     .map(|cursor_shape_manager| cursor_shape_manager.get_pointer(&pointer, qh, ()));
 
+                if let Some(hold) = state.pointer_hold.take() {
+                    hold.destroy();
+                }
                 if let Some(wl_pointer) = &state.wl_pointer {
                     wl_pointer.release();
                 }
 
+                state.pointer_hold = state
+                    .globals
+                    .pointer_gestures
+                    .as_ref()
+                    .map(|gestures| gestures.get_hold_gesture(&pointer, qh, ()));
                 state.wl_pointer = Some(pointer);
             }
         }
@@ -1250,6 +1300,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 this.handle_keyboard_layout_change();
             }
             wl_keyboard::Event::Enter { surface, .. } => {
+                state.kinetic.cancel();
                 state.keyboard_focused_window = get_window(&mut state, &surface.id());
                 state.enter_token = Some(());
 
@@ -1314,6 +1365,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             } => {
                 state.serial_tracker.update(SerialKind::KeyPress, serial);
                 state.serial_tracker.update(SerialKind::LastInput, serial);
+                // Any key stops a touchpad coast. Releases count too: a key
+                // pressed as the keyboard enters arrives in `Enter` instead.
+                state.kinetic.cancel();
 
                 let focused_window = state.keyboard_focused_window.clone();
                 let Some(focused_window) = focused_window else {
@@ -1582,6 +1636,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Leave { .. } => {
+                state.kinetic.cancel();
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
                     let input = PlatformInput::MouseExited(MouseExitEvent {
                         position: state.mouse_location.unwrap(),
@@ -1605,7 +1660,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 if state.mouse_focused_window.is_none() {
                     return;
                 }
-                state.mouse_location = Some(point(px(surface_x as f32), px(surface_y as f32)));
+                let location = point(px(surface_x as f32), px(surface_y as f32));
+                // Scroll goes to whatever is under the pointer, so a coast
+                // stops once the pointer moves rather than scroll another pane.
+                if state.mouse_location != Some(location) {
+                    state.kinetic.cancel();
+                }
+                state.mouse_location = Some(location);
 
                 if let Some(window) = state.mouse_focused_window.clone() {
                     if state
@@ -1632,6 +1693,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             } => {
                 state.serial_tracker.update(SerialKind::MousePress, serial);
                 state.serial_tracker.update(SerialKind::LastInput, serial);
+                state.kinetic.cancel();
                 let button = linux_button_to_gpui(button);
                 let Some(button) = button else { return };
                 if state.mouse_focused_window.is_none() {
@@ -1717,10 +1779,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 state.axis_source = axis_source;
             }
             wl_pointer::Event::Axis {
+                time,
                 axis: WEnum::Value(axis),
                 value,
-                ..
             } => {
+                state.axis_time = time;
                 if state.axis_source == AxisSource::Wheel {
                     return;
                 }
@@ -1804,7 +1867,30 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     _ => unreachable!(),
                 }
             }
+            wl_pointer::Event::AxisStop { time, .. } => {
+                state.axis_stop = Some(time);
+            }
             wl_pointer::Event::Frame => {
+                let coasts = matches!(
+                    state.axis_source,
+                    AxisSource::Finger | AxisSource::Continuous
+                );
+                if let Some(delta) = state.continuous_scroll_delta.filter(|_| coasts) {
+                    let time = state.axis_time;
+                    state
+                        .kinetic
+                        .track(time, [f32::from(delta.x), f32::from(delta.y)]);
+                } else if state.discrete_scroll_delta.is_some() {
+                    // A wheel notch stops a coast and never starts one.
+                    state.kinetic.cancel();
+                }
+                if let Some(time) = state.axis_stop.take() {
+                    if coasts {
+                        state.kinetic.release(time, Instant::now());
+                    } else {
+                        state.kinetic.cancel();
+                    }
+                }
                 if state.scroll_event_received {
                     state.scroll_event_received = false;
                     let continuous = state.continuous_scroll_delta.take();
@@ -2178,6 +2264,22 @@ impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()>
                 selection_source.destroy();
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1,
+        event: zwp_pointer_gesture_hold_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // Fingers resting on the touchpad stop a coast, as in GTK.
+        if let zwp_pointer_gesture_hold_v1::Event::Begin { .. } = event {
+            this.get_client().borrow_mut().kinetic.cancel();
         }
     }
 }

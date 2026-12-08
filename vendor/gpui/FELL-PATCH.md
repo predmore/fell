@@ -44,3 +44,17 @@ rebuilding its glyph layout (`src/text_system/line.rs`).
 Also (#649): Wayland window activation supplies the serial and source
 surface of the latest key or pointer press. This lets a keyboard shortcut
 in Compose raise the Inbox with an XDG activation token.
+
+Also (touchpad momentum): Wayland compositors hand clients raw finger
+deltas, so a touchpad flick stopped dead when the fingers lifted. The
+Wayland backend now records finger and continuous scroll deltas with their
+compositor timestamps, and on `wl_pointer.axis_stop` starts a coast from
+the velocity of the last 100 ms (`src/kinetic_scroll.rs`). Each window frame
+callback then dispatches one `ScrollWheelEvent` with the decayed delta, so
+every scrollable element coasts and nothing runs while idle. The coast stops
+on new finger input, fingers resting on the pad (`zwp_pointer_gestures_v1`
+hold, version 3), a button, any key, pointer motion, or the pointer leaving.
+Wheel input never coasts. `gpui::set_kinetic_scrolling(false)` turns it off.
+The math is public under `gpui::kinetic_scroll` (doc-hidden) so Fell's
+`crates/fell/tests/kinetic_scroll.rs` can test it. X11 is unchanged:
+XInput2 smooth scrolling has no end-of-gesture event.

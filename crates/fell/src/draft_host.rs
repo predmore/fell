@@ -717,6 +717,7 @@ fn follow_theme(cx: &mut App, window: Rc<RefCell<Option<WindowHandle<ComposeView
     let settings_path = crate::settings::path();
     let defaults = crate::settings::Values::default();
     let mut previous = crate::settings::Snapshot::read(settings_path.as_deref(), defaults);
+    gpui::set_kinetic_scrolling(previous.values.touchpad_momentum);
     cx.spawn(async move |cx| {
         loop {
             if watching {
@@ -732,6 +733,7 @@ fn follow_theme(cx: &mut App, window: Rc<RefCell<Option<WindowHandle<ComposeView
                 .spawn(async move {
                     let snapshot = previous.reload(path.as_deref(), defaults);
                     let values = snapshot.values;
+                    gpui::set_kinetic_scrolling(values.touchpad_momentum);
                     (
                         snapshot,
                         crate::theme::load_with(values),

@@ -30,6 +30,7 @@ pub enum Preference {
     PaneSplit,
     AgentPanelWidth,
     ReduceMotion,
+    TouchpadMomentum,
     ReadDwell,
     WebViewDefault,
     RemoteImages,
@@ -38,13 +39,14 @@ pub enum Preference {
 }
 
 impl Preference {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Theme,
         Self::FontSize,
         Self::Density,
         Self::PaneSplit,
         Self::AgentPanelWidth,
         Self::ReduceMotion,
+        Self::TouchpadMomentum,
         Self::ReadDwell,
         Self::WebViewDefault,
         Self::RemoteImages,
@@ -60,6 +62,7 @@ impl Preference {
             Self::PaneSplit => "pane_split",
             Self::AgentPanelWidth => "agent_panel_width",
             Self::ReduceMotion => "reduce_motion",
+            Self::TouchpadMomentum => "touchpad_momentum",
             Self::ReadDwell => "read_dwell_ms",
             Self::WebViewDefault => "web_view_for_bulk",
             Self::RemoteImages => "remote_image_prompt",
@@ -76,6 +79,7 @@ impl Preference {
             Self::PaneSplit => "Pane split",
             Self::AgentPanelWidth => "Agent panel width",
             Self::ReduceMotion => "Reduce motion",
+            Self::TouchpadMomentum => "Touchpad momentum",
             Self::ReadDwell => "Mark-read delay",
             Self::WebViewDefault => "Web view default",
             Self::RemoteImages => "Remote images",
@@ -92,6 +96,7 @@ impl Preference {
             Self::PaneSplit => "Settings: Pane split",
             Self::AgentPanelWidth => "Settings: Agent panel width",
             Self::ReduceMotion => "Settings: Reduce motion",
+            Self::TouchpadMomentum => "Settings: Touchpad momentum",
             Self::ReadDwell => "Settings: Mark-read delay",
             Self::WebViewDefault => "Settings: Web view default",
             Self::RemoteImages => "Settings: Remote images",
@@ -108,6 +113,7 @@ impl Preference {
             Self::PaneSplit => "List width beside the conversation.",
             Self::AgentPanelWidth => "Agent panel width beside the mail panes.",
             Self::ReduceMotion => "Limit interface animations.",
+            Self::TouchpadMomentum => "Keep scrolling after a touchpad flick.",
             Self::ReadDwell => "Wait before marking an open thread read.",
             Self::WebViewDefault if values.reading.web_view_for_bulk => {
                 "Newsletters open in web view. Senders you set with w keep theirs."
@@ -149,6 +155,12 @@ impl Preference {
                 None => "Follow desktop",
                 Some(true) => "On",
                 Some(false) => "Off",
+            }
+            .into(),
+            Self::TouchpadMomentum => if values.touchpad_momentum {
+                "On"
+            } else {
+                "Off"
             }
             .into(),
             Self::ReadDwell => delay_label(values.read_dwell_ms),
@@ -215,6 +227,7 @@ impl Preference {
                 Some(reduce) => reduce.into(),
                 None => "system".into(),
             },
+            Self::TouchpadMomentum => (!values.touchpad_momentum).into(),
             Self::ReadDwell => Value::from(step(
                 &[0, 250, 500, 750, 1000, 1500, 2000, 3000, 5000, 10000],
                 values.read_dwell_ms,
@@ -281,6 +294,7 @@ impl Preference {
                     Some(item.as_bool()?)
                 };
             }
+            Self::TouchpadMomentum => values.touchpad_momentum = item.as_bool()?,
             Self::ReadDwell => values.read_dwell_ms = integer(0..=10_000)?,
             Self::WebViewDefault => values.reading.web_view_for_bulk = item.as_bool()?,
             Self::RemoteImages => values.reading.remote_image_prompt = item.as_bool()?,
@@ -401,6 +415,8 @@ pub struct Values {
     pub agent_panel_width: Option<u16>,
     /// None follows GTK, even if a legacy environment override is set.
     pub reduce_motion: Option<bool>,
+    /// A touchpad flick coasts to a stop after the fingers lift (Wayland).
+    pub touchpad_momentum: bool,
     pub read_dwell_ms: u64,
     pub reading: ReadingDefaults,
     pub which_key_ms: u64,
@@ -416,6 +432,7 @@ impl Default for Values {
             pane_split: None,
             agent_panel_width: None,
             reduce_motion: Motion::environment_preference(),
+            touchpad_momentum: true,
             read_dwell_ms: 0,
             reading: ReadingDefaults::default(),
             which_key_ms: 300,
@@ -617,6 +634,35 @@ mod tests {
     use std::fs;
     use std::io::Write;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn touchpad_momentum_defaults_on_cycles_off_and_ignores_bad_values() {
+        let defaults = Values::default();
+        assert!(defaults.touchpad_momentum);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+
+        let saved = save(
+            &path,
+            defaults,
+            Edit::Cycle(Preference::TouchpadMomentum, false),
+        )
+        .unwrap();
+        assert!(!saved.values.touchpad_momentum);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "touchpad_momentum = false\n"
+        );
+        assert_eq!(Preference::TouchpadMomentum.display(saved.values), "Off");
+
+        fs::write(&path, "touchpad_momentum = \"fast\"\n").unwrap();
+        let invalid = saved.reload(Some(&path), defaults);
+        assert!(invalid.values.touchpad_momentum);
+        assert_eq!(
+            invalid.invalid,
+            [(Preference::TouchpadMomentum, "\"fast\"".to_owned())]
+        );
+    }
 
     #[test]
     fn reading_defaults_validate_and_persist_independently() {
