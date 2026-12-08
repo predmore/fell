@@ -22,7 +22,7 @@ pub const ARMING: Duration = Duration::from_millis(500);
 const MAX_PAGE_COUNT: usize = 10_000;
 
 fn page_count_of(count: usize) -> usize {
-    count.max(1).min(MAX_PAGE_COUNT)
+    count.clamp(1, MAX_PAGE_COUNT)
 }
 /// The prompt grows to this many lines, then scrolls.
 pub const PROMPT_MAX_LINES: usize = 8;
