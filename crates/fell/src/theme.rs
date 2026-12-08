@@ -496,6 +496,7 @@ pub fn follow<V: 'static>(
     let settings_path = crate::settings::path();
     let defaults = crate::settings::Values::default();
     let mut previous = crate::settings::Snapshot::read(settings_path.as_deref(), defaults);
+    gpui::set_kinetic_scrolling(previous.values.touchpad_momentum);
     cx.spawn(async move |this, cx| {
         loop {
             if watching {
@@ -521,6 +522,8 @@ pub fn follow<V: 'static>(
                 })
                 .await;
             previous = snapshot;
+            // Here rather than in the reload, so it lands in order on this thread.
+            gpui::set_kinetic_scrolling(previous.values.touchpad_momentum);
             if this
                 .update(cx, |view, cx| update(view, next, motion, cx))
                 .is_err()

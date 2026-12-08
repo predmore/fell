@@ -863,6 +863,7 @@ impl Inbox {
         next_motion: Motion,
         cx: &mut Context<Self>,
     ) {
+        gpui::set_kinetic_scrolling(snapshot.values.touchpad_momentum);
         let availability_changed = self.refresh_settings_availability();
         let prior = &self.settings_view.snapshot;
         if *prior == snapshot && self.theme == theme && self.motion.motion == next_motion {
@@ -3062,6 +3063,7 @@ fn value_column_width(
         PaneSplit => &["Automatic", "52%"],
         AgentPanelWidth => &["Automatic", "560 px"],
         ReduceMotion => &["Follow desktop", "On", "Off"],
+        TouchpadMomentum => &["On", "Off"],
         ReadDwell => &["Immediately", "10000 ms"],
         WebViewDefault => &["Automatic", "Simple view"],
         RemoteImages => &["Show prompt", "Hide prompt"],

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A touchpad flick keeps scrolling after your fingers lift and slows to a stop, in every scrolling view on Wayland. Touch the pad, click, press a key or move the pointer to stop it. Mouse wheels are unchanged. Turn it off with **Touchpad momentum** in Settings › Appearance. ([#946](https://github.com/predmore/fell/pull/946))
 - Open the agent panel from Compose with `Space a p` to give the agent the current draft. Fell remembers the panel width, supports input methods in the prompt, and notifies you when an agent needs approval in the background. ([#694](https://github.com/predmore/fell/pull/694), [#686](https://github.com/predmore/fell/pull/686), [#681](https://github.com/predmore/fell/pull/681))
 - Select text and focus links in agent replies. The transcript holds its scroll position while new text arrives, and Fell's mail tools keep their readable labels across sessions. Fell also handles startup retry, tool previews, and context more reliably. ([#697](https://github.com/predmore/fell/pull/697), [#690](https://github.com/predmore/fell/pull/690), [#678](https://github.com/predmore/fell/pull/678), [#675](https://github.com/predmore/fell/pull/675))
 - Fell asks before switching an agent harness to a mode that skips its permission prompts. ([#698](https://github.com/predmore/fell/pull/698))
