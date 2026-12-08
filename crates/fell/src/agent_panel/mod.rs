@@ -17,6 +17,13 @@ pub use session::{CardOutcome, Chip, Follow, HostState, Item, Notice, Session};
 /// Cards and scope rows take keys and clicks only after the cursor (or the
 /// pointer) has rested on them this long.
 pub const ARMING: Duration = Duration::from_millis(500);
+
+/// The same ceiling as a conversation page count.
+const MAX_PAGE_COUNT: usize = 10_000;
+
+fn page_count_of(count: usize) -> usize {
+    count.max(1).min(MAX_PAGE_COUNT)
+}
 /// The prompt grows to this many lines, then scrolls.
 pub const PROMPT_MAX_LINES: usize = 8;
 
@@ -922,14 +929,14 @@ impl Panel {
         match &key {
             Key::Ctrl('d' | 'f') | Key::PageDown => {
                 return Outcome::one(Effect::Page {
-                    count: count.max(1),
+                    count: page_count_of(count),
                     down: true,
                     half: key == Key::Ctrl('d'),
                 });
             }
             Key::Ctrl('u' | 'b') | Key::PageUp => {
                 return Outcome::one(Effect::Page {
-                    count: count.max(1),
+                    count: page_count_of(count),
                     down: false,
                     half: key == Key::Ctrl('u'),
                 });

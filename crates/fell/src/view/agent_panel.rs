@@ -250,12 +250,30 @@ impl AgentView {
 /// height.
 const TRANSCRIPT_OVERDRAW_PX: f32 = 400.;
 
+fn page_digit(key: &Key) -> bool {
+    matches!(key, Key::Text(text) if text.len() == 1 && text.as_bytes()[0].is_ascii_digit())
+}
+
+fn transcript_page_distance(viewport: f32, count: usize, down: bool, half: bool) -> f32 {
+    let page = if half { viewport / 2. } else { viewport };
+    page * count as f32 * if down { 1. } else { -1. }
+}
+
+fn apply_deferred_pages(page: &mut TranscriptPage, viewport: f32) {
+    for (count, down, half) in page.deferred.drain(..) {
+        page.remaining += transcript_page_distance(viewport, count, down, half);
+    }
+}
+
 struct TranscriptPage {
     remaining: f32,
     cursor: Cursor,
     // A counted page can run past the rows GPUI has measured. Continue
     // after the next layout, which measures more rows around this offset.
     continuation: Option<(ListOffset, f32)>,
+    /// Page keys pressed before the list had a height. Turned into pixels
+    /// once a frame has measured the viewport.
+    deferred: Vec<(usize, bool, bool)>,
 }
 
 impl Drop for AgentView {
@@ -458,6 +476,9 @@ impl Inbox {
             Some(Cursor::Item(_) | Cursor::Choice { .. } | Cursor::Access { .. })
         );
         if event.is_held && on_card && matches!(&key, Key::Enter { .. } | Key::Text(_)) {
+            if page_digit(&key) {
+                self.agent.page = previous_page;
+            }
             return true;
         }
         // `Ctrl-c` copies a selection: bring a visual block's cached text up
@@ -467,14 +488,22 @@ impl Inbox {
             self.reader_selection.refresh_block(window);
         }
         let context = self.agent_context(cx);
+        let digit = page_digit(&key);
         match self.session.agent_panel.key(key, &context, Instant::now()) {
-            Outcome::Pass => false,
+            Outcome::Pass => {
+                // A leading `0` is not a count, and it is not a command.
+                // The page already in flight keeps going.
+                if digit {
+                    self.agent.page = previous_page;
+                }
+                false
+            }
             Outcome::Dropped => true,
             Outcome::Handled(effects) => {
                 let paging = matches!(effects.as_slice(), [Effect::Page { .. }]);
                 // A digit is the next count, not a cancel. The page already
                 // in flight keeps going, and the page key adds to it.
-                if paging || self.session.agent_panel.page_count() > 0 {
+                if paging || digit || self.session.agent_panel.page_count() > 0 {
                     self.agent.page = previous_page;
                 }
                 if let [Effect::FocusLink { back }] = effects.as_slice() {
@@ -852,14 +881,27 @@ impl Inbox {
             return;
         };
         let viewport = f32::from(self.agent_viewport().size.height);
-        let page = if half { viewport / 2. } else { viewport };
-        let distance = page * count as f32 * if down { 1. } else { -1. };
         self.agent.latest_glide = None;
         let previous = self.agent.page.take().filter(|page| page.cursor == cursor);
+        // A list that has not been laid out reports no height. Keep the
+        // count until a frame has measured it; 0px would forget the page.
+        if viewport < 1. {
+            let mut page = previous.unwrap_or(TranscriptPage {
+                remaining: 0.,
+                cursor,
+                continuation: None,
+                deferred: Vec::new(),
+            });
+            page.deferred.push((count, down, half));
+            self.agent.page = Some(page);
+            return;
+        }
+        let distance = transcript_page_distance(viewport, count, down, half);
         self.agent.page = match previous {
             // A page key while the last one is still measuring adds to the
             // distance left, including the other direction.
             Some(mut page) => {
+                apply_deferred_pages(&mut page, viewport);
                 page.remaining += distance;
                 (page.remaining.abs() >= 0.5).then_some(page)
             }
@@ -867,6 +909,7 @@ impl Inbox {
                 remaining: distance,
                 cursor,
                 continuation: None,
+                deferred: Vec::new(),
             }),
         };
     }
@@ -891,6 +934,8 @@ impl Inbox {
         let view = list.viewport_bounds();
         let viewport = f32::from(view.size.height);
         if viewport < 1. {
+            self.agent.page = Some(page);
+            window.request_animation_frame();
             return;
         }
         let logical = list.logical_scroll_top();
@@ -915,6 +960,8 @@ impl Inbox {
                     .clamp(0., viewport.next_down())
             }
         };
+        let mut page = page;
+        apply_deferred_pages(&mut page, viewport);
         let top = f32::from(-list.scroll_px_offset_for_scrollbar().y);
         let max = f32::from(list.max_offset_for_scrollbar().height);
         // One frame stays inside the rows the last layout measured. Below
@@ -963,6 +1010,7 @@ impl Inbox {
                 remaining,
                 cursor: Cursor::Item(index),
                 continuation: Some((destination, slot)),
+                deferred: page.deferred,
             });
             window.request_animation_frame();
         }
@@ -5107,6 +5155,60 @@ mod tests {
     }
 
     #[test]
+    fn a_page_before_the_transcript_is_laid_out_still_runs() {
+        let (mut app, inbox) = crate::view::tests::pending_inbox();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        let now = Instant::now();
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                let account = inbox.account_id.as_str().to_owned();
+                let mut session =
+                    Session::new(account.clone(), "qa".into(), "QA".into(), never_fell, now);
+                session.state = HostState::Ready;
+                for index in 0..80 {
+                    session.push_user(format!("Row {index}\nAnother line\n"), vec![]);
+                }
+                let panel = &mut inbox.session.agent_panel;
+                panel.account = account;
+                panel.open = true;
+                panel.begin_session(session, now);
+                panel.latest(now);
+                inbox.agent.revealed = panel.cursor;
+                inbox.session.agent_focused = true;
+                inbox.session.agent_full = true;
+                window.focus(&inbox.focus);
+                cx.notify();
+            })
+            .unwrap();
+        // The list has no height until the first layout. The count has to
+        // survive that frame.
+        app.simulate_keystrokes(handle, "2 ctrl-b");
+        for _ in 0..16 {
+            handle
+                .update(&mut app, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        }
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.agent.page.is_none(), "the page never finished");
+                let list = &inbox.agent.list;
+                let viewport = f32::from(list.viewport_bounds().size.height);
+                assert!(viewport > 1., "the transcript never laid out");
+                let from_bottom = f32::from(
+                    (list.max_offset_for_scrollbar().height
+                        + list.scroll_px_offset_for_scrollbar().y)
+                        .max(px(0.)),
+                );
+                let pages = from_bottom / viewport;
+                assert!(
+                    (pages - 2.).abs() < 0.05,
+                    "two pages before layout landed {pages} viewports from the bottom"
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn a_digit_keeps_a_transcript_page_that_is_still_measuring() {
         let (mut app, inbox) = crate::view::tests::pending_inbox();
         let handle: gpui::AnyWindowHandle = inbox.into();
@@ -5149,6 +5251,14 @@ mod tests {
                     inbox.agent.page.is_some(),
                     "the first frame did not keep the page"
                 );
+            })
+            .unwrap();
+        // A leading 0 is not a count, and it does not cancel the page.
+        app.simulate_keystrokes(handle, "0");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.agent.page.is_some(), "0 dropped the page");
+                assert_eq!(inbox.session.agent_panel.page_count(), 0);
             })
             .unwrap();
         app.simulate_keystrokes(handle, "2");

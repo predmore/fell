@@ -110,6 +110,28 @@ fn transcript_page_keys_take_a_leading_count_once() {
             half: true
         })
     );
+    // A leading 0 is not a count. A long prefix stops at the same ceiling
+    // as a conversation page.
+    assert_eq!(press(&mut panel, text("0"), now), Outcome::Pass);
+    assert_eq!(
+        press(&mut panel, Key::Ctrl('f'), now),
+        Outcome::one(Effect::Page {
+            count: 1,
+            down: true,
+            half: false
+        })
+    );
+    for _ in 0..6 {
+        press(&mut panel, text("9"), now);
+    }
+    assert_eq!(
+        press(&mut panel, Key::PageDown, now),
+        Outcome::one(Effect::Page {
+            count: 10_000,
+            down: true,
+            half: false
+        })
+    );
 }
 
 #[test]
