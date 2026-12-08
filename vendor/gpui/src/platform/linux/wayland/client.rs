@@ -101,6 +101,14 @@ use crate::{
 /// Used to convert evdev scancode to xkb scancode
 const MIN_KEYCODE: u32 = 8;
 
+fn axis_bit(axis: wl_pointer::Axis) -> u8 {
+    match axis {
+        wl_pointer::Axis::VerticalScroll => 1,
+        wl_pointer::Axis::HorizontalScroll => 2,
+        _ => 0,
+    }
+}
+
 /// Pointer motion, in logical pixels from where a touchpad coast started,
 /// that still lets it run.
 const COAST_MOTION_SLOP: f64 = 6.0;
@@ -235,7 +243,11 @@ pub(crate) struct WaylandClientState {
     repeat: KeyRepeat,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
-    axis_source: AxisSource,
+    /// The source named in the current pointer frame, if any.
+    axis_source: Option<AxisSource>,
+    /// Protocol axes (bit 0 vertical, bit 1 horizontal) that moved since
+    /// their last axis_stop. The fingers lifted once all have stopped.
+    scrolling_axes: u8,
     /// Compositor time of the latest axis event, and of an axis_stop in the
     /// current pointer frame.
     axis_time: u32,
@@ -628,7 +640,8 @@ impl WaylandClient {
             },
             capslock: Capslock { on: false },
             scroll_event_received: false,
-            axis_source: AxisSource::Wheel,
+            axis_source: None,
+            scrolling_axes: 0,
             axis_time: 0,
             axis_stop: None,
             kinetic: KineticScroll::default(),
@@ -1220,6 +1233,8 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
         {
             let client = state.get_client();
             let mut state = client.borrow_mut();
+            // The pointer is replaced or gone either way.
+            state.kinetic.cancel();
             if capabilities.contains(wl_seat::Capability::Keyboard) {
                 let keyboard = seat.get_keyboard(qh, ());
 
@@ -1243,7 +1258,6 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     .as_ref()
                     .map(|cursor_shape_manager| cursor_shape_manager.get_pointer(&pointer, qh, ()));
 
-                state.kinetic.cancel();
                 if let Some(hold) = state.pointer_hold.take() {
                     hold.destroy();
                 }
@@ -1792,7 +1806,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             wl_pointer::Event::AxisSource {
                 axis_source: WEnum::Value(axis_source),
             } => {
-                state.axis_source = axis_source;
+                state.axis_source = Some(axis_source);
             }
             wl_pointer::Event::Axis {
                 time,
@@ -1800,6 +1814,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 value,
             } => {
                 state.axis_time = time;
+                if value != 0.0 {
+                    state.scrolling_axes |= axis_bit(axis);
+                }
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
                 } else {
@@ -1880,19 +1897,26 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     _ => unreachable!(),
                 }
             }
-            wl_pointer::Event::AxisStop { time, .. } => {
+            wl_pointer::Event::AxisStop {
+                time,
+                axis: WEnum::Value(axis),
+            } => {
+                state.scrolling_axes &= !axis_bit(axis);
                 state.axis_stop = Some(time);
             }
             wl_pointer::Event::Frame => {
                 // The source can arrive after the axis values, so the frame
-                // is classified here. A wheel scrolls by its discrete steps.
-                if matches!(state.axis_source, AxisSource::Wheel | AxisSource::WheelTilt) {
+                // is classified here. Discrete steps mean a wheel, which
+                // scrolls by lines and never coasts. Only a frame that names
+                // a finger or continuous source can coast.
+                let source = state.axis_source.take();
+                let wheel = state.discrete_scroll_delta.is_some();
+                if wheel {
                     state.continuous_scroll_delta = None;
+                    state.scrolling_axes = 0;
                 }
-                let coasts = matches!(
-                    state.axis_source,
-                    AxisSource::Finger | AxisSource::Continuous
-                );
+                let coasts =
+                    !wheel && matches!(source, Some(AxisSource::Finger | AxisSource::Continuous));
                 // Hyprland sends a zero value with the stop. It is not movement.
                 let moved = state
                     .continuous_scroll_delta
@@ -1902,22 +1926,23 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state
                         .kinetic
                         .track(time, [f32::from(delta.x), f32::from(delta.y)]);
-                } else if state.discrete_scroll_delta.is_some() {
-                    // A wheel notch stops a coast and never starts one.
+                } else if wheel || moved.is_some() {
+                    // A wheel notch or other scrolling stops a coast.
                     state.kinetic.cancel();
                 }
                 if let Some(time) = state.axis_stop.take() {
                     if !coasts {
                         state.kinetic.cancel();
-                    } else if moved.is_none() {
+                        state.scrolling_axes = 0;
+                    } else if state.scrolling_axes == 0 {
                         state.coast_origin = state
                             .kinetic
                             .release(time, Instant::now())
                             .then_some(state.mouse_location)
                             .flatten();
                     }
-                    // A stop alongside movement is one axis ending while the
-                    // fingers still scroll the other: the lift comes later.
+                    // Otherwise one axis ended while the fingers still scroll
+                    // the other: the lift comes with its stop.
                 }
                 if state.scroll_event_received {
                     state.scroll_event_received = false;
