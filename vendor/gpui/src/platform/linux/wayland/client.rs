@@ -101,6 +101,10 @@ use crate::{
 /// Used to convert evdev scancode to xkb scancode
 const MIN_KEYCODE: u32 = 8;
 
+/// Pointer motion, in logical pixels from where a touchpad coast started,
+/// that still lets it run.
+const COAST_MOTION_SLOP: f64 = 6.0;
+
 const UNKNOWN_KEYBOARD_LAYOUT_NAME: SharedString = SharedString::new_static("unknown");
 
 #[derive(Clone)]
@@ -237,6 +241,8 @@ pub(crate) struct WaylandClientState {
     axis_time: u32,
     axis_stop: Option<u32>,
     kinetic: KineticScroll,
+    /// Where the pointer was when the current coast started.
+    coast_origin: Option<Point<Pixels>>,
     pub mouse_location: Option<Point<Pixels>>,
     continuous_scroll_delta: Option<Point<Pixels>>,
     discrete_scroll_delta: Option<Point<f32>>,
@@ -626,6 +632,7 @@ impl WaylandClient {
             axis_time: 0,
             axis_stop: None,
             kinetic: KineticScroll::default(),
+            coast_origin: None,
             mouse_location: None,
             continuous_scroll_delta: None,
             discrete_scroll_delta: None,
@@ -1236,6 +1243,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     .as_ref()
                     .map(|cursor_shape_manager| cursor_shape_manager.get_pointer(&pointer, qh, ()));
 
+                state.kinetic.cancel();
                 if let Some(hold) = state.pointer_hold.take() {
                     hold.destroy();
                 }
@@ -1365,9 +1373,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             } => {
                 state.serial_tracker.update(SerialKind::KeyPress, serial);
                 state.serial_tracker.update(SerialKind::LastInput, serial);
-                // Any key stops a touchpad coast. Releases count too: a key
-                // pressed as the keyboard enters arrives in `Enter` instead.
-                state.kinetic.cancel();
+                // A key stops a touchpad coast. Releases don't, so letting go
+                // of Shift after a Shift+flick (horizontal pan) keeps it going.
+                if key_state == wl_keyboard::KeyState::Pressed {
+                    state.kinetic.cancel();
+                }
 
                 let focused_window = state.keyboard_focused_window.clone();
                 let Some(focused_window) = focused_window else {
@@ -1606,6 +1616,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 ..
             } => {
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
+                state.kinetic.cancel();
                 state.mouse_location = Some(point(px(surface_x as f32), px(surface_y as f32)));
                 state.button_pressed = None;
 
@@ -1663,8 +1674,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 let location = point(px(surface_x as f32), px(surface_y as f32));
                 // Scroll goes to whatever is under the pointer, so a coast
                 // stops once the pointer moves rather than scroll another pane.
-                if state.mouse_location != Some(location) {
+                // A few pixels are allowed: a finger lifting last can nudge it.
+                if state
+                    .coast_origin
+                    .is_none_or(|origin| (location - origin).magnitude() > COAST_MOTION_SLOP)
+                {
                     state.kinetic.cancel();
+                    state.coast_origin = None;
                 }
                 state.mouse_location = Some(location);
 
@@ -1784,9 +1800,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 value,
             } => {
                 state.axis_time = time;
-                if state.axis_source == AxisSource::Wheel {
-                    return;
-                }
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
                 } else {
@@ -1871,11 +1884,20 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 state.axis_stop = Some(time);
             }
             wl_pointer::Event::Frame => {
+                // The source can arrive after the axis values, so the frame
+                // is classified here. A wheel scrolls by its discrete steps.
+                if matches!(state.axis_source, AxisSource::Wheel | AxisSource::WheelTilt) {
+                    state.continuous_scroll_delta = None;
+                }
                 let coasts = matches!(
                     state.axis_source,
                     AxisSource::Finger | AxisSource::Continuous
                 );
-                if let Some(delta) = state.continuous_scroll_delta.filter(|_| coasts) {
+                // Hyprland sends a zero value with the stop. It is not movement.
+                let moved = state
+                    .continuous_scroll_delta
+                    .filter(|delta| delta.x != px(0.) || delta.y != px(0.));
+                if let Some(delta) = moved.filter(|_| coasts) {
                     let time = state.axis_time;
                     state
                         .kinetic
@@ -1885,11 +1907,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.kinetic.cancel();
                 }
                 if let Some(time) = state.axis_stop.take() {
-                    if coasts {
-                        state.kinetic.release(time, Instant::now());
-                    } else {
+                    if !coasts {
                         state.kinetic.cancel();
+                    } else if moved.is_none() {
+                        state.coast_origin = state
+                            .kinetic
+                            .release(time, Instant::now())
+                            .then_some(state.mouse_location)
+                            .flatten();
                     }
+                    // A stop alongside movement is one axis ending while the
+                    // fingers still scroll the other: the lift comes later.
                 }
                 if state.scroll_event_received {
                     state.scroll_event_received = false;

@@ -302,6 +302,7 @@ fn compose_preview(preview: ComposePreview) {
         fell::draft_host::watch_folder(hub.clone(), Some((draft_id.clone(), folder.clone())));
     let draft_id_for_window = draft_id.clone();
     let folder_for_window = folder.clone();
+    fell::apply_touchpad_momentum();
     Application::new().run(move |cx: &mut App| {
         // Saves run on writer threads. Quitting waits for the queued ones.
         let quitting = hub.clone();

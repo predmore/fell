@@ -70,6 +70,12 @@ pub fn run_compose(request: compose_launch::ComposeLaunch) -> Result<(), String>
     view::run(false, None, Some(request))
 }
 
+/// Apply the saved touchpad momentum preference, for windows opened outside
+/// the inbox, such as the standalone Compose preview.
+pub fn apply_touchpad_momentum() {
+    gpui::set_kinetic_scrolling(settings::appearance().touchpad_momentum);
+}
+
 pub use compose_ui::{ComposeView, SendFailure, ThemeKind, open_demo, send_from_editor};
 pub use embeddings::embeddings_command;
 pub use setup::account_command;

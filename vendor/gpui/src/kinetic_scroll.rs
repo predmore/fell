@@ -168,8 +168,12 @@ pub struct KineticScroll {
 }
 
 impl KineticScroll {
-    /// A frame of finger deltas. New finger input ends any coast.
+    /// A frame of finger deltas. New finger movement ends any coast. A zero
+    /// delta is not movement: Hyprland sends one with the lift.
     pub fn track(&mut self, time_ms: u32, delta: [f32; 2]) {
+        if delta == [0.0; 2] {
+            return;
+        }
         self.coast = None;
         self.tracker.push(time_ms, delta);
     }

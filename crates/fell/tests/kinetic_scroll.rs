@@ -196,3 +196,25 @@ fn a_finished_coast_stops_ticking() {
     assert_eq!(kinetic.tick(start + Duration::from_secs(5)), None);
     assert!(!kinetic.is_coasting());
 }
+
+#[test]
+fn a_zero_delta_with_the_lift_is_not_movement() {
+    // Hyprland sends a zero axis value alongside axis_stop. Fingers that
+    // rested 60 ms before lifting must still not fling.
+    let start = Instant::now();
+    let mut kinetic = KineticScroll::default();
+    for i in 0..4 {
+        kinetic.track(i * 10, [0.0, 30.0]);
+    }
+    kinetic.track(90, [0.0, 0.0]);
+    assert!(!kinetic.release(90, start));
+
+    // And a zero delta does not cancel a running coast.
+    for i in 0..10 {
+        kinetic.track(1_000 + i * 10, [0.0, 30.0]);
+    }
+    kinetic.track(1_095, [0.0, 0.0]);
+    assert!(kinetic.release(1_095, start));
+    kinetic.track(1_100, [0.0, 0.0]);
+    assert!(kinetic.is_coasting());
+}
