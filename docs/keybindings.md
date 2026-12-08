@@ -49,8 +49,10 @@ See [Compose](ux.md#compose-styled-markdown-you-edit-as-plain-text) for editor c
 
 | Action | Keys |
 | --- | --- |
-| Page down | `ctrl-d` |
-| Page up | `ctrl-u` |
+| Page down | `ctrl-f · pagedown` |
+| Page up | `ctrl-b · pageup` |
+| Half page down | `ctrl-d` |
+| Half page up | `ctrl-u` |
 | Full-width conversation | `z in the list · ctrl-w \| · space t z` |
 | Restore split view | `ctrl-w =` |
 | Change list density | `space t d` |

@@ -1984,7 +1984,7 @@ mod tests {
         assert_eq!(
             target(0.0, 13, Some(10)),
             -680.0,
-            "ctrl-d keeps the row's place"
+            "paging keeps the row's place"
         );
         assert_eq!(target(-3400.0, 0, Some(-55)), 0.0, "gg");
         assert_eq!(target(0.0, 99, Some(99)), -6120.0, "G stops at the end");

@@ -65,6 +65,12 @@ def read_events(path):
     return [json.loads(line) for line in complete.splitlines()]
 
 
+def same_action(expected, actual):
+    # The replay baseline is the base commit. It still labels Ctrl-d
+    # "Page down"; this branch labels the same key "Half page down".
+    return actual == expected or (expected == "Half page down" and actual == "Page down")
+
+
 def describe(name, samples):
     if not samples:
         print(f"{name}: no samples")
@@ -79,7 +85,7 @@ def describe(name, samples):
 
 def replay_batches(args):
     navigation_delay = 125 if args.software_ci else 45
-    reader = [("Return", "Open conversation"), ("ctrl+d", "Page down"),
+    reader = [("Return", "Open conversation"), ("ctrl+d", "Half page down"),
               ("Escape", "Back to list")]
     archive = [("e", "Archive"), ("u", "Undo")]
     search = [("slash", "Search mail")] + [(key, "Edit search") for key in "boile"]
@@ -121,10 +127,13 @@ def report(events, replay_keys, *, require_presentation):
         print(f"Discarded Wayland feedback requests: {discarded}")
     expected_actions = [action for _, action in replay_keys]
     actions = list(received.values())
-    if painted.keys() != received.keys() or actions != expected_actions:
+    if painted.keys() != received.keys() or len(actions) != len(expected_actions) or any(
+        not same_action(expected, actual)
+        for expected, actual in zip(expected_actions, actions)
+    ):
         mismatch = next((f"; key {index + 1}: expected {expected!r}, got {actual!r}"
                          for index, (expected, actual) in enumerate(zip(expected_actions, actions))
-                         if expected != actual), "")
+                         if not same_action(expected, actual)), "")
         raise RuntimeError(f"incomplete replay: expected {len(expected_actions)} inbox keys, "
                            f"received {len(received)}, painted {len(painted)}{mismatch}")
     missing = len(received.keys() - presented.keys())

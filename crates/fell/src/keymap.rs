@@ -27,6 +27,8 @@ pub enum KeyId {
     Enter,
     Up,
     Down,
+    PageDown,
+    PageUp,
     Tab,
     Left,
     Right,
@@ -54,6 +56,8 @@ pub enum Action {
     FocusPanePrevious,
     PageDown,
     PageUp,
+    HalfPageDown,
+    HalfPageUp,
     Inbox,
     Sent,
     Drafts,
@@ -187,6 +191,8 @@ impl Action {
             Self::FocusPanePrevious => "Focus the previous pane",
             Self::PageDown => "Page down",
             Self::PageUp => "Page up",
+            Self::HalfPageDown => "Half page down",
+            Self::HalfPageUp => "Half page up",
             Self::Inbox => "Go to Inbox",
             Self::Sent => "Go to Sent",
             Self::Drafts => "Go to Drafts",
@@ -337,6 +343,8 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
         &[
             Action::PageDown,
             Action::PageUp,
+            Action::HalfPageDown,
+            Action::HalfPageUp,
             Action::FullWidth,
             Action::RestoreSplit,
             Action::CycleDensity,
@@ -559,8 +567,12 @@ fn default_bindings() -> Vec<Binding> {
     bind(&[KeyId::Char('o')], Action::Open, None);
     bind(&[KeyId::Escape], Action::Back, None);
     bind(&[KeyId::Char('h')], Action::Back, None);
-    bind(&[KeyId::Ctrl('d')], Action::PageDown, None);
-    bind(&[KeyId::Ctrl('u')], Action::PageUp, None);
+    bind(&[KeyId::Ctrl('d')], Action::HalfPageDown, None);
+    bind(&[KeyId::Ctrl('u')], Action::HalfPageUp, None);
+    bind(&[KeyId::Ctrl('f')], Action::PageDown, None);
+    bind(&[KeyId::Ctrl('b')], Action::PageUp, None);
+    bind(&[KeyId::PageDown], Action::PageDown, None);
+    bind(&[KeyId::PageUp], Action::PageUp, None);
     bind(&[KeyId::Char('/')], Action::Search, None);
     bind(&[KeyId::Char('n')], Action::NextHit, None);
     bind(&[KeyId::Char('N')], Action::PreviousHit, None);
@@ -1199,6 +1211,8 @@ pub fn key_label(key: KeyId, leader_name: &str) -> String {
         KeyId::Enter => "enter".into(),
         KeyId::Up => "up".into(),
         KeyId::Down => "down".into(),
+        KeyId::PageDown => "pagedown".into(),
+        KeyId::PageUp => "pageup".into(),
         KeyId::Tab => "tab".into(),
         KeyId::Left => "left".into(),
         KeyId::Right => "right".into(),
@@ -1574,14 +1588,6 @@ mod tests {
             SeqMatch::Action(Action::Sent)
         );
         assert_eq!(
-            match_seq(&keymap, &[KeyId::Ctrl('d')]),
-            SeqMatch::Action(Action::PageDown)
-        );
-        assert_eq!(
-            match_seq(&keymap, &[KeyId::Ctrl('u')]),
-            SeqMatch::Action(Action::PageUp)
-        );
-        assert_eq!(
             match_seq(&keymap, &[KeyId::Char(':')]),
             SeqMatch::Action(Action::Palette)
         );
@@ -1590,6 +1596,43 @@ mod tests {
             SeqMatch::Action(Action::Palette)
         );
         assert_eq!(match_seq(&keymap, &[KeyId::Space]), SeqMatch::None);
+    }
+
+    #[test]
+    fn paging_keys_and_help_use_half_and_full_page_actions() {
+        let keymap = Keymap::default();
+        for (action, keys, label, bindings) in [
+            (
+                Action::HalfPageDown,
+                &[KeyId::Ctrl('d')][..],
+                "Half page down",
+                "ctrl-d",
+            ),
+            (
+                Action::HalfPageUp,
+                &[KeyId::Ctrl('u')][..],
+                "Half page up",
+                "ctrl-u",
+            ),
+            (
+                Action::PageDown,
+                &[KeyId::Ctrl('f'), KeyId::PageDown][..],
+                "Page down",
+                "ctrl-f · pagedown",
+            ),
+            (
+                Action::PageUp,
+                &[KeyId::Ctrl('b'), KeyId::PageUp][..],
+                "Page up",
+                "ctrl-b · pageup",
+            ),
+        ] {
+            for key in keys {
+                assert_eq!(match_seq(&keymap, &[*key]), SeqMatch::Action(action));
+            }
+            assert_eq!(action.label(), label);
+            assert_eq!(binding_text(&keymap, action), bindings);
+        }
     }
 
     #[test]

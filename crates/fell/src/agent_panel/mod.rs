@@ -17,6 +17,13 @@ pub use session::{CardOutcome, Chip, Follow, HostState, Item, Notice, Session};
 /// Cards and scope rows take keys and clicks only after the cursor (or the
 /// pointer) has rested on them this long.
 pub const ARMING: Duration = Duration::from_millis(500);
+
+/// The same ceiling as a conversation page count.
+const MAX_PAGE_COUNT: usize = 10_000;
+
+fn page_count_of(count: usize) -> usize {
+    count.clamp(1, MAX_PAGE_COUNT)
+}
 /// The prompt grows to this many lines, then scrolls.
 pub const PROMPT_MAX_LINES: usize = 8;
 
@@ -41,6 +48,8 @@ pub enum Key {
     Right,
     Home,
     End,
+    PageDown,
+    PageUp,
     Ctrl(char),
     Alt(char),
 }
@@ -108,6 +117,11 @@ pub enum Effect {
     Undo,
     FullWidth,
     Latest,
+    Page {
+        count: usize,
+        down: bool,
+        half: bool,
+    },
     /// The session's mode picker (`Space a m` or a click).
     PickMode,
 }
@@ -167,9 +181,35 @@ pub struct Panel {
     held_chips: Option<Vec<Chip>>,
     /// Where the cursor was before a pinned block took it.
     before_grants: Option<Cursor>,
+    /// A typed count waiting for a transcript page key.
+    page_count: usize,
+}
+
+/// A page moves the viewport and the cursor's screen slot by the same
+/// distance. At the ends, the cursor can continue to the viewport edge.
+pub fn page_target(
+    viewport: f32,
+    top: f32,
+    max_top: f32,
+    cursor_slot: f32,
+    distance: f32,
+) -> (f32, f32) {
+    let target = (top + distance).clamp(0., max_top);
+    let slot = cursor_slot.clamp(0., viewport);
+    let bottom = (target + viewport).next_down().max(target);
+    let cursor = (top + slot + distance).clamp(target, bottom);
+    (target - top, cursor)
 }
 
 impl Panel {
+    pub fn page_count(&self) -> usize {
+        self.page_count
+    }
+
+    pub fn clear_page_count(&mut self) {
+        self.page_count = 0;
+    }
+
     pub fn session(&self) -> Option<&Session> {
         self.sessions
             .iter()
@@ -218,6 +258,7 @@ impl Panel {
     }
 
     fn place(&mut self, cursor: Cursor, now: Instant) {
+        self.page_count = 0;
         if self.cursor != Some(cursor) {
             if cursor != Cursor::Prompt {
                 self.prompt.cancel_composition();
@@ -355,6 +396,7 @@ impl Panel {
     /// A click in the prompt: the caret and insert mode.
     pub fn focus_prompt_insert(&mut self) {
         if self.has_prompt() {
+            self.page_count = 0;
             self.prompt.cancel_composition();
             self.cursor = Some(Cursor::Prompt);
             self.prompt.insert_mode();
@@ -681,6 +723,7 @@ impl Panel {
         let Some(cursor) = self.cursor else {
             return Outcome::Pass;
         };
+        let count = std::mem::take(&mut self.page_count);
         // Alt-h/l and Ctrl-w belong to the window everywhere but in insert
         // mode's Ctrl-w, which deletes a word.
         match key {
@@ -737,7 +780,7 @@ impl Panel {
             Cursor::Harness(row) => self.harness_key(key, row, context, now),
             Cursor::Access { item, row } => self.access_key(key, item, row, now),
             Cursor::State => self.state_key(key),
-            Cursor::Item(_) | Cursor::Choice { .. } => self.transcript_key(key, cursor, now),
+            Cursor::Item(_) | Cursor::Choice { .. } => self.transcript_key(key, cursor, count, now),
         }
     }
 
@@ -869,7 +912,7 @@ impl Panel {
         changed
     }
 
-    fn transcript_key(&mut self, key: Key, cursor: Cursor, now: Instant) -> Outcome {
+    fn transcript_key(&mut self, key: Key, cursor: Cursor, count: usize, now: Instant) -> Outcome {
         let Some(session) = self.session() else {
             return Outcome::Pass;
         };
@@ -883,13 +926,28 @@ impl Panel {
             Some(Item::Permission(card)) if card.waiting() => Some(card.clone()),
             _ => None,
         };
+        match &key {
+            Key::Ctrl('d' | 'f') | Key::PageDown => {
+                return Outcome::one(Effect::Page {
+                    count: page_count_of(count),
+                    down: true,
+                    half: key == Key::Ctrl('d'),
+                });
+            }
+            Key::Ctrl('u' | 'b') | Key::PageUp => {
+                return Outcome::one(Effect::Page {
+                    count: page_count_of(count),
+                    down: false,
+                    half: key == Key::Ctrl('u'),
+                });
+            }
+            _ => {}
+        }
         let name = match &key {
             Key::Text(text) => text.clone(),
             Key::Down => "j".into(),
             Key::Up => "k".into(),
             Key::Enter { .. } => "enter".into(),
-            Key::Ctrl('d') => "ctrl-d".into(),
-            Key::Ctrl('u') => "ctrl-u".into(),
             Key::Tab { shift } => return Outcome::one(Effect::FocusLink { back: *shift }),
             _ => return Outcome::Pass,
         };
@@ -953,6 +1011,14 @@ impl Panel {
                 _ => {}
             }
         }
+        if let [digit @ b'0'..=b'9'] = name.as_bytes()
+            && (*digit != b'0' || count != 0)
+        {
+            self.page_count = count
+                .saturating_mul(10)
+                .saturating_add(usize::from(digit - b'0'));
+            return Outcome::done();
+        }
         match name.as_str() {
             "j" => {
                 if item >= last {
@@ -965,8 +1031,6 @@ impl Panel {
             }
             "k" => self.place(Cursor::Item(item.saturating_sub(1)), now),
             "G" => return Outcome::one(Effect::Latest),
-            "ctrl-d" => self.place(Cursor::Item((item + 5).min(last)), now),
-            "ctrl-u" => self.place(Cursor::Item(item.saturating_sub(5)), now),
             "g" => return Outcome::Pass,
             "h" => return Outcome::one(Effect::LeaveLeft),
             "z" => return Outcome::one(Effect::FullWidth),
@@ -1011,6 +1075,16 @@ impl Panel {
     pub fn latest(&mut self, now: Instant) {
         if let Some(last) = self.session().and_then(|s| s.items.len().checked_sub(1)) {
             self.place(Cursor::Item(last), now);
+        }
+    }
+
+    pub fn place_transcript_cursor(&mut self, index: usize, now: Instant) {
+        if self.valid(Cursor::Item(index)) {
+            // The page itself is moving the cursor. A count typed while that
+            // finishes belongs to the next page key.
+            let count = self.page_count;
+            self.place(Cursor::Item(index), now);
+            self.page_count = count;
         }
     }
 

@@ -1560,8 +1560,10 @@ impl Reader {
             | KeyId::Right
             | KeyId::Up
             | KeyId::Down
+            | KeyId::PageDown
+            | KeyId::PageUp
             | KeyId::Char('j' | 'k' | '0'..='9')
-            | KeyId::Ctrl('d' | 'u') => None,
+            | KeyId::Ctrl('d' | 'u' | 'f' | 'b') => None,
             _ => {
                 self.pan_focus = None;
                 None
@@ -6326,8 +6328,17 @@ mod tests {
                 inbox.web_mail.pan_key(KeyId::Char('l')),
                 Some(Action::PanWebRight)
             );
-            assert_eq!(inbox.web_mail.pan_key(KeyId::Ctrl('d')), None);
-            assert!(inbox.web_mail.pan_focus.is_some());
+            for key in [
+                KeyId::Ctrl('d'),
+                KeyId::Ctrl('u'),
+                KeyId::Ctrl('f'),
+                KeyId::Ctrl('b'),
+                KeyId::PageDown,
+                KeyId::PageUp,
+            ] {
+                assert_eq!(inbox.web_mail.pan_key(key), None);
+                assert!(inbox.web_mail.pan_focus.is_some());
+            }
             assert_eq!(inbox.web_mail.pan_key(KeyId::Escape), None);
             for (key, normal) in [('h', Action::Back), ('l', Action::Label)] {
                 let key = KeyId::Char(key);

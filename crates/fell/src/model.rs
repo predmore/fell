@@ -436,6 +436,8 @@ pub struct Step {
     pub arm_which: bool,
     /// Conversation pages, in viewport heights. Positive moves down.
     pub scroll_pages: i32,
+    /// Conversation half pages, each half a viewport height. Positive moves down.
+    pub scroll_half_pages: i32,
     /// Conversation lines. Positive moves down.
     pub scroll_lines: i32,
     /// Go to the selected message's header even if its index is unchanged.
@@ -3701,20 +3703,28 @@ impl Session {
                 self.picked.clear();
                 self.pane = Pane::List;
             }
-            Action::PageDown => {
+            Action::PageDown | Action::PageUp | Action::HalfPageDown | Action::HalfPageUp => {
+                let down = matches!(action, Action::PageDown | Action::HalfPageDown);
+                let half = matches!(action, Action::HalfPageDown | Action::HalfPageUp);
                 if self.pane == Pane::Conversation {
-                    step.scroll_pages = signed_count(self.take_count());
+                    let count = signed_count(self.take_count());
+                    let count = if down { count } else { -count };
+                    if half {
+                        step.scroll_half_pages = count;
+                    } else {
+                        step.scroll_pages = count;
+                    }
                 } else {
-                    let steps = self.page_steps(page_rows);
-                    step.reload_messages = self.move_cursor(Motion::Forward(steps));
-                }
-            }
-            Action::PageUp => {
-                if self.pane == Pane::Conversation {
-                    step.scroll_pages = -signed_count(self.take_count());
-                } else {
-                    let steps = self.page_steps(page_rows);
-                    step.reload_messages = self.move_cursor(Motion::Backward(steps));
+                    let steps = if half {
+                        self.take_count().saturating_mul((page_rows / 2).max(1))
+                    } else {
+                        self.page_steps(page_rows)
+                    };
+                    step.reload_messages = self.move_cursor(if down {
+                        Motion::Forward(steps)
+                    } else {
+                        Motion::Backward(steps)
+                    });
                 }
             }
             Action::Inbox => step.reload_threads = self.go_role(FolderRole::Inbox),
@@ -7071,13 +7081,25 @@ mod tests {
             empty_message(true),
         ];
         session.message_cursor = 0;
-        let step = session.on_key(KeyId::Ctrl('d'), 2);
-        assert_eq!(step.scroll_pages, 1);
-        assert_eq!(step.scroll_lines, 0);
-        assert_eq!(session.message_cursor, 0);
-        let step = session.on_key(KeyId::Ctrl('u'), 2);
-        assert_eq!(step.scroll_pages, -1);
-        assert_eq!(session.message_cursor, 0);
+        for (key, pages, half_pages) in [
+            (KeyId::Ctrl('d'), 0, 1),
+            (KeyId::Ctrl('u'), 0, -1),
+            (KeyId::Ctrl('f'), 1, 0),
+            (KeyId::Ctrl('b'), -1, 0),
+            (KeyId::PageDown, 1, 0),
+            (KeyId::PageUp, -1, 0),
+        ] {
+            for (prefix, multiplier) in [(None, 1), (Some('3'), 3)] {
+                if let Some(digit) = prefix {
+                    session.on_key(KeyId::Char(digit), 2);
+                }
+                let step = session.on_key(key, 2);
+                assert_eq!(step.scroll_pages, pages * multiplier, "{key:?}");
+                assert_eq!(step.scroll_half_pages, half_pages * multiplier, "{key:?}");
+                assert_eq!(step.scroll_lines, 0);
+                assert_eq!(session.message_cursor, 0);
+            }
+        }
         let step = session.on_key(KeyId::Down, 2);
         assert_eq!(step.scroll_lines, 1);
         let step = session.on_key(KeyId::Up, 2);
@@ -7396,18 +7418,20 @@ mod tests {
         session.pane = Pane::Conversation;
         session.messages = vec![empty_message(false), empty_message(false)];
         session.message_cursor = 0;
-        for ch in "2147483648".chars() {
-            session.on_key(KeyId::Char(ch), 1);
+        for (key, pages, half_pages) in [
+            (KeyId::Ctrl('d'), 0, 10_000),
+            (KeyId::Ctrl('u'), 0, -10_000),
+            (KeyId::Ctrl('f'), 10_000, 0),
+            (KeyId::Ctrl('b'), -10_000, 0),
+        ] {
+            for ch in "2147483648".chars() {
+                session.on_key(KeyId::Char(ch), 1);
+            }
+            let step = session.on_key(key, 4);
+            assert_eq!(step.scroll_pages, pages, "{key:?}");
+            assert_eq!(step.scroll_half_pages, half_pages, "{key:?}");
+            assert_eq!(session.message_cursor, 0);
         }
-        let step = session.on_key(KeyId::Ctrl('d'), 4);
-        assert_eq!(step.scroll_pages, 10_000);
-        assert_eq!(session.message_cursor, 0);
-        for ch in "2147483648".chars() {
-            session.on_key(KeyId::Char(ch), 1);
-        }
-        let step = session.on_key(KeyId::Ctrl('u'), 4);
-        assert_eq!(step.scroll_pages, -10_000);
-        assert_eq!(session.message_cursor, 0);
     }
 
     #[test]
@@ -8105,19 +8129,20 @@ mod tests {
         // So the next `e` archives t11, not t00.
         assert!(session.on_key(KeyId::Char('e'), 4).archive);
 
-        // A count and Ctrl-d add up the same way.
-        let (mut session, mut folder) = paged(60, 10, 0);
-        session.on_key(KeyId::Char('9'), 4);
-        session.on_key(KeyId::Char('j'), 4);
-        session.remove_thread("t09");
-        folder.remove("t09");
-        session.on_key(KeyId::Char('3'), 4);
-        session.on_key(KeyId::Char('j'), 4);
-        session.on_key(KeyId::Ctrl('d'), 4);
-        assert_eq!(session.cursor_id, None);
-        land(&mut session, &folder);
-        // t10, then 3 rows, then a page of 4.
-        assert_eq!(session.cursor_id.as_deref(), Some("t17"));
+        // t10 takes the old row's place, then the counted move and the page add up.
+        for (key, target) in [(KeyId::Ctrl('d'), "t15"), (KeyId::Ctrl('f'), "t17")] {
+            let (mut session, mut folder) = paged(60, 10, 0);
+            session.on_key(KeyId::Char('9'), 4);
+            session.on_key(KeyId::Char('j'), 4);
+            session.remove_thread("t09");
+            folder.remove("t09");
+            session.on_key(KeyId::Char('3'), 4);
+            session.on_key(KeyId::Char('j'), 4);
+            session.on_key(key, 4);
+            assert_eq!(session.cursor_id, None);
+            land(&mut session, &folder);
+            assert_eq!(session.cursor_id.as_deref(), Some(target));
+        }
 
         // `k` from the gap goes to the row above the archived one.
         let (mut session, mut folder) = paged(30, 10, 0);
@@ -8129,6 +8154,27 @@ mod tests {
         assert_eq!(session.cursor_id.as_deref(), Some("t08"));
         land(&mut session, &folder);
         assert_eq!(session.cursor_id.as_deref(), Some("t08"));
+    }
+
+    #[test]
+    fn list_paging_uses_visible_rows_and_multiplies_counts() {
+        let (mut session, _) = paged(60, 60, 0);
+        for (key, page_rows, count, target) in [
+            (KeyId::Ctrl('d'), 5, None, "t22"),
+            (KeyId::Ctrl('u'), 5, Some('3'), "t14"),
+            (KeyId::Ctrl('f'), 5, Some('3'), "t35"),
+            (KeyId::Ctrl('b'), 5, None, "t15"),
+            (KeyId::PageDown, 5, None, "t25"),
+            (KeyId::PageUp, 5, Some('3'), "t05"),
+            (KeyId::Ctrl('d'), 1, None, "t21"),
+        ] {
+            session.cursor_id = Some("t20".into());
+            if let Some(digit) = count {
+                session.on_key(KeyId::Char(digit), page_rows);
+            }
+            session.on_key(key, page_rows);
+            assert_eq!(session.cursor_id.as_deref(), Some(target), "{key:?}");
+        }
     }
 
     #[test]
