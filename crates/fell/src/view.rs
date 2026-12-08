@@ -6548,9 +6548,9 @@ impl Inbox {
             self.conversation_revision = self.conversation_revision.wrapping_add(1);
             self.animate_message_fold(message_before);
         }
-        if step.scroll_pages != 0 || step.scroll_lines != 0 {
+        if step.scroll_pages != 0 || step.scroll_half_pages != 0 || step.scroll_lines != 0 {
             self.reader_took_over(false);
-            self.nudge_conversation(step.scroll_pages, step.scroll_lines);
+            self.nudge_conversation(step.scroll_pages, step.scroll_half_pages, step.scroll_lines);
         } else if step.reveal_search_hit {
             self.scroll_conversation();
         } else if !step.reveal_attachment
@@ -7088,10 +7088,11 @@ impl Inbox {
         }
     }
 
-    fn nudge_conversation(&mut self, pages: i32, lines: i32) {
+    fn nudge_conversation(&mut self, pages: i32, half_pages: i32, lines: i32) {
         let viewport = f32::from(self.conv_scroll.bounds().size.height);
         let viewport = if viewport < 1.0 { 640.0 } else { viewport };
-        let delta = pages as f32 * viewport + lines as f32 * 24.0;
+        let pages = pages as f32 + half_pages as f32 / 2.0;
+        let delta = pages * viewport + lines as f32 * 24.0;
         let measured = self.conv_scroll.offset();
         let scrollport_top = f32::from(self.conv_scroll.bounds().top());
         let mut item_bounds = Vec::new();
@@ -7105,7 +7106,7 @@ impl Inbox {
         let mut next_y = (measured_y - delta).clamp(-max, 0.0);
         let top = present::message_after_page(&item_bounds, scrollport_top, measured_y, next_y)
             .filter(|index| *index < self.session.messages.len());
-        if pages > 0
+        if pages > 0.0
             && next_y < 0.
             && self.note_band == px(0.)
             && self.note_pin.matches(self.session.note())
@@ -8053,6 +8054,7 @@ impl Render for Inbox {
         let chord_active = !self.session.chord.is_empty();
         let typing = chord_active
             || !self.session.count.is_empty()
+            || (self.session.agent_focused && self.session.agent_panel.page_count() > 0)
             || status_labels.visual_count > 0
             || !status_labels.visual_prefix.is_empty();
         // A saved undo outcome gives up the status slot during active feedback.
@@ -17155,6 +17157,8 @@ fn status_bar(
             String::new()
         };
         format!("{digits}{} ", labels.visual_prefix)
+    } else if session.agent_focused && session.agent_panel.page_count() > 0 {
+        format!("{} ", session.agent_panel.page_count())
     } else if session.count.is_empty() {
         String::new()
     } else {
@@ -18650,6 +18654,8 @@ pub(crate) fn key_from(stroke: &Keystroke) -> Option<KeyId> {
         "space" | " " => Some(KeyId::Space),
         "up" => Some(KeyId::Up),
         "down" => Some(KeyId::Down),
+        "pagedown" => Some(KeyId::PageDown),
+        "pageup" => Some(KeyId::PageUp),
         "left" => Some(KeyId::Left),
         "right" => Some(KeyId::Right),
         "tab" => Some(KeyId::Tab),
@@ -18719,6 +18725,8 @@ fn named_key(key: &str, shift: bool) -> Option<KeyId> {
         "space" => Some(KeyId::Space),
         "up" => Some(KeyId::Up),
         "down" => Some(KeyId::Down),
+        "pagedown" => Some(KeyId::PageDown),
+        "pageup" => Some(KeyId::PageUp),
         "g" if shift => Some(KeyId::Char('G')),
         "v" if shift => Some(KeyId::Char('V')),
         "slash" if shift => Some(KeyId::Char('?')),
@@ -26533,6 +26541,14 @@ mod tests {
         assert_eq!(key_from(&controlled("down")), None);
         assert_eq!(key_from(&controlled("up")), None);
         assert_eq!(key_from(&controlled("delete")), None);
+    }
+
+    #[test]
+    fn page_keys_are_named_keystrokes_without_control() {
+        for (name, id) in [("pagedown", KeyId::PageDown), ("pageup", KeyId::PageUp)] {
+            assert_eq!(key_from(&stroke(name, "", false)), Some(id));
+            assert_eq!(key_from(&controlled(name)), None);
+        }
     }
 
     #[test]

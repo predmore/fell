@@ -57,6 +57,75 @@ fn type_text(panel: &mut Panel, words: &str, now: Instant) {
 }
 
 #[test]
+fn transcript_page_keys_take_a_leading_count_once() {
+    let now = Instant::now();
+    let mut panel = ready_panel(now);
+    panel
+        .session_mut()
+        .unwrap()
+        .push_user("A transcript item".into(), vec![]);
+    panel.latest(now);
+    for (key, down, half) in [
+        (Key::Ctrl('d'), true, true),
+        (Key::Ctrl('u'), false, true),
+        (Key::Ctrl('f'), true, false),
+        (Key::Ctrl('b'), false, false),
+        (Key::PageDown, true, false),
+        (Key::PageUp, false, false),
+    ] {
+        assert_eq!(press(&mut panel, text("2"), now), Outcome::done());
+        assert_eq!(press(&mut panel, text("0"), now), Outcome::done());
+        assert_eq!(
+            press(&mut panel, key.clone(), now),
+            Outcome::one(Effect::Page {
+                count: 20,
+                down,
+                half
+            })
+        );
+        assert_eq!(
+            press(&mut panel, key, now),
+            Outcome::one(Effect::Page {
+                count: 1,
+                down,
+                half
+            })
+        );
+    }
+    press(&mut panel, text("3"), now);
+    press(&mut panel, text("i"), now);
+    type_text(&mut panel, "12", now);
+    assert_eq!(press(&mut panel, Key::PageDown, now), Outcome::done());
+    assert_eq!(press(&mut panel, Key::Ctrl('f'), now), Outcome::done());
+    assert_eq!(panel.prompt.text(), "12");
+    assert_eq!(press(&mut panel, Key::Ctrl('u'), now), Outcome::done());
+    assert_eq!(panel.prompt.text(), "");
+    assert_eq!(panel.cursor, Some(Cursor::Prompt));
+    press(&mut panel, Key::Alt('k'), now);
+    assert_eq!(
+        press(&mut panel, Key::Ctrl('d'), now),
+        Outcome::one(Effect::Page {
+            count: 1,
+            down: true,
+            half: true
+        })
+    );
+}
+
+#[test]
+fn transcript_page_target_holds_the_cursor_slot_and_stops_at_the_ends() {
+    let page = |distance| page_target(100., 100., 400., 30., distance);
+    assert_eq!(page(50.), (50., 180.));
+    assert_eq!(page(-50.), (-50., 80.));
+    assert_eq!(page(100.), (100., 230.));
+    assert_eq!(page(200.), (200., 330.));
+    assert_eq!(page(-200.), (-100., 0.));
+    let (delta, cursor) = page(500.);
+    assert_eq!(delta, 300.);
+    assert!(cursor > 499. && cursor < 500.);
+}
+
+#[test]
 fn only_fell_tool_rows_can_supply_mail_navigation_targets() {
     let now = Instant::now();
     let mut session = Session::new(

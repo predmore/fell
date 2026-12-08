@@ -163,6 +163,7 @@ pub(super) struct AgentView {
     list: ListState,
     new_below: bool,
     latest_glide: Option<Glide>,
+    page: Option<TranscriptPage>,
     mode_picker: Option<mode_picker::Picker>,
     pub(super) mode_picker_dismiss_key: Option<String>,
     pub(super) selection: ReaderSelection,
@@ -212,9 +213,10 @@ impl AgentView {
             generation: 0,
             citation_chips: citation_chips::CitationChips::default(),
             citation_landing: None,
-            list: ListState::new(0, ListAlignment::Bottom, px(400.)),
+            list: ListState::new(0, ListAlignment::Bottom, px(TRANSCRIPT_OVERDRAW_PX)),
             new_below: false,
             latest_glide: None,
+            page: None,
             mode_picker: None,
             mode_picker_dismiss_key: None,
             selection: ReaderSelection::default(),
@@ -241,6 +243,19 @@ impl AgentView {
             last_width: 0.0,
         }
     }
+}
+
+/// GPUI measures this far outside the transcript viewport. A page step stays
+/// inside that measured run, so a count cannot cross rows that still have no
+/// height.
+const TRANSCRIPT_OVERDRAW_PX: f32 = 400.;
+
+struct TranscriptPage {
+    remaining: f32,
+    cursor: Cursor,
+    // A counted page can run past the rows GPUI has measured. Continue
+    // after the next layout, which measures more rows around this offset.
+    continuation: Option<(ListOffset, f32)>,
 }
 
 impl Drop for AgentView {
@@ -355,6 +370,8 @@ pub(super) fn panel_key(event: &KeyDownEvent, insert: bool) -> Option<Key> {
         "right" => Key::Right,
         "home" => Key::Home,
         "end" => Key::End,
+        "pagedown" if !mods.control => Key::PageDown,
+        "pageup" if !mods.control => Key::PageUp,
         "[" if mods.control => Key::Escape,
         key if mods.control => {
             let mut chars = key.chars();
@@ -406,11 +423,13 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let previous_page = self.agent.page.take();
         if !self.session.agent_focused
             || !self.session.agent_panel.open
             || self.session.overlay != crate::model::Overlay::None
             || !self.session.chord.is_empty()
         {
+            self.session.agent_panel.clear_page_count();
             return false;
         }
         if self.agent.mode_picker.is_some() {
@@ -423,11 +442,13 @@ impl Inbox {
             return true;
         }
         if self.agent_selection_key(event, window, cx) {
+            self.session.agent_panel.clear_page_count();
             return true;
         }
         let panel = &self.session.agent_panel;
         let insert = panel.cursor == Some(Cursor::Prompt) && panel.prompt.mode == Mode::Insert;
         let Some(key) = panel_key(event, insert) else {
+            self.session.agent_panel.clear_page_count();
             return false;
         };
         // A key held down from before can't answer a card or toggle a scope.
@@ -450,13 +471,21 @@ impl Inbox {
             Outcome::Pass => false,
             Outcome::Dropped => true,
             Outcome::Handled(effects) => {
+                let paging = matches!(effects.as_slice(), [Effect::Page { .. }]);
+                // A digit is the next count, not a cancel. The page already
+                // in flight keeps going, and the page key adds to it.
+                if paging || self.session.agent_panel.page_count() > 0 {
+                    self.agent.page = previous_page;
+                }
                 if let [Effect::FocusLink { back }] = effects.as_slice() {
                     if let Some(Cursor::Item(item)) = previous {
                         self.agent_tab_link(item, *back, window, cx);
                     }
                 } else {
                     self.apply_agent_effects(effects, cx);
-                    if (!self.session.agent_focused || previous != self.session.agent_panel.cursor)
+                    if (paging
+                        || !self.session.agent_focused
+                        || previous != self.session.agent_panel.cursor)
                         && window
                             .focused(cx)
                             .is_some_and(|focus| self.agent_link_item(&focus).is_some())
@@ -779,6 +808,7 @@ impl Inbox {
                 }
                 Effect::FullWidth => self.session.agent_full = !self.session.agent_full,
                 Effect::Latest => self.latest_agent_reply(),
+                Effect::Page { count, down, half } => self.queue_agent_page(count, down, half),
                 Effect::PickMode => self.open_agent_mode_picker(cx),
                 Effect::FocusLink { .. } => {}
             }
@@ -812,6 +842,129 @@ impl Inbox {
             self.session.agent_panel.cursor
         {
             self.agent.list.scroll_to_reveal_item(item);
+        }
+    }
+
+    fn queue_agent_page(&mut self, count: usize, down: bool, half: bool) {
+        let Some(cursor @ (Cursor::Item(_) | Cursor::Choice { .. })) =
+            self.session.agent_panel.cursor
+        else {
+            return;
+        };
+        let viewport = f32::from(self.agent_viewport().size.height);
+        let page = if half { viewport / 2. } else { viewport };
+        let distance = page * count as f32 * if down { 1. } else { -1. };
+        self.agent.latest_glide = None;
+        let previous = self.agent.page.take().filter(|page| page.cursor == cursor);
+        self.agent.page = match previous {
+            // A page key while the last one is still measuring adds to the
+            // distance left, including the other direction.
+            Some(mut page) => {
+                page.remaining += distance;
+                (page.remaining.abs() >= 0.5).then_some(page)
+            }
+            None => Some(TranscriptPage {
+                remaining: distance,
+                cursor,
+                continuation: None,
+            }),
+        };
+    }
+
+    fn advance_agent_page(&mut self, window: &Window) {
+        let Some(page) = self.agent.page.take() else {
+            return;
+        };
+        if !self.session.agent_focused
+            || self.session.overlay != crate::model::Overlay::None
+            || self.session.agent_panel.cursor != Some(page.cursor)
+        {
+            return;
+        }
+        let (Cursor::Item(item) | Cursor::Choice { item, .. }) = page.cursor else {
+            return;
+        };
+        let list = &self.agent.list;
+        let Some(last) = list.item_count().checked_sub(1) else {
+            return;
+        };
+        let view = list.viewport_bounds();
+        let viewport = f32::from(view.size.height);
+        if viewport < 1. {
+            return;
+        }
+        let logical = list.logical_scroll_top();
+        let slot = if let Some((expected, slot)) = page.continuation {
+            if logical.item_ix != expected.item_ix
+                || logical.offset_in_item != expected.offset_in_item
+            {
+                return;
+            }
+            slot
+        } else {
+            // A bottom-aligned list can report its end sentinel as the
+            // scroll top. Normalize it before asking for visible bounds.
+            let top = (-list.scroll_px_offset_for_scrollbar().y).max(px(0.));
+            let drawn = top.min(list.max_offset_for_scrollbar().height);
+            list.scroll_by(drawn - top);
+            if item < list.logical_scroll_top().item_ix {
+                0.
+            } else {
+                list.bounds_for_item(item)
+                    .map_or(viewport, |bounds| f32::from(bounds.top() - view.top()))
+                    .clamp(0., viewport.next_down())
+            }
+        };
+        let top = f32::from(-list.scroll_px_offset_for_scrollbar().y);
+        let max = f32::from(list.max_offset_for_scrollbar().height);
+        // One frame stays inside the rows the last layout measured. Below
+        // the top that is the viewport plus the overdraw, so a viewport
+        // step still has measured rows under it. Above the top only the
+        // overdraw is measured. `max` also counts a measured run on the far
+        // side of unmeasured rows, and those rows have no height, so a
+        // longer step would cross them.
+        let step = if page.remaining >= 0. {
+            page.remaining.min(viewport)
+        } else {
+            page.remaining.max(-TRANSCRIPT_OVERDRAW_PX)
+        };
+        let (delta, cursor_pixel) = agent_panel::page_target(viewport, top, max, slot, step);
+        list.scroll_by(px(delta));
+        let destination = list.logical_scroll_top();
+        let tail_measured = list.bounds_for_item(last).is_some();
+        let remaining = page.remaining - delta;
+        let at_bottom = top + delta >= max - 0.5;
+        let at_top = top + delta <= 0.5 && destination.item_ix == 0;
+        let capped = (step - delta).abs() <= 0.5 && remaining.abs() > 0.5;
+        let hole_above = remaining < 0. && top + delta <= 0.5 && destination.item_ix > 0;
+        let hole_below = remaining > 0. && at_bottom && !tail_measured;
+        let needs_layout =
+            (capped && !at_top && !(at_bottom && tail_measured)) || hole_above || hole_below;
+        let cursor_pixel = if hole_above || hole_below {
+            top + delta + slot
+        } else {
+            cursor_pixel
+        };
+        // Resolve the row at the old cursor's screen slot in the new
+        // viewport, then restore the viewport itself.
+        list.scroll_by(px(cursor_pixel - (top + delta)));
+        let index = list.logical_scroll_top().item_ix.min(last);
+        list.scroll_to(destination);
+        if !needs_layout && tail_measured && top + delta >= max {
+            pin_bottom(list);
+            self.agent.new_below = false;
+        }
+        self.session
+            .agent_panel
+            .place_transcript_cursor(index, Instant::now());
+        self.agent.revealed = self.session.agent_panel.cursor;
+        if needs_layout {
+            self.agent.page = Some(TranscriptPage {
+                remaining,
+                cursor: Cursor::Item(index),
+                continuation: Some((destination, slot)),
+            });
+            window.request_animation_frame();
         }
     }
 
@@ -2176,13 +2329,12 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let cursor_now = self.session.agent_panel.cursor;
-        let reveal = self.session.agent_focused && cursor_now != self.agent.revealed;
-        if reveal {
+        if self.session.agent_focused && self.session.agent_panel.cursor != self.agent.revealed {
             self.agent.latest_glide = None;
         }
         self.advance_agent_glide(self.frame_now);
         self.sync_list();
+        self.advance_agent_page(window);
         if self.agent.selection.take_visual_reveal()
             && let Some(line) = self.agent.selection.head_line()
         {
@@ -2191,7 +2343,8 @@ impl Inbox {
         // Wherever the cursor was placed from (opening on a waiting card
         // included), it's on screen before anything can arm: revealed
         // against the list just synced.
-        if reveal {
+        let cursor_now = self.session.agent_panel.cursor;
+        if self.session.agent_focused && cursor_now != self.agent.revealed {
             self.reveal_agent_cursor();
             self.agent.revealed = cursor_now;
         }
@@ -4705,7 +4858,10 @@ mod tests {
             .unwrap();
         let draw = |app: &mut gpui::TestAppContext| {
             handle
-                .update(app, |_, window, cx| window.draw(cx).clear())
+                .update(app, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear();
+                })
                 .unwrap();
         };
         draw(&mut app);
@@ -4771,6 +4927,258 @@ mod tests {
         pin_bottom(&list);
         splice_transcript(&list, 3..5, 3);
         assert!(at_bottom(&list));
+    }
+
+    #[test]
+    fn transcript_paging_uses_pixel_distance_and_keeps_the_cursor_slot() {
+        let (mut app, inbox) = crate::view::tests::pending_inbox();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        let now = Instant::now();
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                let account = inbox.account_id.as_str().to_owned();
+                let mut session =
+                    Session::new(account.clone(), "qa".into(), "QA".into(), never_fell, now);
+                session.state = HostState::Ready;
+                for index in 0..150 {
+                    session.push_user(
+                        format!("Row {index}\n{}", "Another line\n".repeat(index % 4)),
+                        vec![],
+                    );
+                }
+                let panel = &mut inbox.session.agent_panel;
+                panel.account = account;
+                panel.open = true;
+                panel.begin_session(session, now);
+                panel.latest(now);
+                inbox.agent.revealed = panel.cursor;
+                inbox.session.agent_focused = true;
+                inbox.session.agent_full = true;
+                window.focus(&inbox.focus);
+                cx.notify();
+            })
+            .unwrap();
+        let draw = |app: &mut gpui::TestAppContext| {
+            handle
+                .update(app, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        };
+        draw(&mut app);
+        for (key, pages_from_bottom) in [
+            ("ctrl-u", 0.5),
+            ("pageup", 1.5),
+            ("2 ctrl-b", 3.5),
+            ("pagedown", 2.5),
+            ("ctrl-d", 2.),
+            ("2 ctrl-f", 0.),
+        ] {
+            let (previous, slot) = inbox
+                .update(&mut app, |inbox, _, _| {
+                    let list = &inbox.agent.list;
+                    let Cursor::Item(index) = inbox.session.agent_panel.cursor.unwrap() else {
+                        panic!("the cursor left the transcript")
+                    };
+                    let top = list.logical_scroll_top();
+                    let max = list.max_offset_for_scrollbar().height;
+                    let drawn = (-list.scroll_px_offset_for_scrollbar().y).min(max);
+                    list.scroll_by(drawn + list.scroll_px_offset_for_scrollbar().y);
+                    let slot =
+                        list.bounds_for_item(index).unwrap().top() - list.viewport_bounds().top();
+                    list.scroll_to(top);
+                    (index, slot.max(px(0.)))
+                })
+                .unwrap();
+            app.simulate_keystrokes(handle, key);
+            // Each layout can measure another range of transcript rows.
+            for _ in 0..12 {
+                draw(&mut app);
+            }
+            inbox
+                .update(&mut app, |inbox, _, _| {
+                    let list = &inbox.agent.list;
+                    assert!(inbox.agent.page.is_none(), "unfinished {key}");
+                    let viewport = list.viewport_bounds();
+                    let distance = (list.max_offset_for_scrollbar().height
+                        + list.scroll_px_offset_for_scrollbar().y)
+                        .max(px(0.));
+                    assert!(
+                        (f32::from(distance) - pages_from_bottom * f32::from(viewport.size.height))
+                            .abs()
+                            < 1.,
+                        "{key}: {distance:?}"
+                    );
+                    let Cursor::Item(index) = inbox.session.agent_panel.cursor.unwrap() else {
+                        panic!("the cursor left the transcript")
+                    };
+                    assert_ne!(index, previous, "{key}");
+                    if pages_from_bottom > 0. {
+                        let bounds = list.bounds_for_item(index).unwrap();
+                        let target = viewport.top() + slot;
+                        assert!(
+                            bounds.top() <= target && target < bounds.bottom(),
+                            "{key}: {target:?} in {bounds:?}"
+                        );
+                    }
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn counted_page_down_does_not_skip_unmeasured_transcript_rows() {
+        let (mut app, inbox) = crate::view::tests::pending_inbox();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        let now = Instant::now();
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                let account = inbox.account_id.as_str().to_owned();
+                let mut session =
+                    Session::new(account.clone(), "qa".into(), "QA".into(), never_fell, now);
+                session.state = HostState::Ready;
+                for index in 0..150 {
+                    session.push_user(
+                        format!("Row {index}\n{}", "Another line\n".repeat(index % 4)),
+                        vec![],
+                    );
+                }
+                let panel = &mut inbox.session.agent_panel;
+                panel.account = account;
+                panel.open = true;
+                panel.begin_session(session, now);
+                panel.latest(now);
+                inbox.agent.revealed = panel.cursor;
+                inbox.session.agent_focused = true;
+                inbox.session.agent_full = true;
+                window.focus(&inbox.focus);
+                cx.notify();
+            })
+            .unwrap();
+        let draw = |app: &mut gpui::TestAppContext| {
+            handle
+                .update(app, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        };
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                inbox.session.agent_panel.first(now);
+                inbox.agent.revealed = None;
+            })
+            .unwrap();
+        draw(&mut app);
+        draw(&mut app);
+        let viewport = inbox
+            .update(&mut app, |inbox, _, _| {
+                let list = &inbox.agent.list;
+                let last = list.item_count() - 1;
+                let mid = last / 2;
+                assert!(list.bounds_for_item(0).is_some(), "the top is measured");
+                assert!(
+                    list.bounds_for_item(mid).is_none(),
+                    "the middle stays unmeasured"
+                );
+                assert!(
+                    list.bounds_for_item(last).is_some(),
+                    "the tail stays measured"
+                );
+                list.viewport_bounds().size.height
+            })
+            .unwrap();
+        app.simulate_keystrokes(handle, "2 ctrl-f");
+        for _ in 0..16 {
+            draw(&mut app);
+        }
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let list = &inbox.agent.list;
+                assert!(inbox.agent.page.is_none(), "the two pages did not finish");
+                let from_top = -list.scroll_px_offset_for_scrollbar().y;
+                let pages = f32::from(from_top) / f32::from(viewport);
+                assert!(
+                    (pages - 2.).abs() < 0.05,
+                    "two pages from the top landed at {pages}, not the tail"
+                );
+                let Cursor::Item(index) = inbox.session.agent_panel.cursor.unwrap() else {
+                    panic!("the cursor left the transcript");
+                };
+                assert!(index < list.item_count() / 2, "cursor jumped to {index}");
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_digit_keeps_a_transcript_page_that_is_still_measuring() {
+        let (mut app, inbox) = crate::view::tests::pending_inbox();
+        let handle: gpui::AnyWindowHandle = inbox.into();
+        let now = Instant::now();
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                let account = inbox.account_id.as_str().to_owned();
+                let mut session =
+                    Session::new(account.clone(), "qa".into(), "QA".into(), never_fell, now);
+                session.state = HostState::Ready;
+                for index in 0..150 {
+                    session.push_user(
+                        format!("Row {index}\n{}", "Another line\n".repeat(index % 4)),
+                        vec![],
+                    );
+                }
+                let panel = &mut inbox.session.agent_panel;
+                panel.account = account;
+                panel.open = true;
+                panel.begin_session(session, now);
+                panel.latest(now);
+                inbox.agent.revealed = panel.cursor;
+                inbox.session.agent_focused = true;
+                inbox.session.agent_full = true;
+                window.focus(&inbox.focus);
+                cx.notify();
+            })
+            .unwrap();
+        let draw = |app: &mut gpui::TestAppContext| {
+            handle
+                .update(app, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        };
+        draw(&mut app);
+        app.simulate_keystrokes(handle, "5 ctrl-b");
+        draw(&mut app);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(
+                    inbox.agent.page.is_some(),
+                    "the first frame did not keep the page"
+                );
+            })
+            .unwrap();
+        app.simulate_keystrokes(handle, "2");
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.agent.page.is_some(), "the digit dropped the page");
+                assert_eq!(inbox.session.agent_panel.page_count(), 2);
+            })
+            .unwrap();
+        for _ in 0..40 {
+            draw(&mut app);
+        }
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                assert!(inbox.agent.page.is_none(), "five pages did not finish");
+                assert_eq!(inbox.session.agent_panel.page_count(), 2);
+                let list = &inbox.agent.list;
+                let viewport = f32::from(list.viewport_bounds().size.height);
+                let from_bottom = f32::from(
+                    (list.max_offset_for_scrollbar().height
+                        + list.scroll_px_offset_for_scrollbar().y)
+                        .max(px(0.)),
+                );
+                let pages = from_bottom / viewport;
+                assert!(
+                    (pages - 5.).abs() < 0.05,
+                    "five pages up landed {pages} viewports from the bottom"
+                );
+            })
+            .unwrap();
     }
 
     #[test]

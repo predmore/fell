@@ -42,11 +42,14 @@ impl HelpScroll {
 
     pub(super) fn on_key(&mut self, key: KeyId, motion: &Motion, now: Instant) -> bool {
         let half_page = (self.page / 2).max(1) as isize;
+        let page = self.page.max(1) as isize;
         let rows = match key {
             KeyId::Char('j') | KeyId::Down => 1,
             KeyId::Char('k') | KeyId::Up => -1,
             KeyId::Ctrl('d') => half_page,
             KeyId::Ctrl('u') => -half_page,
+            KeyId::Ctrl('f') | KeyId::PageDown => page,
+            KeyId::Ctrl('b') | KeyId::PageUp => -page,
             _ => return false,
         };
         self.wheel_remainder = 0.;
@@ -652,6 +655,25 @@ mod tests {
             include_str!("../../../../docs/keybindings.md"),
             "regenerate with `cargo run --quiet -p fell --example key_reference > docs/keybindings.md`"
         );
+    }
+
+    #[test]
+    fn help_consumes_full_and_half_page_keys() {
+        let now = Instant::now();
+        let motion = Motion::new(false);
+        let mut scroll = HelpScroll::default();
+        let layout = wide_layout();
+        scroll.advance(&layout, now);
+        for (down, up, rows) in [
+            (KeyId::Ctrl('d'), KeyId::Ctrl('u'), layout.page / 2),
+            (KeyId::Ctrl('f'), KeyId::Ctrl('b'), layout.page),
+            (KeyId::PageDown, KeyId::PageUp, layout.page),
+        ] {
+            assert!(scroll.on_key(down, &motion, now));
+            assert_eq!(scroll.target, rows);
+            assert!(scroll.on_key(up, &motion, now));
+            assert_eq!(scroll.target, 0);
+        }
     }
 
     #[test]
