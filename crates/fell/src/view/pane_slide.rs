@@ -77,8 +77,8 @@ pub(super) struct PaneSlide {
 impl PaneSlide {
     /// The panes this frame, laid out at `target`; `place` says where a
     /// layout puts them now. Only opening or closing the panel between two
-    /// and three panes slides. A resize across that width shows the new
-    /// layout at once, as other resizes do, even mid-slide.
+    /// and three panes slides. A resize shows the new layout at once, as
+    /// other resizes do, even mid-slide.
     pub fn frame(
         &mut self,
         (open, three): (bool, bool),
@@ -89,7 +89,7 @@ impl PaneSlide {
     ) -> Shown {
         let goal = place(target);
         if let Some(last) = self.last {
-            if last.open == open && last.three != three {
+            if last.open == open && (last.three != three || last.layout != target) {
                 self.slide = None;
             } else if last.open != open && last.three != three && last.drawn != goal {
                 let from = if last.sliding {
@@ -329,6 +329,30 @@ mod tests {
         slide.frame((false, false), SAVED_CLOSED, &place, &still, now);
         let shown = slide.frame((true, true), SAVED_OPEN, &place, &still, now);
         assert_eq!(shown.left, place(SAVED_OPEN).left);
+    }
+
+    #[test]
+    fn a_resize_within_three_panes_mid_slide_shows_the_new_layout() {
+        let reading = Cell::new(0.0);
+        let place = place(&reading);
+        let motion = Motion::new(true);
+        let now = Instant::now();
+        let mut slide = PaneSlide::default();
+        slide.frame((false, false), SAVED_CLOSED, &place, &motion, now);
+        slide.frame((true, true), SAVED_OPEN, &place, &motion, now);
+        let later = now + Duration::from_millis(40);
+        slide.frame((true, true), SAVED_OPEN, &place, &motion, later);
+        assert!(slide.running());
+        // The window grows by 200 px, still with three panes.
+        let wider = Layout {
+            width: SAVED_OPEN.width + 200.0,
+            ..SAVED_OPEN
+        };
+        let resized = later + Duration::from_millis(10);
+        let shown = slide.frame((true, true), wider, &place, &motion, resized);
+        assert_eq!(shown.left, place(wider).left);
+        assert_eq!(shown.panel_dx, 0.0);
+        assert!(!slide.running());
     }
 
     #[test]
