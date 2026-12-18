@@ -3305,10 +3305,11 @@ fn ai_value(theme: &theme::Theme, view: &ai::RowView, selected: bool) -> gpui::D
                 .h(px(NOTE_LINE_HEIGHT))
                 .line_height(px(NOTE_LINE_HEIGHT))
                 .text_size(px(11.))
-                .text_color(rgb(if view.state == RowState::Blocked {
-                    theme.error
-                } else {
-                    dim
+                // Leaving the computer gets a quiet warm tint; local stays plain.
+                .text_color(rgb(match view.state {
+                    RowState::Blocked => theme.error,
+                    _ if detail.contains("remote") => theme.star,
+                    _ => dim,
                 }))
                 .truncate()
                 .child(detail)

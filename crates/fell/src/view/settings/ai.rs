@@ -136,6 +136,7 @@ pub(super) const INTRO_NO_HARNESS: &str =
 pub(super) const SEARCH: &str = "Uses the local model, so mail never leaves this computer.";
 pub(super) const NEVER_SENT: &str = "Never sent: attachment files, passwords or other credentials.";
 pub(super) const KEPT_LOCALLY: &str = "Fell keeps the results in this mailbox on this computer.";
+pub(super) const NO_HARNESS_NOTICE: &str = "No harness to run this.";
 pub(super) const NO_HARNESS: &str = "No harness is installed to run this. Press a to open Agents.";
 pub(super) const HARNESS_NOTE: &str = "The panel harness, or one just for this feature.";
 
@@ -232,17 +233,13 @@ pub(super) fn row_view(
         );
     }
     // One line, so turning a feature on never moves the rows below.
-    let (description, detail) = match locality {
-        Locality::Remote => (
-            "Conversation text leaves this computer.".to_owned(),
-            "remote",
-        ),
-        Locality::Local => (
-            "Conversation text stays on this computer.".to_owned(),
-            "local",
-        ),
+    let description = match locality {
+        Locality::Remote => "Conversation text leaves this computer.",
+        Locality::Local => "Conversation text stays on this computer.",
     };
-    view(RowState::On, description, name, Some(detail))
+    // A feature that follows the panel says so: changing the panel moves it too.
+    let detail = locality_detail(settings.harness_override.is_none(), locality);
+    view(RowState::On, description.to_owned(), name, Some(detail))
 }
 
 fn off_detail(locality: Locality) -> &'static str {
@@ -254,7 +251,11 @@ fn off_detail(locality: Locality) -> &'static str {
 
 /// The confirmation pill's second line.
 pub(super) fn option_detail(option: &HarnessOption) -> &'static str {
-    match (option.id.is_none(), option.locality) {
+    locality_detail(option.id.is_none(), option.locality)
+}
+
+fn locality_detail(panel: bool, locality: Locality) -> &'static str {
+    match (panel, locality) {
         (true, Locality::Remote) => "panel · remote",
         (true, Locality::Local) => "panel · local",
         (false, Locality::Remote) => "remote",
@@ -383,7 +384,7 @@ impl Inbox {
         let options = options(self.settings_view.harnesses.as_ref());
         if options.is_empty() {
             // Nothing could run it, so there is nothing to confirm.
-            self.settings_notice(NO_HARNESS, false, cx);
+            self.settings_notice(NO_HARNESS_NOTICE, false, cx);
             return;
         }
         let start = options
