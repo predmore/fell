@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Paging the reader no longer leaves a line or folded row cut in half under the subject, and the focus mark, `j`/`k`, `za` and the reply field follow the first message you can read there. ([#940](https://github.com/predmore/fell/issues/940))
+- Paging the reader no longer leaves a line or folded row cut in half under the subject, and the focus mark, `j`/`k`, `za` and the reply field follow the first message you can read there. ([#960](https://github.com/predmore/fell/pull/960))
 - `Ctrl-d` and `Ctrl-u` move half a page in the message list, conversation, and agent transcript. `Ctrl-f`, `Ctrl-b`, `PageDown`, and `PageUp` move a full page.
 - A touchpad flick keeps scrolling after your fingers lift and slows to a stop, in every scrolling view on Wayland. Touch the pad, click, press a key or move the pointer to stop it. Mouse wheels are unchanged. Turn it off with **Touchpad momentum** in Settings › Appearance. ([#946](https://github.com/predmore/fell/pull/946))
 - Open the agent panel from Compose with `Space a p` to give the agent the current draft. Fell remembers the panel width, supports input methods in the prompt, and notifies you when an agent needs approval in the background. ([#694](https://github.com/predmore/fell/pull/694), [#686](https://github.com/predmore/fell/pull/686), [#681](https://github.com/predmore/fell/pull/681))
