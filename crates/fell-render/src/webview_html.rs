@@ -2743,8 +2743,9 @@ mod tests {
                 15.
             ),
         );
-        // So does a keyword: `inherit` keeps the body's unitless 1.6.
-        for keyword in ["inherit", "unset"] {
+        // So does a keyword: `inherit` keeps the body's unitless 1.6, and
+        // `revert` falls back to the user agent, which inherits it too.
+        for keyword in ["inherit", "unset", "revert", "revert-layer"] {
             assert!(
                 estimate(
                     &format!(

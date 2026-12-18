@@ -1723,8 +1723,17 @@ impl Font {
         };
         let line = match line.map(|(_, line)| line.trim().to_ascii_lowercase()) {
             // The sender's keyword beats the reader's zero-specificity rule.
-            Some(keyword) if matches!(keyword.as_str(), "inherit" | "unset") => self.line,
-            Some(keyword) if matches!(keyword.as_str(), "initial" | "revert") => LineHeight::Normal,
+            // `revert` rolls back to the user agent, which sets no line
+            // height, so an inherited property keeps the parent's line.
+            Some(keyword)
+                if matches!(
+                    keyword.as_str(),
+                    "inherit" | "unset" | "revert" | "revert-layer"
+                ) =>
+            {
+                self.line
+            }
+            Some(keyword) if keyword == "initial" => LineHeight::Normal,
             Some(line) => LineHeight::parse(&line, size).unwrap_or(reader_line),
             None => reader_line,
         };
