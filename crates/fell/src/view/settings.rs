@@ -2840,7 +2840,17 @@ pub(super) fn card(
                                 .text_color(rgb(remote_tint(theme)))
                         },
                     ))
-                    .children(view.ai.read_note(option).map(|note| line(note, false)))
+                    // Read covers the whole mailbox; for a remote harness that
+                    // carries the same weight as mail leaving the computer.
+                    .children(view.ai.read_note(option).map(|note| {
+                        line(note, false).when(
+                            option.locality == fell_api::ai::Locality::Remote,
+                            |line| {
+                                line.font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(remote_tint(theme)))
+                            },
+                        )
+                    }))
                     .child(line(ai::NEVER_SENT.into(), true))
                     .child(line(ai::KEPT_LOCALLY.into(), true)),
                 None => body.child(line(ai::NO_HARNESS.into(), false).text_color(rgb(theme.error))),

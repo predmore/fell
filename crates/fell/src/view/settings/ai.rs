@@ -261,16 +261,22 @@ pub(super) fn row_view(
         return RowView {
             state: RowState::Blocked,
             description: format!("{name} isn't installed · Press a for Agents"),
-            value: "On".into(),
+            value: "Blocked".into(),
             detail: Some(format!("{name} · not installed")),
         };
     };
     if !state.readers.contains(id) {
         return RowView {
             state: RowState::Blocked,
-            description: BLOCKED_READ.to_owned(),
-            value: "On".into(),
-            detail: Some(format!("{name} · needs Read")),
+            // In a narrow card the fix wins the room.
+            description: if compact {
+                "Enter allows Read"
+            } else {
+                BLOCKED_READ
+            }
+            .to_owned(),
+            value: "Blocked".into(),
+            detail: Some(format!("{name} · {}", locality_word(locality))),
         };
     }
     // One line, so turning a feature on never moves the rows below.
@@ -314,7 +320,7 @@ impl AiState {
     pub(super) fn read_note(&self, option: &HarnessOption) -> Option<String> {
         let id = option.harness_id.as_str();
         (!self.readers.contains(id))
-            .then(|| format!("{} also gets Read access to this mailbox.", option.name))
+            .then(|| format!("{} can then read any mail in this mailbox.", option.name))
     }
 
     pub(super) fn chosen<'a>(&self, options: &'a [HarnessOption]) -> Option<&'a HarnessOption> {
@@ -693,7 +699,7 @@ mod tests {
         assert_eq!(
             notes,
             [
-                Some("Goose also gets Read access to this mailbox.".into()),
+                Some("Goose can then read any mail in this mailbox.".into()),
                 None
             ]
         );
@@ -747,7 +753,8 @@ mod tests {
             .unwrap();
         let blocked = row(&mut app);
         assert_eq!(blocked.state, RowState::Blocked);
-        assert_eq!(blocked.detail.as_deref(), Some("Codex · needs Read"));
+        assert_eq!(blocked.value, "Blocked");
+        assert_eq!(blocked.detail.as_deref(), Some("Codex · remote"));
         // Enter on a blocked row reopens its confirmation, which can allow Read.
         key(&mut app, window, KeyId::Enter);
         assert_eq!(
