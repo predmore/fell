@@ -86,7 +86,10 @@ impl ApiKeyRef {
     pub fn resolve(&self, store: &dyn PasswordStore) -> Result<ApiKey, ApiKeyError> {
         let key = match self {
             Self::Keyring(entry) => store.read(entry.as_str())?,
-            Self::Env(name) => std::env::var(name.as_str()).map_err(|_| ApiKeyError::EnvMissing)?,
+            Self::Env(name) => std::env::var(name.as_str()).map_err(|error| match error {
+                std::env::VarError::NotPresent => ApiKeyError::EnvMissing,
+                std::env::VarError::NotUnicode(_) => ApiKeyError::Invalid,
+            })?,
         };
         ApiKey::new(key)
     }
