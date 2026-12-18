@@ -45,6 +45,10 @@ pub struct Section {
     /// A forwarded header's display line. Its original blocks remain
     /// available for matching the source HTML in the web reader.
     pub forwarded_from: Option<String>,
+    /// Part of a forwarded message: its header and everything after it.
+    /// The reader sets the forward apart so it doesn't read as the
+    /// sender's own words.
+    pub forwarded: bool,
 }
 
 /// A document and its sections, in order. The sections cover every block.
@@ -68,6 +72,7 @@ impl FoldedDocument {
                 quiet: false,
                 quoted: false,
                 forwarded_from: None,
+                forwarded: false,
             }]
         };
         Self { document, sections }
@@ -278,6 +283,8 @@ fn classify_history(document: StyledDocument, subject: &str, reader: bool) -> Fo
     let mut forward_body_start = None;
     let mut forwarded_headers = Vec::new();
     let mut forward_header_end = 0;
+    // Where the first forward begins. Its text answers nothing above it.
+    let mut forward_start = None;
     for (at, block) in blocks.iter().enumerate() {
         if rest_is_quote {
             kinds.push(Some(Fold::Quote));
@@ -292,6 +299,7 @@ fn classify_history(document: StyledDocument, subject: &str, reader: bool) -> Fo
             forward_subject = false;
             after_forward_line = Some(at);
             forward_body_start = Some(at + 1);
+            forward_start.get_or_insert(at);
             kinds.push(None);
             continue;
         }
@@ -300,7 +308,7 @@ fn classify_history(document: StyledDocument, subject: &str, reader: bool) -> Fo
                 || forward_subject
                 || (at + 1 < blocks.len() && starts_outlook_history(&blocks, at + 1) == Some(true)))
         {
-            after_forward_line.get_or_insert(at);
+            forward_start.get_or_insert(*after_forward_line.get_or_insert(at));
             forward_subject = false;
             forward_body_start = Some(at + 1);
             kinds.push(None);
@@ -321,6 +329,7 @@ fn classify_history(document: StyledDocument, subject: &str, reader: bool) -> Fo
             forward_body_start = Some(end);
             forward_header_end = end;
             let start = after_forward_line.take().unwrap_or(at);
+            forward_start.get_or_insert(start);
             if reader {
                 forwarded_headers.push((start..end, summary));
             }
@@ -333,7 +342,7 @@ fn classify_history(document: StyledDocument, subject: &str, reader: bool) -> Fo
             Some(forward) if forward || forward_subject || after_forward_line.is_some() => {
                 in_signature = false;
                 forward_subject = false;
-                after_forward_line = None;
+                forward_start.get_or_insert(after_forward_line.take().unwrap_or(at));
                 forward_body_start = Some(at + 1);
                 kinds.push(None);
                 continue;
@@ -410,19 +419,30 @@ fn classify_history(document: StyledDocument, subject: &str, reader: bool) -> Fo
             // Fine print below the history does not indicate an answer.
             && !matches!(blocks[at], Block::Small { .. })
     };
-    // Quotes the sender answers under them stay open.
+    // Quotes the sender answers under them stay open. A forward below
+    // the history is not an answer to it, so only the sender's text above
+    // the forward keeps history above the forward open.
     let mut quoted = vec![false; blocks.len()];
     if reader {
         let Some(last_own) = (0..blocks.len()).rev().find(|&at| own(at)) else {
             return FoldedDocument::unfolded(StyledDocument { blocks });
         };
+        let forward = forward_start.map(|start| {
+            let last_above = (0..start).rev().find(|&at| own(at)).unwrap_or(0);
+            (start, last_above)
+        });
         for at in 0..last_own {
-            if kinds[at] == Some(Fold::Quote) {
+            let answered = match forward {
+                Some((start, last_above)) if at < start => at < last_above,
+                _ => true,
+            };
+            if kinds[at] == Some(Fold::Quote) && answered {
                 kinds[at] = None;
                 quoted[at] = true;
             }
         }
     }
+    let forward_from = forwarded_headers.first().map(|(range, _)| range.start);
     let mut kept = Vec::with_capacity(blocks.len());
     let mut sections: Vec<Section> = Vec::new();
     let mut headers = forwarded_headers.into_iter().peekable();
@@ -464,12 +484,14 @@ fn classify_history(document: StyledDocument, subject: &str, reader: bool) -> Fo
                 forward_end = range.end;
                 summary
             });
+        let forwarded = forward_from.is_some_and(|start| index >= start);
         let at = kept.len();
         kept.push(block);
         match sections.last_mut() {
             Some(last)
                 if last.fold == kind
                     && last.quoted == quoted
+                    && last.forwarded == forwarded
                     && summary.is_none()
                     && last.forwarded_from.is_some() == (index < forward_end) =>
             {
@@ -481,6 +503,7 @@ fn classify_history(document: StyledDocument, subject: &str, reader: bool) -> Fo
                 quiet: summary.is_some(),
                 quoted,
                 forwarded_from: summary,
+                forwarded,
             }),
         }
     }
@@ -523,6 +546,7 @@ fn show_short_signatures(sections: Vec<Section>, blocks: &[Block]) -> Vec<Sectio
                 if last.fold == section.fold
                     && last.quiet == section.quiet
                     && last.quoted == section.quoted
+                    && last.forwarded == section.forwarded
                     && last.forwarded_from.is_none()
                     && section.forwarded_from.is_none() =>
             {
@@ -541,6 +565,7 @@ fn join_adjacent_folds(sections: Vec<Section>) -> Vec<Section> {
     for section in sections {
         if let (Some(last), Some(next)) = (out.last_mut(), section.fold)
             && let Some(above) = last.fold
+            && last.forwarded == section.forwarded
         {
             let kind = match (above, next) {
                 (Fold::Signature, Fold::Quote) => Some(Fold::SignatureAndQuote),
@@ -1889,6 +1914,13 @@ mod tests {
                 "On Monday, Tessa wrote:\nCould you send a quote?".into()
             )
         );
+        // The forward, its header and the history under it are set apart.
+        let forwarded: Vec<_> = doc
+            .sections
+            .iter()
+            .map(|section| section.forwarded)
+            .collect();
+        assert_eq!(forwarded, [false, true, true, true]);
     }
 
     #[test]
@@ -2035,6 +2067,158 @@ mod tests {
             assert_eq!(doc.sections[1].fold, Some(Fold::Quote));
             assert!(texts(&doc)[1].1.ends_with("The old price was $890."));
         }
+    }
+
+    /// A Gmail reply that quotes the chain, then forwards the message the
+    /// quote asked for.
+    const GMAIL_REPLY_THEN_FORWARD: &str = "Here's the caterer's quote. It fits the budget.\n\nOn Mon, Nov 23, 2026 at 9:10 AM Ada <ada@harbor.test> wrote:\n> Could you send the caterer's quote before Friday?\n> Ruben needs it for the budget.\n>\n> Ada\n\n---------- Forwarded message ---------\nFrom: Vela Tarn <orders@juniper-ladle.example>\nDate: Nov 24, 2026, 2:40 PM\nSubject: Lunch for March 18\nTo: Tessa <tessa@harbor.test>\n\nHi Tessa,\n\nLunch for 28 is $840 including delivery.\n\nVela";
+
+    fn forward_shape(doc: &FoldedDocument) -> Vec<(Option<Fold>, bool, bool, bool)> {
+        doc.sections
+            .iter()
+            .map(|section| {
+                (
+                    section.fold,
+                    section.quoted,
+                    section.forwarded_from.is_some(),
+                    section.forwarded,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn history_above_a_new_forward_folds_and_the_forward_stays_open() {
+        let plain = fold_plain_history(GMAIL_REPLY_THEN_FORWARD, "Re: Q1 offsite");
+        let html = folded(concat!(
+            r#"<div dir="ltr">Here's the caterer's quote. It fits the budget.</div><br>"#,
+            r#"<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">On Mon, Nov 23, 2026 at 9:10 AM Ada &lt;ada@harbor.test&gt; wrote:<br></div>"#,
+            r#"<blockquote class="gmail_quote"><div>Could you send the caterer's quote before Friday?</div><div>Ruben needs it for the budget.</div></blockquote></div>"#,
+            r#"<div class="gmail_quote"><div dir="ltr" class="gmail_attr">---------- Forwarded message ---------<br>From: <strong>Vela Tarn</strong> &lt;orders@juniper-ladle.example&gt;<br>Date: Nov 24, 2026, 2:40 PM<br>Subject: Lunch for March 18<br>To: Tessa &lt;tessa@harbor.test&gt;<br></div><br>"#,
+            r#"<div dir="ltr"><div>Hi Tessa,</div><div><br></div><div>Lunch for 28 is $840 including delivery.</div><div><br></div><div>Vela</div></div></div>"#,
+        ));
+        for doc in [plain, html] {
+            let sections = texts(&doc);
+            assert_eq!(
+                forward_shape(&doc),
+                [
+                    (None, false, false, false),
+                    (Some(Fold::Quote), false, false, false),
+                    (None, false, true, true),
+                    (None, false, false, true),
+                ],
+                "{sections:?}"
+            );
+            assert_eq!(
+                sections[0].1,
+                "Here's the caterer's quote. It fits the budget."
+            );
+            assert!(
+                sections[1].1.starts_with("On Mon, Nov 23, 2026")
+                    && sections[1].1.contains("Ruben needs it for the budget."),
+                "{sections:?}"
+            );
+            assert_eq!(
+                doc.sections[2].forwarded_from.as_deref(),
+                Some("Forwarded from Vela Tarn · Nov 24, 2026, 2:40 PM")
+            );
+            assert!(sections[3].1.starts_with("Hi Tessa,"));
+            assert!(sections[3].1.ends_with("Vela"));
+        }
+    }
+
+    #[test]
+    fn history_above_an_outlook_forward_folds() {
+        // Outlook starts the forward with its own header block, `FW:` in
+        // the subject, under the quoted question.
+        let plain = fold_plain_history(
+            "Here's the caterer's quote.\n\nOn Monday, Ada wrote:\n> Could you send the caterer's quote?\n\nFrom: Vela Tarn <orders@juniper-ladle.example>\nSent: Tuesday, November 24, 2026 2:40 PM\nTo: Tessa <tessa@harbor.test>\nSubject: FW: Lunch for March 18\n\nLunch for 28 is $840.",
+            "Re: Q1 offsite",
+        );
+        let html = folded(concat!(
+            "<div>Here's the caterer's quote.</div><div>On Monday, Ada wrote:</div>",
+            "<blockquote><p>Could you send the caterer's quote?</p></blockquote>",
+            "<hr><div id=\"divRplyFwdMsg\"><b>From:</b> Vela Tarn &lt;orders@juniper-ladle.example&gt;<br>",
+            "<b>Sent:</b> Tuesday, November 24, 2026 2:40 PM<br><b>To:</b> Tessa<br>",
+            "<b>Subject:</b> FW: Lunch for March 18</div><div>Lunch for 28 is $840.</div>",
+        ));
+        for doc in [plain, html] {
+            let sections = texts(&doc);
+            assert_eq!(doc.sections[1].fold, Some(Fold::Quote), "{sections:?}");
+            assert!(
+                sections[1]
+                    .1
+                    .contains("Could you send the caterer's quote?")
+            );
+            assert_eq!(
+                doc.sections
+                    .iter()
+                    .find_map(|section| section.forwarded_from.as_deref()),
+                Some("Forwarded from Vela Tarn · Tuesday, November 24, 2026 2:40 PM"),
+                "{sections:?}"
+            );
+            let last = doc.sections.last().unwrap();
+            assert_eq!((last.fold, last.forwarded), (None, true));
+            assert_eq!(texts(&doc).last().unwrap().1, "Lunch for 28 is $840.");
+        }
+    }
+
+    #[test]
+    fn answered_history_above_a_forward_stays_open() {
+        // The sender answers the quote, then forwards: the quote stays.
+        let doc = fold_plain_history(
+            "On Monday, Ada wrote:\n> Could you send the caterer's quote?\n\nHere it is.\n\n---------- Forwarded message ---------\nFrom: Vela Tarn <orders@juniper-ladle.example>\nDate: Nov 24, 2026, 2:40 PM\nSubject: Lunch\n\nLunch for 28 is $840.",
+            "Re: Q1 offsite",
+        );
+        assert_eq!(
+            forward_shape(&doc),
+            [
+                (None, true, false, false),
+                (None, false, false, false),
+                (None, false, true, true),
+                (None, false, false, true),
+            ],
+            "{:?}",
+            texts(&doc)
+        );
+        // An inline reply above a forward keeps every answered quote, and
+        // the unanswered one under the last answer folds.
+        let doc = fold_plain_history(
+            "> Venue?\nBracken Quay.\n\n> Lunch?\nQuote below.\n\n> Anything else?\n\nBegin forwarded message:\n\nFrom: Vela Tarn <orders@juniper-ladle.example>\nDate: Nov 24, 2026, 2:40 PM\nSubject: Lunch\n\nLunch for 28 is $840.",
+            "Re: Q1 offsite",
+        );
+        let shape: Vec<_> = forward_shape(&doc)
+            .into_iter()
+            .map(|(fold, quoted, ..)| (fold, quoted))
+            .collect();
+        assert_eq!(
+            shape[..5],
+            [
+                (None, true),
+                (None, false),
+                (None, true),
+                (None, false),
+                (Some(Fold::Quote), false),
+            ],
+            "{:?}",
+            texts(&doc)
+        );
+        assert!(doc.sections[5].forwarded_from.is_some());
+        // History that contains a forward is still all history: in an
+        // Outlook reply, nothing marks where the earlier mail ends.
+        let doc = fold_plain_history(
+            "The cap is $4,800.\n\nFrom: Tessa <tessa@harbor.test>\nSent: Monday, November 30, 2026 9:00 AM\nTo: Ruben <ruben@harbor.test>\nSubject: Re: Q1 offsite\n\nForwarding the lunch quote below.\n\n---------- Forwarded message ---------\nFrom: Vela Tarn <orders@juniper-ladle.example>\nDate: Nov 24, 2026, 2:40 PM\nSubject: Lunch\n\nLunch for 28 is $840.",
+            "Re: Q1 offsite",
+        );
+        assert_eq!(
+            forward_shape(&doc),
+            [
+                (None, false, false, false),
+                (Some(Fold::Quote), false, false, false)
+            ],
+            "{:?}",
+            texts(&doc)
+        );
     }
 
     #[test]

@@ -12725,6 +12725,25 @@ impl ReaderColumns {
         }
     }
 
+    /// The columns inside a forwarded message, narrower by `by` on the
+    /// side of the rule that sets the forward apart.
+    fn indented(self, by: f32, rtl: bool) -> Self {
+        let indent = |column: ReaderColumn| ReaderColumn {
+            width: (column.width - by).max(0.),
+            inset: if rtl { column.inset } else { column.inset + by },
+        };
+        Self {
+            header: indent(self.header),
+            prose: indent(self.prose),
+            card: indent(self.card),
+            wide: indent(self.wide),
+            split_width: (self.split_width - by).max(0.),
+            reading_width: (self.reading_width - by).max(0.),
+            measure: (self.measure - by).max(0.),
+            ..self
+        }
+    }
+
     fn date_column(self) -> ReaderColumn {
         ReaderColumn {
             width: self.card.width,
@@ -15996,153 +16015,200 @@ fn plain_message_body(
             .iter()
             .position(|(_, kind, _)| kind.is_some())
             .filter(|_| folds.name_key);
-        runs.into_iter()
+        // A forwarded message's rule goes on the side its body reads from,
+        // not its header's Latin field names.
+        let forward = body.forward.map(|at| {
+            body.blocks[at..]
+                .iter()
+                .find_map(|block| {
+                    let text = match block {
+                        BodyBlock::Text(text)
+                        | BodyBlock::Quoted(text)
+                        | BodyBlock::Quiet(text)
+                        | BodyBlock::Quote(text)
+                        | BodyBlock::Signature(text) => text.to_string(),
+                        BodyBlock::List(blocks) => fell_render::StyledDocument::blocks_text(blocks),
+                        BodyBlock::Forward { .. } | BodyBlock::Markdown { .. } => return None,
+                    };
+                    text.chars()
+                        .any(char::is_alphabetic)
+                        .then(|| crate::render::is_right_to_left(&text))
+                })
+                .unwrap_or(false)
+        });
+        let outer = folds;
+        let sections = runs
+            .into_iter()
             .enumerate()
-            .map(|(run, (at, kind, texts))| match kind {
-                None if let BodyBlock::List(blocks) = &body.blocks[at] => div()
-                    .pb(px(gap))
-                    .child(crate::render::blocks_column_spaced(
-                        blocks,
-                        &palette,
-                        false,
-                        &crate::render::ImageGallery::default(),
-                        folds.columns.blocks(folds.fill).with_links(folds.live),
-                        gap,
-                        &markers,
-                    ))
-                    .into_any_element(),
-                None if let BodyBlock::Forward { summary, header } = &body.blocks[at] => {
-                    fold_section(
-                        theme,
-                        FoldLabel::Forwarded(summary.clone()),
-                        folds,
-                        (folds.columns.prose, folds.columns.pane_right),
-                        reveal,
-                        || {
-                            folds.columns.flow(
-                                |columns| columns.prose,
-                                |_, live| {
-                                    div()
-                                        .line_height(pitch)
-                                        .text_color(rgb(theme.dimmed))
-                                        .child(crate::render::plain_text(
-                                            header,
-                                            quiet,
-                                            (at, crate::render::TextCtx::default()),
-                                            folds.live && folds.open && live,
-                                        ))
-                                        .into_any_element()
-                                },
-                            )
-                        },
-                        cx,
-                    )
-                }
-                None if let BodyBlock::Quoted(text) = &body.blocks[at] => folds.columns.flow(
-                    |columns| columns.prose,
-                    |_, live| {
-                        let rtl = crate::render::is_right_to_left(text);
-                        div()
-                            .pt(px(8.))
-                            .pb(px(16.))
-                            .child(
-                                history_rule(div(), rtl, crate::theme::strong_border(theme))
-                                    .text_color(rgb(theme.dimmed))
-                                    .line_height(pitch)
-                                    .child(crate::render::plain_text(
-                                        text,
-                                        quiet,
-                                        (
-                                            at,
-                                            crate::render::TextCtx {
-                                                quote: 1,
-                                                ..Default::default()
-                                            },
-                                        ),
-                                        folds.live && live,
-                                    )),
-                            )
-                            .into_any_element()
+            .map(|(run, (at, kind, texts))| {
+                let in_forward = body.forward.is_some_and(|start| at >= start);
+                let folds = match forward {
+                    Some(rtl) if in_forward => FoldView {
+                        columns: outer.columns.indented(HISTORY_INDENT_PX, rtl),
+                        ..outer
                     },
-                ),
-                None => folds.columns.flow(
-                    |columns| columns.prose,
-                    |_, live| {
-                        div()
-                            .pb(px(gap))
-                            .line_height(pitch)
-                            .map(|block| match &body.blocks[at] {
-                                BodyBlock::Markdown { doc, agent } => block
-                                    .child(crate::compose_ui::render_draft_doc(doc, *agent, theme)),
-                                BodyBlock::Text(text) => block.child(crate::render::plain_text(
-                                    text,
-                                    palette,
-                                    (at, crate::render::TextCtx::default()),
-                                    folds.live && live,
-                                )),
-                                BodyBlock::Quiet(text) => block
-                                    .text_color(rgb(theme.dimmed))
-                                    .child(crate::render::plain_text(
-                                        text,
-                                        quiet,
-                                        (at, crate::render::TextCtx::default()),
-                                        folds.live && live,
-                                    )),
-                                _ => block,
-                            })
-                            .into_any_element()
-                    },
-                ),
-                Some(kind) => {
-                    let rtl = texts
-                        .iter()
-                        .find(|text| text.chars().any(char::is_alphabetic))
-                        .is_some_and(|text| crate::render::is_right_to_left(text));
-                    fold_section(
-                        theme,
-                        FoldLabel::History {
-                            kind,
-                            show_key: Some(run) == first_hidden,
-                            rtl,
-                        },
-                        folds,
-                        (folds.columns.card, folds.columns.pane_right),
-                        reveal,
-                        || {
-                            folds.columns.flow(
-                                |columns| columns.prose,
-                                |_, live| {
+                    _ => outer,
+                };
+                let element = match kind {
+                    None if let BodyBlock::List(blocks) = &body.blocks[at] => div()
+                        .pb(px(gap))
+                        .child(crate::render::blocks_column_spaced(
+                            blocks,
+                            &palette,
+                            false,
+                            &crate::render::ImageGallery::default(),
+                            folds.columns.blocks(folds.fill).with_links(folds.live),
+                            gap,
+                            &markers,
+                        ))
+                        .into_any_element(),
+                    None if let BodyBlock::Forward { summary, header } = &body.blocks[at] => {
+                        fold_section(
+                            theme,
+                            FoldLabel::Forwarded(summary.clone()),
+                            folds,
+                            (folds.columns.prose, folds.columns.pane_right),
+                            reveal,
+                            || {
+                                folds.columns.flow(
+                                    |columns| columns.prose,
+                                    |_, live| {
+                                        div()
+                                            .pb(px(8.))
+                                            .line_height(pitch)
+                                            .text_color(rgb(theme.dimmed))
+                                            .child(crate::render::plain_text(
+                                                header,
+                                                quiet,
+                                                (at, crate::render::TextCtx::default()),
+                                                folds.live && folds.open && live,
+                                            ))
+                                            .into_any_element()
+                                    },
+                                )
+                            },
+                            cx,
+                        )
+                    }
+                    None if let BodyBlock::Quoted(text) = &body.blocks[at] => folds.columns.flow(
+                        |columns| columns.prose,
+                        |_, live| {
+                            let rtl = crate::render::is_right_to_left(text);
+                            div()
+                                .pt(px(8.))
+                                .pb(px(16.))
+                                .child(
                                     history_rule(div(), rtl, crate::theme::strong_border(theme))
                                         .text_color(rgb(theme.dimmed))
                                         .line_height(pitch)
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(gap))
-                                        .children(texts.iter().enumerate().map(|(index, text)| {
-                                            let quoted = matches!(
-                                                body.blocks[at + index],
-                                                BodyBlock::Quote(_)
-                                            );
-                                            let select = crate::render::TextCtx {
-                                                quote: u8::from(quoted),
-                                                ..Default::default()
-                                            };
-                                            crate::render::plain_text(
-                                                text,
-                                                quiet,
-                                                (at + index, select),
-                                                folds.live && folds.open && live,
-                                            )
-                                        }))
-                                        .into_any_element()
-                                },
-                            )
+                                        .child(crate::render::plain_text(
+                                            text,
+                                            quiet,
+                                            (
+                                                at,
+                                                crate::render::TextCtx {
+                                                    quote: 1,
+                                                    ..Default::default()
+                                                },
+                                            ),
+                                            folds.live && live,
+                                        )),
+                                )
+                                .into_any_element()
                         },
-                        cx,
-                    )
-                }
-            })
-            .collect()
+                    ),
+                    None => folds.columns.flow(
+                        |columns| columns.prose,
+                        |_, live| {
+                            div()
+                                .pb(px(gap))
+                                .line_height(pitch)
+                                .map(|block| match &body.blocks[at] {
+                                    BodyBlock::Markdown { doc, agent } => block.child(
+                                        crate::compose_ui::render_draft_doc(doc, *agent, theme),
+                                    ),
+                                    BodyBlock::Text(text) => {
+                                        block.child(crate::render::plain_text(
+                                            text,
+                                            palette,
+                                            (at, crate::render::TextCtx::default()),
+                                            folds.live && live,
+                                        ))
+                                    }
+                                    BodyBlock::Quiet(text) => block
+                                        .text_color(rgb(theme.dimmed))
+                                        .child(crate::render::plain_text(
+                                            text,
+                                            quiet,
+                                            (at, crate::render::TextCtx::default()),
+                                            folds.live && live,
+                                        )),
+                                    _ => block,
+                                })
+                                .into_any_element()
+                        },
+                    ),
+                    Some(kind) => {
+                        let rtl = texts
+                            .iter()
+                            .find(|text| text.chars().any(char::is_alphabetic))
+                            .is_some_and(|text| crate::render::is_right_to_left(text));
+                        fold_section(
+                            theme,
+                            FoldLabel::History {
+                                kind,
+                                show_key: Some(run) == first_hidden,
+                                rtl,
+                            },
+                            folds,
+                            (folds.columns.card, folds.columns.pane_right),
+                            reveal,
+                            || {
+                                folds.columns.flow(
+                                    |columns| columns.prose,
+                                    |_, live| {
+                                        history_rule(div(), rtl, crate::theme::strong_border(theme))
+                                            .text_color(rgb(theme.dimmed))
+                                            .line_height(pitch)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(gap))
+                                            .children(texts.iter().enumerate().map(
+                                                |(index, text)| {
+                                                    let quoted = matches!(
+                                                        body.blocks[at + index],
+                                                        BodyBlock::Quote(_)
+                                                    );
+                                                    let select = crate::render::TextCtx {
+                                                        quote: u8::from(quoted),
+                                                        ..Default::default()
+                                                    };
+                                                    crate::render::plain_text(
+                                                        text,
+                                                        quiet,
+                                                        (at + index, select),
+                                                        folds.live && folds.open && live,
+                                                    )
+                                                },
+                                            ))
+                                            .into_any_element()
+                                    },
+                                )
+                            },
+                            cx,
+                        )
+                    }
+                };
+                (in_forward, element)
+            });
+        let tail = match body.blocks.last() {
+            Some(BodyBlock::Quote(_) | BodyBlock::Signature(_) | BodyBlock::Forward { .. }) => {
+                FOLD_GAP_PX
+            }
+            Some(BodyBlock::Quoted(_)) => 16.,
+            _ => gap,
+        };
+        forwarded_parts(theme, (outer.columns, tail), forward, sections)
     };
     div().children(blocks).into_any_element()
 }
@@ -16169,18 +16235,53 @@ fn html_sections(
     let top_level_markers = markers
         .with_reader_decimal_lists(body.web.has_reader_decimal_lists())
         .with_top_level_lists(&folded.document.blocks);
-    let columns = folds.columns;
+    // A forward is painted natively only when the whole body is.
+    // The rule goes on the side the forwarded text reads from: its body,
+    // not the header's Latin field names.
+    let forward = folded
+        .sections
+        .iter()
+        .any(|section| section.forwarded)
+        .then(|| {
+            folded
+                .sections
+                .iter()
+                .position(|section| section.forwarded && section.forwarded_from.is_none())
+                .and_then(|at| body.rtl.get(at).copied())
+                .unwrap_or(false)
+        })
+        .filter(|_| !only_folds);
+    // The forward's rule ends with its last line, not its bottom padding.
+    let tail = folded.sections.last().map_or(0., |section| {
+        if section.fold.is_some() || section.forwarded_from.is_some() {
+            FOLD_GAP_PX
+        } else if section.quoted {
+            16.
+        } else {
+            8.
+        }
+    });
+    let outer = folds;
     let first_fold = folded
         .sections
         .iter()
         .position(|section| section.fold.is_some())
         .filter(|_| folds.name_key);
-    folded
+    let sections = folded
         .sections
         .iter()
         .enumerate()
         .filter(|(_, section)| !only_folds || section.fold.is_some())
         .map(|(at, section)| {
+            let in_forward = forward.is_some() && section.forwarded;
+            let folds = match forward {
+                Some(rtl) if in_forward => FoldView {
+                    columns: outer.columns.indented(HISTORY_INDENT_PX, rtl),
+                    ..outer
+                },
+                _ => outer,
+            };
+            let columns = folds.columns;
             let rtl = body.rtl.get(at).copied().unwrap_or(false);
             let blocks = folded.blocks(section);
             let probes = probes.map(|probes| probes.section(section.blocks.start));
@@ -16188,7 +16289,7 @@ fn html_sections(
                 .blocks(folds.fill)
                 .with_remote_images(remote_images)
                 .with_links(folds.live && (section.fold.is_none() || folds.open));
-            match section.fold {
+            let element = match section.fold {
                 // A quote the sender answers under it: open, under the
                 // history rule, in the dimmed colour.
                 // A quote the sender answers sits a step apart from the
@@ -16212,7 +16313,10 @@ fn html_sections(
                     (columns.prose, columns.pane_right),
                     reveal,
                     || {
+                        // A paragraph's gap between the opened header and
+                        // the forwarded body.
                         div()
+                            .pb(px(8.))
                             .text_color(rgb(theme.dimmed))
                             .child(crate::render::blocks_column_with_headings(
                                 blocks,
@@ -16276,10 +16380,59 @@ fn html_sections(
                         cx,
                     )
                 }
-            }
-        })
-        .collect()
+            };
+            (in_forward, element)
+        });
+    forwarded_parts(theme, (outer.columns, tail), forward, sections)
 }
+
+/// Gather the forwarded part of a body under one rule: a forward written
+/// into a message must not read as the sender's own words. The forward
+/// stays open and in the body colour; the rule and its indent set it apart.
+fn forwarded_parts(
+    theme: &Theme,
+    (columns, tail): (ReaderColumns, f32),
+    rtl: Option<bool>,
+    sections: impl Iterator<Item = (bool, gpui::AnyElement)>,
+) -> Vec<gpui::AnyElement> {
+    let mut own = Vec::new();
+    let mut forward = Vec::new();
+    for (forwarded, element) in sections {
+        if forwarded {
+            forward.push(element);
+        } else {
+            own.push(element);
+        }
+    }
+    if let Some(rtl) = rtl.filter(|_| !forward.is_empty()) {
+        let prose = columns.prose;
+        let edge = if rtl {
+            prose.inset + prose.width - FORWARD_RULE_PX
+        } else {
+            prose.inset
+        };
+        own.push(
+            div()
+                .relative()
+                .mt(px(8.))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(edge))
+                        .top_0()
+                        .bottom(px(tail))
+                        .w(px(FORWARD_RULE_PX))
+                        .bg(rgb(crate::theme::strong_border(theme))),
+                )
+                .children(forward)
+                .into_any_element(),
+        );
+    }
+    own
+}
+
+/// The rule beside a forwarded message, as wide as a history rule.
+const FORWARD_RULE_PX: f32 = 2.0;
 
 #[cfg(test)]
 pub(crate) fn gmail_reply_geometry(
