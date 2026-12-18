@@ -1,4 +1,5 @@
-//! Account passwords stored by the desktop Secret Service.
+//! Account passwords and the remote embedding API key, stored by the desktop
+//! Secret Service.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum KeyringError {
@@ -66,13 +67,7 @@ mod desktop {
                 }
                 with_deadline(
                     REQUEST_TIMEOUT,
-                    collection.create_item(
-                        "Fell mail password",
-                        &attributes(key),
-                        password,
-                        true,
-                        None,
-                    ),
+                    collection.create_item(label(key), &attributes(key), password, true, None),
                 )
                 .await?;
                 Ok(())
@@ -141,6 +136,14 @@ mod desktop {
             async { request.await.map_err(KeyringError::from) },
         )
         .await
+    }
+
+    fn label(key: &str) -> &'static str {
+        if key.starts_with(crate::embedding_key::KEYRING_PREFIX) {
+            "Fell embedding API key"
+        } else {
+            "Fell mail password"
+        }
     }
 
     fn attributes(key: &str) -> std::collections::HashMap<&str, &str> {

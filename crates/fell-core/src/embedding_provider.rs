@@ -113,6 +113,27 @@ impl EmbeddingConfig {
         }
     }
 
+    /// Drop the remote endpoint and delete its keyring entry. Remote mode
+    /// becomes Off. If the keyring cannot delete the entry, the configuration
+    /// is left as it was so the caller can retry after unlocking.
+    pub fn clear_remote(
+        &mut self,
+        store: &dyn crate::credentials::PasswordStore,
+    ) -> Result<(), crate::ApiKeyError> {
+        if let Some(key) = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.api_key.as_ref())
+        {
+            key.remove(store)?;
+        }
+        self.remote = None;
+        if self.mode == EmbeddingMode::Remote {
+            self.mode = EmbeddingMode::Off;
+        }
+        Ok(())
+    }
+
     /// Load only the selected provider. The application supplies the
     /// remote loader after checking consent for this configuration.
     pub fn load_provider(
@@ -137,6 +158,9 @@ pub struct RemoteConfig {
     pub base_url: String,
     pub model: String,
     pub dimensions: Option<u32>,
+    /// Where the bearer key is kept, if the endpoint needs one. The key
+    /// itself is never part of the configuration.
+    pub api_key: Option<crate::ApiKeyRef>,
     pub timeout: Duration,
     pub max_batch: usize,
     pub max_input_tokens: usize,
@@ -148,6 +172,7 @@ impl RemoteConfig {
             base_url,
             model,
             dimensions: None,
+            api_key: None,
             timeout: Duration::from_secs(15),
             max_batch: 32,
             max_input_tokens: 512,
@@ -159,6 +184,7 @@ impl fmt::Debug for RemoteConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteConfig")
             .field("dimensions", &self.dimensions)
+            .field("api_key", &self.api_key)
             .field("timeout", &self.timeout)
             .field("max_batch", &self.max_batch)
             .field("max_input_tokens", &self.max_input_tokens)
