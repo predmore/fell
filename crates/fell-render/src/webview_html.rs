@@ -463,12 +463,14 @@ impl WebMail {
                 write!(body_css, " color: #{:06x};", text.foreground).unwrap();
                 let paragraph_gap = reader_paragraph_gap(text.size);
                 let list_gap = reader_list_gap(text.size);
+                let heading_gap = text.size * READER_HEADING_GAP_BELOW;
                 write!(
                     link_css,
                     "a:any-link {{ color: #{:06x}; }}
                      hr {{ border: 0; border-top: 1px solid #{:06x}; }}
                      :where(p, ul, ol) {{ margin-block: 0 {paragraph_gap}px; }}
-                     :where(:is(p, ul, ol):last-child) {{ margin-block-end: 0; }}
+                     :where(h1, h2, h3, h4, h5, h6) {{ margin-block: {paragraph_gap}px {heading_gap}px; }}
+                     :where(:is(p, ul, ol, h1, h2, h3, h4, h5, h6):last-child) {{ margin-block-end: 0; }}
                      :where([data-fell-reader-list-intro], [data-fell-reader-prose]:not(body[data-fell-collapsed] [data-fell-folded]) + :is(ul, ol)) {{ margin-block-start: {paragraph_gap}px; }}
                      :where([data-fell-reader-compact-list]) {{ padding-inline-start: {READER_LIST_INDENT}px; }}
                      :where(ul[data-fell-reader-bullet] > li) {{ position: relative; list-style-type: none; }}
@@ -2771,6 +2773,72 @@ mod tests {
                 .page_with_style("light", Some(&style), |_| None)
                 .contains("line-height: 1.25")
         );
+    }
+
+    #[test]
+    fn colorless_headings_take_the_native_gaps() {
+        let style = WebTextStyle {
+            family: None,
+            size: 15.,
+            foreground: 0,
+            link: 0,
+            border: 0,
+            inset: false,
+        };
+        let page =
+            WebMail::prepare("<h2>Harbour</h2>").page_with_style("light", Some(&style), |_| None);
+        assert!(page.contains(":where(h1, h2, h3, h4, h5, h6) { margin-block: 15px 5.25px; }"));
+        assert!(page.contains(":where(:is(p, ul, ol, h1, h2, h3, h4, h5, h6):last-child)"));
+        for size in [15., 20.] {
+            let estimate = |html: &str| {
+                WebMail::prepare(html)
+                    .estimated_height_with_style(
+                        600.,
+                        Some(&WebTextStyle {
+                            size,
+                            ..style.clone()
+                        }),
+                    )
+                    .unwrap()
+            };
+            let gap = reader_paragraph_gap(size);
+            let below = size * READER_HEADING_GAP_BELOW;
+            let prose = "<p>Plans for the weekend.</p>";
+            let flat = "<div style='font-size:1.5em;line-height:1.25'>Harbour walk</div>";
+            // One paragraph gap above a heading and 0.35 em under it, as
+            // the native reader spaces them.
+            let between = estimate(&format!("{prose}<h2>Harbour walk</h2>{prose}"));
+            let stacked = estimate(&format!("{prose}{flat}{prose}"));
+            assert!(
+                (between - stacked - below).abs() < 0.01,
+                "{size}px: {between} vs {stacked}"
+            );
+            // A last heading keeps nothing under it.
+            assert!(
+                (estimate(&format!("{prose}<h2>Harbour walk</h2>"))
+                    - estimate(&format!("{prose}{flat}")))
+                .abs()
+                    < 0.01
+            );
+            // Above it, the gap collapses with the paragraph's own.
+            assert!(
+                (estimate("<div>Plans</div><h2>Harbour walk</h2>")
+                    - estimate(&format!("<div>Plans</div>{flat}"))
+                    - gap)
+                    .abs()
+                    < 0.01
+            );
+        }
+        // The sender's own heading margins still win.
+        let authored =
+            "<style>h2 { margin: 0 }</style><p>Plans.</p><h2>Harbour walk</h2><p>Plans.</p>";
+        let flat = "<p>Plans.</p><div style='font-size:1.5em;line-height:1.25'>Harbour walk</div><p>Plans.</p>";
+        let estimate = |html: &str| {
+            WebMail::prepare(html)
+                .estimated_height_with_style(600., Some(&style))
+                .unwrap()
+        };
+        assert!((estimate(authored) - estimate(flat)).abs() < 0.01);
     }
 
     #[test]

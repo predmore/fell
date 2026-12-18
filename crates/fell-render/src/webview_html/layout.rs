@@ -1806,6 +1806,7 @@ enum ReaderMargin {
     Fixed(f32),
     ParagraphGap,
     ListGap,
+    HeadingGapBelow,
 }
 
 impl ReaderMargin {
@@ -1814,6 +1815,7 @@ impl ReaderMargin {
             Self::Fixed(margin) => margin,
             Self::ParagraphGap => super::reader_paragraph_gap(size),
             Self::ListGap => super::reader_list_gap(size),
+            Self::HeadingGapBelow => size * super::READER_HEADING_GAP_BELOW,
         }
     }
 }
@@ -2381,6 +2383,7 @@ impl Layout {
             .map(|value| value != "hidden");
         let list = matches!(name, "ul" | "ol");
         let paragraph = name == "p" || list;
+        let heading = matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
         let in_list_item = node
             .parent()
             .and_then(|parent| parent.value().as_element())
@@ -2407,28 +2410,47 @@ impl Layout {
             Some(ReaderMargin::ParagraphGap)
         } else if paragraph {
             Some(ReaderMargin::Fixed(0.))
+        } else if heading {
+            // A paragraph gap above, as before a paragraph.
+            Some(ReaderMargin::ParagraphGap)
         } else {
             None
         };
-        let reader_margin_bottom = (paragraph && margin[2].is_none()).then(|| {
-            if nested_list && element.attr("data-fell-reader-list-continuation").is_some() {
-                ReaderMargin::ListGap
-            } else if !nested_list
-                && node
-                    .next_siblings()
-                    .filter_map(|sibling| sibling.value().as_element())
-                    .find(|sibling| {
-                        !styles.collapse_history || sibling.attr("data-fell-folded").is_none()
-                    })
-                    .is_some_and(|next| {
-                        !(in_list_item && name == "p" && matches!(next.name(), "ul" | "ol"))
-                    })
-            {
-                ReaderMargin::ParagraphGap
+        let has_next = || {
+            node.next_siblings()
+                .filter_map(|sibling| sibling.value().as_element())
+                .any(|sibling| {
+                    !styles.collapse_history || sibling.attr("data-fell-folded").is_none()
+                })
+        };
+        let reader_margin_bottom = if heading && margin[2].is_none() {
+            // Closer to the text it introduces. A last child keeps none.
+            Some(if has_next() {
+                ReaderMargin::HeadingGapBelow
             } else {
                 ReaderMargin::Fixed(0.)
-            }
-        });
+            })
+        } else {
+            (paragraph && margin[2].is_none()).then(|| {
+                if nested_list && element.attr("data-fell-reader-list-continuation").is_some() {
+                    ReaderMargin::ListGap
+                } else if !nested_list
+                    && node
+                        .next_siblings()
+                        .filter_map(|sibling| sibling.value().as_element())
+                        .find(|sibling| {
+                            !styles.collapse_history || sibling.attr("data-fell-folded").is_none()
+                        })
+                        .is_some_and(|next| {
+                            !(in_list_item && name == "p" && matches!(next.name(), "ul" | "ol"))
+                        })
+                {
+                    ReaderMargin::ParagraphGap
+                } else {
+                    ReaderMargin::Fixed(0.)
+                }
+            })
+        };
         let border = border_edges(&style, font);
         let cell = matches!(name, "td" | "th");
         let default_body_padding = name == "body" && styles.native_body_inset;

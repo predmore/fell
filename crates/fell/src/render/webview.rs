@@ -3396,6 +3396,45 @@ mod tests {
                     "{tag} {label}: {grew}, pitch {pitch}"
                 );
             }
+            // The heading takes the native reader's gaps (`gap_between`): a
+            // paragraph gap above, which collapses with a paragraph's own,
+            // and 0.35 em under it, none when it ends the mail. The
+            // estimate reserves the same, and a sender's margin wins.
+            let gap = fell_render::reader_paragraph_gap(style.size);
+            let below = style.size * fell_render::READER_HEADING_GAP_BELOW;
+            let heights = |source: &str| {
+                let mail = fell_render::WebMail::prepare(source);
+                let shot =
+                    colorless_snapshot(mail.page_with_style("light", Some(&style), |_| None), 360);
+                let estimate = mail
+                    .estimated_height_with_style(360., Some(&style))
+                    .unwrap();
+                (shot.display_height(360.), estimate)
+            };
+            let heading = format!("<{tag}>Harbour walk</{tag}>");
+            for (source, extra) in [
+                (
+                    format!("<p>Plans.</p>{heading}<p>Meet at the pier.</p>"),
+                    below,
+                ),
+                (
+                    format!("<div>Plans.</div>{heading}<p>Meet at the pier.</p>"),
+                    gap + below,
+                ),
+                (format!("<p>Plans.</p>{heading}"), 0.),
+            ] {
+                let spaced = heights(&source);
+                let flush = heights(&format!("<style>{tag} {{ margin: 0 }}</style>{source}"));
+                for (label, grew) in [
+                    ("snapshot", spaced.0 - flush.0),
+                    ("estimate", spaced.1 - flush.1),
+                ] {
+                    assert!(
+                        (grew - extra).abs() <= 1.,
+                        "{tag} {label} {source}: {grew}, expected {extra}"
+                    );
+                }
+            }
         }
     }
 
