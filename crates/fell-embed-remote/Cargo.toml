@@ -18,6 +18,14 @@ serde_json.workspace = true
 sha2 = { version = "0.10.9", default-features = false }
 thiserror.workspace = true
 url = "2.5"
+# HTTPS with the system trust store through rustls and ring, as elsewhere in
+# Fell. No webpki-roots (its CDLA license is not on the allow list).
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider"] }
+
+[dev-dependencies]
+fell-embed-remote = { path = ".", features = ["test-support"] }
 
 [lints.rust]
 unsafe_code = "forbid"
