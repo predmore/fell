@@ -111,6 +111,8 @@ pub(super) struct View {
     identity_candidates: Option<Result<Vec<IdentityCandidate>, String>>,
     importing_identities: bool,
     setup: Option<gpui::AnyWindowHandle>,
+    /// A setup window is opening; GPUI 0.3 opens windows asynchronously.
+    setup_opening: bool,
     model_root: Option<PathBuf>,
     model: ModelStatus,
     model_generation: u64,
@@ -296,6 +298,7 @@ impl View {
             identity_candidates: None,
             importing_identities: false,
             setup: None,
+            setup_opening: false,
             model_root,
             model,
             model_generation: 0,
@@ -1295,6 +1298,9 @@ impl Inbox {
         {
             return;
         }
+        if self.settings_view.setup_opening {
+            return;
+        }
         let (width, height) = super::window_size();
         let options = WindowOptions {
             window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::centered(
@@ -1322,11 +1328,15 @@ impl Inbox {
         let opening = cx.open_window(options, move |window, cx| {
             cx.new(|cx| crate::onboarding::Onboarding::from_inbox(previous.0, target, window, cx))
         });
+        self.settings_view.setup_opening = true;
         cx.spawn(async move |this, cx| {
             let opened = opening.await;
-            let _ = this.update(cx, |inbox, cx| match opened {
-                Ok(handle) => inbox.settings_view.setup = Some(handle.into()),
-                Err(_) => inbox.settings_notice("Could not open account setup", true, cx),
+            let _ = this.update(cx, |inbox, cx| {
+                inbox.settings_view.setup_opening = false;
+                match opened {
+                    Ok(handle) => inbox.settings_view.setup = Some(handle.into()),
+                    Err(_) => inbox.settings_notice("Could not open account setup", true, cx),
+                }
             });
         })
         .detach();
