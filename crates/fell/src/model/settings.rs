@@ -1,3 +1,5 @@
+use fell_api::ai::AiFeature;
+
 use crate::keymap::{self, Action, KeyId, Keymap};
 use crate::settings::{Edit, Preference};
 
@@ -15,10 +17,11 @@ pub enum Section {
     Notifications,
     Search,
     Agents,
+    Ai,
 }
 
 impl Section {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Accounts,
         Self::Appearance,
         Self::Reading,
@@ -26,6 +29,7 @@ impl Section {
         Self::Notifications,
         Self::Search,
         Self::Agents,
+        Self::Ai,
     ];
 
     pub fn label(self) -> &'static str {
@@ -37,6 +41,7 @@ impl Section {
             Self::Notifications => "Notifications",
             Self::Search => "Search",
             Self::Agents => "Agents",
+            Self::Ai => "AI",
         }
     }
 
@@ -49,6 +54,7 @@ impl Section {
             Self::Notifications => "Desktop alerts for new mail",
             Self::Search => "Local semantic search",
             Self::Agents => "Connected agents and mailbox access",
+            Self::Ai => "Summaries, Ask and what they send",
         }
     }
 
@@ -81,6 +87,7 @@ impl Section {
             Self::Notifications => &[Value(Notifications)],
             Self::Search => &[InstallModel, RemoveModel],
             Self::Agents => &[PanelHarness, EditAgentHarnesses, ManageAgents],
+            Self::Ai => &[Ai(AiFeature::Summary), Ai(AiFeature::Ask), AiSearch],
         }
     }
 }
@@ -105,6 +112,9 @@ pub enum Row {
     PanelHarness,
     EditAgentHarnesses,
     ManageAgents,
+    /// One AI feature for the inbox's account.
+    Ai(AiFeature),
+    AiSearch,
 }
 
 impl Row {
@@ -128,6 +138,12 @@ impl Row {
             Self::PanelHarness => "Settings: Panel harness",
             Self::EditAgentHarnesses => "Settings: Edit agent harnesses",
             Self::ManageAgents => "Settings: Open Agents",
+            Self::Ai(AiFeature::Summary) => "Settings: AI conversation summaries",
+            Self::Ai(AiFeature::Ask) => "Settings: AI Ask about a conversation",
+            Self::Ai(AiFeature::Triage) => "Settings: AI triage suggestions",
+            Self::Ai(AiFeature::PlainEnglishSearch) => "Settings: AI plain-English search",
+            Self::Ai(AiFeature::DraftAssist) => "Settings: AI draft and rewrite",
+            Self::AiSearch => "Settings: AI semantic search",
         }
     }
 }
@@ -139,22 +155,48 @@ pub enum Request {
     OpenAccount(usize),
     EditConnection(usize),
     ReconnectAccount,
-    HeldChanges { index: usize, resend: bool },
+    HeldChanges {
+        index: usize,
+        resend: bool,
+    },
     ConfirmAccountRemoval(usize),
-    RemoveAccount { delete: bool },
+    RemoveAccount {
+        delete: bool,
+    },
     ToggleWriteBack,
     EditAccount,
     ReadIdentityCandidates,
     ToggleIdentityCandidate(usize),
     ImportIdentities,
     EditKeymap,
-    CycleHarness { backwards: bool },
+    CycleHarness {
+        backwards: bool,
+    },
     EditAgentHarnesses,
     CheckHarnesses,
     CheckModel,
     Scroll(i32),
-    ScrollToEdge { bottom: bool },
-    ChangeModel { install: bool },
+    ScrollToEdge {
+        bottom: bool,
+    },
+    ChangeModel {
+        install: bool,
+    },
+    /// Read the AI feature settings for the inbox's account.
+    CheckAi,
+    /// Turn a feature off, or open its confirmation to turn it on.
+    ToggleAi(AiFeature),
+    /// Open the confirmation with the next or previous harness.
+    AiHarness {
+        feature: AiFeature,
+        backwards: bool,
+    },
+    /// Step the harness on the open confirmation.
+    CycleAiHarness {
+        backwards: bool,
+    },
+    /// Turn the confirmed feature on with the chosen harness.
+    ConfirmAi,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -170,6 +212,10 @@ pub enum Page {
     },
     ConfirmModel {
         install: bool,
+    },
+    /// Turning an AI feature on always goes through this page.
+    ConfirmAi {
+        feature: AiFeature,
     },
 }
 
@@ -320,6 +366,7 @@ impl Nav {
             Page::ConfirmAccountRemoval { .. } => {
                 self.page = Page::Section(Section::Accounts);
             }
+            Page::ConfirmAi { feature } => self.select_row(Row::Ai(feature)),
             Page::ConfirmModel { install } => {
                 self.page = Page::Section(Section::Search);
                 self.selected = 0;
@@ -339,6 +386,7 @@ impl Nav {
         match section {
             Section::Search => Some(Request::CheckModel),
             Section::Agents => Some(Request::CheckHarnesses),
+            Section::Ai => Some(Request::CheckAi),
             _ => None,
         }
     }
@@ -361,7 +409,10 @@ impl Nav {
             Page::Index => Section::ALL.len(),
             Page::Section(section) => self.rows(section).count(),
             Page::IdentityImport => self.identity_candidates + 1,
-            Page::Bindings | Page::ConfirmModel { .. } | Page::ConfirmAccountRemoval { .. } => {
+            Page::Bindings
+            | Page::ConfirmModel { .. }
+            | Page::ConfirmAccountRemoval { .. }
+            | Page::ConfirmAi { .. } => {
                 return;
             }
         };
@@ -496,7 +547,7 @@ mod tests {
     fn the_agent_rows_open_and_cycle_like_other_settings() {
         let mut session = Session::new("", "", SyncKind::LocalOffline, Keymap::default());
         session.perform(Action::Settings, 10);
-        session.settings_nav.selected = Section::ALL.len() - 1;
+        session.settings_nav.selected = Section::ALL.len() - 2;
         assert_eq!(
             session.on_key(KeyId::Enter, 10).settings,
             Some(Request::CheckHarnesses)

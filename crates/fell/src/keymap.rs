@@ -479,6 +479,8 @@ pub const ACTION_SECTIONS: &[(&str, &[Action])] = &[
             Action::Setting(SettingsRow::RemoveModel),
             Action::Setting(SettingsRow::PanelHarness),
             Action::Setting(SettingsRow::EditAgentHarnesses),
+            Action::Setting(SettingsRow::Ai(fell_api::ai::AiFeature::Summary)),
+            Action::Setting(SettingsRow::Ai(fell_api::ai::AiFeature::Ask)),
             Action::OpenDiagnosticLog,
             Action::DismissWriteBackNotices,
             Action::OpenCrashReport,

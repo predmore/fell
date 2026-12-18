@@ -17,6 +17,8 @@ use gpui::{
     px, rgb,
 };
 
+mod ai;
+
 use super::{FontOpt, Inbox};
 use crate::agent_config::{self, Choice, Config, Problem};
 use crate::keymap::KeyId;
@@ -117,6 +119,7 @@ pub(super) struct View {
     model: ModelStatus,
     model_generation: u64,
     model_notice: Option<(String, bool)>,
+    ai: ai::AiState,
 }
 
 #[derive(Clone, Copy)]
@@ -303,6 +306,7 @@ impl View {
             model,
             model_generation: 0,
             model_notice: None,
+            ai: ai::AiState::default(),
         }
     }
 
@@ -1279,6 +1283,11 @@ impl Inbox {
                 );
             }
             Request::ChangeModel { install } => self.change_model(install, cx),
+            Request::CheckAi
+            | Request::ToggleAi(_)
+            | Request::AiHarness { .. }
+            | Request::CycleAiHarness { .. }
+            | Request::ConfirmAi => self.ai_request(request, cx),
         }
     }
 
@@ -1835,6 +1844,7 @@ const MAX_BINDING_ROWS: f32 = 9.;
 const IDENTITY_ROW_HEIGHT: f32 = 48.;
 const INDEX_FOOTER_HEIGHT: f32 = 21.;
 const SEARCH_SUMMARY_HEIGHT: f32 = 70.;
+const AI_CONFIRM_HEIGHT: f32 = 284.;
 const VALUE_TEXT_SIZE: f32 = 13.;
 const VALUE_ROW_PADDING: f32 = 10.;
 const NOTE_LINE_HEIGHT: f32 = 15.;
@@ -1894,7 +1904,7 @@ pub(super) fn card_height(nav: &nav::Nav, room: f32, narrow: bool, font_size: f3
                     Section::Accounts if nav.availability.identity_count > 0 => {
                         28. + nav.availability.identity_count as f32 * IDENTITY_ROW_HEIGHT
                     }
-                    Section::Search => SEARCH_SUMMARY_HEIGHT,
+                    Section::Search | Section::Ai => SEARCH_SUMMARY_HEIGHT,
                     _ => 0.,
                 }
         }
@@ -1902,6 +1912,8 @@ pub(super) fn card_height(nav: &nav::Nav, room: f32, narrow: bool, font_size: f3
         Page::ConfirmAccountRemoval { .. } => 98.,
         Page::ConfirmModel { install: true } if narrow => 445.,
         Page::ConfirmModel { .. } => 370.,
+        Page::ConfirmAi { .. } if narrow => AI_CONFIRM_HEIGHT + 40.,
+        Page::ConfirmAi { .. } => AI_CONFIRM_HEIGHT,
         Page::IdentityImport => 54. + (nav.identity_candidates + 1) as f32 * IDENTITY_ROW_HEIGHT,
         Page::Bindings => unreachable!(),
     };
@@ -1942,6 +1954,7 @@ pub(super) fn card(
         Page::Bindings => Some("Keymap"),
         Page::IdentityImport | Page::ConfirmAccountRemoval { .. } => Some("Accounts"),
         Page::ConfirmModel { .. } => Some("Search"),
+        Page::ConfirmAi { .. } => Some("AI"),
     };
     let account_name = view
         .removal
@@ -1968,6 +1981,7 @@ pub(super) fn card(
         Page::ConfirmAccountRemoval { delete: true, .. } => "Delete local mail?".into(),
         Page::ConfirmModel { install: true } => "Install local search model".into(),
         Page::ConfirmModel { install: false } => "Remove local search model".into(),
+        Page::ConfirmAi { feature } => ai::confirm_title(feature).into(),
     };
     let header = div()
         .h(px(HEADER_HEIGHT))
@@ -2275,6 +2289,26 @@ pub(super) fn card(
                             opacity,
                             cx,
                         ));
+                } else if let Row::Ai(feature) = setting {
+                    let (description, value) =
+                        ai::row_text(&view.ai, view.harnesses.as_ref(), feature);
+                    control = control
+                        .child(row_label(
+                            theme,
+                            ai::label(feature),
+                            Some(description),
+                            selected,
+                        ))
+                        .child(trailing(theme, value, selected));
+                } else if setting == Row::AiSearch {
+                    control = control
+                        .child(row_label(
+                            theme,
+                            "Semantic search",
+                            Some(ai::SEARCH),
+                            selected,
+                        ))
+                        .child(trailing(theme, "›", selected));
                 } else if setting == Row::PanelHarness {
                     let (label, detail) = view
                         .harnesses
@@ -2408,7 +2442,9 @@ pub(super) fn card(
                         | Row::EditConnection
                         | Row::ReconnectAccount
                         | Row::ResendChanges
-                        | Row::DiscardChanges => unreachable!(),
+                        | Row::DiscardChanges
+                        | Row::Ai(_)
+                        | Row::AiSearch => unreachable!(),
                     };
                     let suffix = if info {
                         div()
@@ -2458,6 +2494,13 @@ pub(super) fn card(
                         session.settings_nav.rows(section).next().is_some(),
                     ))
                 }
+                Section::Ai => Some(detail(
+                    theme,
+                    format!("For {}", session.account_email),
+                    ai::INTRO,
+                    false,
+                    true,
+                )),
                 _ => None,
             };
         }
@@ -2689,6 +2732,68 @@ pub(super) fn card(
                             live,
                             cx,
                         ))
+                    }),
+            );
+        }
+        Page::ConfirmAi { feature } => {
+            let options = ai::options(view.harnesses.as_ref());
+            let chosen = view.ai.chosen(&options);
+            let line = |text: String, dim: bool| {
+                div()
+                    .px(px(10.))
+                    .py(px(3.))
+                    .text_size(px(if dim { 12. } else { 13. }))
+                    .line_height(px(if dim { 17. } else { 19. }))
+                    .when(dim, |line| line.text_color(rgb(theme.dimmed)))
+                    .child(text)
+            };
+            body = match chosen {
+                Some(option) => body
+                    .child(
+                        row(theme, 0, true, false, SECTION_ROW_HEIGHT, cx)
+                            .py(px(VALUE_ROW_PADDING))
+                            .child(row_label(
+                                theme,
+                                "Harness",
+                                Some(if option.id.is_none() {
+                                    "Your panel harness."
+                                } else {
+                                    "Used for this feature only."
+                                }),
+                                true,
+                            ))
+                            .child(value_picker(
+                                theme,
+                                (0, true, live),
+                                px(170.),
+                                div().flex_1().min_w_0().text_center().child(harness_value(
+                                    theme,
+                                    &option.name,
+                                    None,
+                                    true,
+                                )),
+                                1.,
+                                cx,
+                            )),
+                    )
+                    .child(line(ai::statement(feature, option), false).pt(px(space::MD)))
+                    .children(view.ai.read_note(option).map(|note| line(note, false)))
+                    .child(line(ai::NEVER_SENT.into(), true))
+                    .child(line(ai::KEPT_LOCALLY.into(), true)),
+                None => body.child(line(ai::NO_HARNESS.into(), false)),
+            };
+            footer = Some(
+                div()
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .gap(px(space::SM))
+                    .p(px(space::MD))
+                    .border_t_1()
+                    .border_color(rgb(theme.border))
+                    .child(confirm_button(theme, "Cancel", false, live, cx))
+                    .when(chosen.is_some(), |footer| {
+                        footer.child(confirm_button(theme, "Turn on  ·  y", true, live, cx))
                     }),
             );
         }
