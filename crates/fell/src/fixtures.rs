@@ -919,7 +919,7 @@ fn realistic_messages(account: &Account, stamp: i64) -> Vec<Message> {
             email: "ada@harbor.test",
             subject: "Re: Lunch for the reading room",
             body: READING_ROOM_LUNCH,
-            ago: 20 * 60 * 60,
+            ago: 10 * 86_400,
             unread: false,
             folders: &["INBOX"],
             labels: &[],

@@ -15906,13 +15906,19 @@ fn plain_message_body(
         let forward = body.forward.map(|at| {
             body.blocks[at..]
                 .iter()
-                .find_map(|block| match block {
-                    BodyBlock::Text(text) | BodyBlock::Quoted(text) | BodyBlock::Quiet(text)
-                        if text.chars().any(char::is_alphabetic) =>
-                    {
-                        Some(crate::render::is_right_to_left(text))
-                    }
-                    _ => None,
+                .find_map(|block| {
+                    let text = match block {
+                        BodyBlock::Text(text)
+                        | BodyBlock::Quoted(text)
+                        | BodyBlock::Quiet(text)
+                        | BodyBlock::Quote(text)
+                        | BodyBlock::Signature(text) => text.to_string(),
+                        BodyBlock::List(blocks) => fell_render::StyledDocument::blocks_text(blocks),
+                        BodyBlock::Forward { .. } | BodyBlock::Markdown { .. } => return None,
+                    };
+                    text.chars()
+                        .any(char::is_alphabetic)
+                        .then(|| crate::render::is_right_to_left(&text))
                 })
                 .unwrap_or(false)
         });
