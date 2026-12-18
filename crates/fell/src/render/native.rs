@@ -1007,7 +1007,7 @@ fn blocked_line(block: &Block, allow_remote: bool, gallery: &ImageGallery) -> bo
 fn gap_between(above: &Block, block: &Block, body_size: f32, gap: f32) -> f32 {
     match (above, block) {
         (_, Block::Heading { .. }) => body_size,
-        (Block::Heading { .. }, _) => body_size * 0.35,
+        (Block::Heading { .. }, _) => body_size * fell_render::READER_HEADING_GAP_BELOW,
         _ => gap,
     }
 }

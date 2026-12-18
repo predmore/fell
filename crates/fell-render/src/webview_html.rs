@@ -35,6 +35,10 @@ impl ReaderText {
     }
 }
 
+/// Space under a heading, as a fraction of the body size. The space above
+/// one is the paragraph gap.
+pub const READER_HEADING_GAP_BELOW: f32 = 0.35;
+
 /// Space between items in a native or colorless web list.
 pub fn reader_list_gap(size: f32) -> f32 {
     size * 0.25

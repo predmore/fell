@@ -8769,7 +8769,10 @@ fn warm_card(index: usize, message: &ConvMessage) -> ConvFrame {
         let mut bytes = 0;
         let mut lines = 0;
         body.blocks.iter().all(|block| {
-            let (BodyBlock::Text(text) | BodyBlock::Quiet(text) | BodyBlock::Quoted(text)) = block
+            let (BodyBlock::Text(text)
+            | BodyBlock::Heading(text)
+            | BodyBlock::Quiet(text)
+            | BodyBlock::Quoted(text)) = block
             else {
                 return false;
             };
@@ -13106,6 +13109,7 @@ impl ReaderBodies {
                         || self.fallback_since.contains_key(&message.id))
                     && message.body.blocks.iter().any(|block| match block {
                         BodyBlock::Text(text)
+                        | BodyBlock::Heading(text)
                         | BodyBlock::Quote(text)
                         | BodyBlock::Quoted(text)
                         | BodyBlock::Quiet(text)
@@ -16007,9 +16011,10 @@ fn plain_message_body(
         );
         for (at, block) in body.blocks.iter().enumerate() {
             let (kind, text) = match block {
-                BodyBlock::Text(text) | BodyBlock::Quoted(text) | BodyBlock::Quiet(text) => {
-                    (None, text)
-                }
+                BodyBlock::Text(text)
+                | BodyBlock::Heading(text)
+                | BodyBlock::Quoted(text)
+                | BodyBlock::Quiet(text) => (None, text),
                 BodyBlock::List(_) | BodyBlock::Markdown { .. } | BodyBlock::Forward { .. } => {
                     runs.push((at, None, Vec::new()));
                     continue;
@@ -16037,6 +16042,7 @@ fn plain_message_body(
                 .find_map(|block| {
                     let text = match block {
                         BodyBlock::Text(text)
+                        | BodyBlock::Heading(text)
                         | BodyBlock::Quoted(text)
                         | BodyBlock::Quiet(text)
                         | BodyBlock::Quote(text)
@@ -16141,6 +16147,20 @@ fn plain_message_body(
                                     BodyBlock::Markdown { doc, agent } => block.child(
                                         crate::compose_ui::render_draft_doc(doc, *agent, theme),
                                     ),
+                                    // The native reader's heading rhythm: a
+                                    // paragraph gap above, a short one below.
+                                    BodyBlock::Heading(text) => block
+                                        .pb(px(theme.ui_px * fell_render::READER_HEADING_GAP_BELOW))
+                                        .line_height(px(
+                                            ReaderText::Heading.line_height(theme.ui_px)
+                                        ))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(crate::render::plain_text(
+                                            text,
+                                            palette,
+                                            (at, crate::render::TextCtx::default()),
+                                            folds.live && live,
+                                        )),
                                     BodyBlock::Text(text) => {
                                         block.child(crate::render::plain_text(
                                             text,

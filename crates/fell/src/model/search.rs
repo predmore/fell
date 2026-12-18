@@ -964,9 +964,10 @@ fn folded_match(message: &ConvMessage, preview: &SearchPreview) -> bool {
             };
             for block in &body.blocks {
                 match block {
-                    BodyBlock::Text(text) | BodyBlock::Quoted(text) | BodyBlock::Quiet(text) => {
-                        include(false, text)
-                    }
+                    BodyBlock::Text(text)
+                    | BodyBlock::Heading(text)
+                    | BodyBlock::Quoted(text)
+                    | BodyBlock::Quiet(text) => include(false, text),
                     BodyBlock::Forward { summary, header } => {
                         include(false, summary);
                         include(true, header);
