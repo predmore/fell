@@ -18,6 +18,7 @@ pub mod credentials;
 #[cfg(unix)]
 pub mod diagnostics;
 pub mod embed;
+mod embedding_key;
 mod embedding_provider;
 pub mod file_lock;
 pub mod folders;
@@ -61,6 +62,7 @@ pub use embed::{
     BodyEmbedder, EMBEDDING_DIMS, EMBEDDING_MODEL, EMBEDDING_VERSION, EmbedderId, Embedding,
     LocalHashV1, embed_body,
 };
+pub use embedding_key::{ApiKey, ApiKeyError, ApiKeyRef, EnvVarName, KeyringEntry};
 pub use embedding_provider::{
     EmbedError, EmbeddingConfig, EmbeddingLimits, EmbeddingMode, EmbeddingProvider, Passage,
     ProviderId, ProviderKind, RemoteConfig,
