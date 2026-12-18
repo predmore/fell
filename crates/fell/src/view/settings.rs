@@ -2305,23 +2305,24 @@ pub(super) fn card(
                     let blocked = row_view.state == ai::RowState::Blocked;
                     control = control
                         .py(px(VALUE_ROW_PADDING))
-                        .child(if blocked {
-                            // The reason nothing is sent reads as a warning.
+                        // One line, so a long harness name never moves the rows below;
+                        // the reason nothing is sent reads as a warning.
+                        .child(
                             row_label(theme, ai::label(feature), None::<String>, selected).child(
                                 div()
                                     .text_size(px(12.))
                                     .line_height(px(15.))
-                                    .text_color(rgb(theme.error))
+                                    .truncate()
+                                    .text_color(rgb(if blocked {
+                                        theme.error
+                                    } else if selected {
+                                        theme.on_selection_dim
+                                    } else {
+                                        theme.dimmed
+                                    }))
                                     .child(row_view.description.clone()),
-                            )
-                        } else {
-                            row_label(
-                                theme,
-                                ai::label(feature),
-                                Some(row_view.description.clone()),
-                                selected,
-                            )
-                        })
+                            ),
+                        )
                         .child(
                             value_picker(
                                 theme,
@@ -2806,7 +2807,7 @@ pub(super) fn card(
                                         state: ai::RowState::On,
                                         description: String::new(),
                                         value: option.name.clone(),
-                                        detail: Some(ai::option_detail(option)),
+                                        detail: Some(ai::option_detail(option).into()),
                                     },
                                     true,
                                 )),
@@ -2819,7 +2820,7 @@ pub(super) fn card(
                         option.locality == fell_api::ai::Locality::Remote,
                         |line| {
                             line.font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme.error))
+                                .text_color(rgb(theme.star))
                         },
                     ))
                     .children(view.ai.read_note(option).map(|note| line(note, false)))
@@ -3300,7 +3301,8 @@ fn ai_value(theme: &theme::Theme, view: &ai::RowView, selected: bool) -> gpui::D
                 .truncate()
                 .child(view.value.clone()),
         )
-        .children(view.detail.map(|detail| {
+        .children(view.detail.clone().map(|detail| {
+            let remote = detail.contains("remote");
             div()
                 .h(px(NOTE_LINE_HEIGHT))
                 .line_height(px(NOTE_LINE_HEIGHT))
@@ -3308,9 +3310,10 @@ fn ai_value(theme: &theme::Theme, view: &ai::RowView, selected: bool) -> gpui::D
                 // Leaving the computer gets a quiet warm tint; local stays plain.
                 .text_color(rgb(match view.state {
                     RowState::Blocked => theme.error,
-                    _ if detail.contains("remote") => theme.star,
+                    _ if remote => theme.star,
                     _ => dim,
                 }))
+                .when(remote, |line| line.font_weight(FontWeight::SEMIBOLD))
                 .truncate()
                 .child(detail)
         }))

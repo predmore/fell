@@ -2694,9 +2694,11 @@ impl Session {
                 ..Step::default()
             };
         }
-        let ai_row = matches!(self.settings_nav.row(), Some(Row::Ai(_)));
         if key == KeyId::Char(settings::OPEN_AGENTS_KEY)
-            && (ai_row || matches!(self.settings_nav.page, Page::ConfirmAi { .. }))
+            && matches!(
+                self.settings_nav.page,
+                Page::Section(Section::Ai) | Page::ConfirmAi { .. }
+            )
         {
             return self.run(Action::Agents, page_rows);
         }

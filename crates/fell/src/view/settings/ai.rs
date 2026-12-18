@@ -131,8 +131,7 @@ pub(super) fn destination(locality: Locality) -> &'static str {
 }
 
 pub(super) const INTRO: &str = "Each feature stays off until you turn it on here.";
-pub(super) const INTRO_NO_HARNESS: &str =
-    "No harness is installed, so nothing can be turned on yet. Press a for Agents.";
+pub(super) const INTRO_NO_HARNESS: &str = "No harness is installed yet. Press a for Agents.";
 pub(super) const SEARCH: &str = "Uses the local model, so mail never leaves this computer.";
 pub(super) const NEVER_SENT: &str = "Never sent: attachment files, passwords or other credentials.";
 pub(super) const KEPT_LOCALLY: &str = "Fell keeps the results in this mailbox on this computer.";
@@ -157,7 +156,7 @@ pub(super) struct RowView {
     /// The harness name, or Off.
     pub value: String,
     /// Remote, Local, or what blocks it.
-    pub detail: Option<&'static str>,
+    pub detail: Option<String>,
 }
 
 /// The row's description and value for the current settings.
@@ -166,11 +165,11 @@ pub(super) fn row_view(
     harnesses: Option<&HarnessSettings>,
     feature: AiFeature,
 ) -> RowView {
-    let view = |state, description: String, value: &str, detail| RowView {
+    let view = |state, description: String, value: &str, detail: Option<&str>| RowView {
         state,
         description,
         value: value.to_owned(),
-        detail,
+        detail: detail.map(str::to_owned),
     };
     if state.account.is_none() {
         return view(RowState::Loading, blurb(feature).into(), "…", None);
@@ -184,9 +183,18 @@ pub(super) fn row_view(
                 .iter()
                 .find(|option| option.id == settings.harness_override)
                 .or(options.first())?;
-            Some(off_detail(chosen.locality))
+            Some(format!(
+                "{} · {}",
+                chosen.name,
+                locality_word(chosen.locality)
+            ))
         });
-        return view(RowState::Off, blurb(feature).into(), "Off", detail);
+        return RowView {
+            state: RowState::Off,
+            description: blurb(feature).into(),
+            value: "Off".into(),
+            detail,
+        };
     }
     let Some(HarnessSettings {
         config: Ok(config),
@@ -234,18 +242,18 @@ pub(super) fn row_view(
     }
     // One line, so turning a feature on never moves the rows below.
     let description = match locality {
-        Locality::Remote => "Conversation text leaves this computer.",
-        Locality::Local => "Conversation text stays on this computer.",
+        Locality::Remote => format!("Sends to {name} · leaves this computer"),
+        Locality::Local => format!("Sends to {name} · stays on this computer"),
     };
     // A feature that follows the panel says so: changing the panel moves it too.
     let detail = locality_detail(settings.harness_override.is_none(), locality);
-    view(RowState::On, description.to_owned(), name, Some(detail))
+    view(RowState::On, description, name, Some(detail))
 }
 
-fn off_detail(locality: Locality) -> &'static str {
+fn locality_word(locality: Locality) -> &'static str {
     match locality {
-        Locality::Remote => "would be remote",
-        Locality::Local => "would be local",
+        Locality::Remote => "remote",
+        Locality::Local => "local",
     }
 }
 
@@ -267,12 +275,8 @@ impl AiState {
     /// A note for the confirmation when the harness can't read this mailbox yet.
     pub(super) fn read_note(&self, option: &HarnessOption) -> Option<String> {
         let id = option.harness_id.as_str();
-        (!self.readers.contains(id)).then(|| {
-            format!(
-                "{} also gets Read access to this mailbox, as in Settings › Agents.",
-                option.name
-            )
-        })
+        (!self.readers.contains(id))
+            .then(|| format!("{} also gets Read access to this mailbox.", option.name))
     }
 
     pub(super) fn chosen<'a>(&self, options: &'a [HarnessOption]) -> Option<&'a HarnessOption> {
@@ -300,7 +304,16 @@ impl Inbox {
                 let Some(current) = self.ai_settings(feature) else {
                     return;
                 };
-                if current.enabled {
+                let row = row_view(
+                    &self.settings_view.ai,
+                    self.settings_view.harnesses.as_ref(),
+                    feature,
+                );
+                let can_run = !options(self.settings_view.harnesses.as_ref()).is_empty();
+                if current.enabled && row.state == RowState::Blocked && can_run {
+                    // Its confirmation can allow Read, which is what blocks it.
+                    self.open_ai_confirm(feature, current.harness_override, None, cx);
+                } else if current.enabled {
                     self.save_ai(
                         feature,
                         AiFeatureSettings {
@@ -666,9 +679,7 @@ mod tests {
         assert_eq!(
             notes,
             [
-                Some(
-                    "Goose also gets Read access to this mailbox, as in Settings › Agents.".into()
-                ),
+                Some("Goose also gets Read access to this mailbox.".into()),
                 None
             ]
         );
@@ -708,9 +719,9 @@ mod tests {
             row(&mut app),
             RowView {
                 state: RowState::On,
-                description: "Conversation text leaves this computer.".into(),
+                description: "Sends to Codex · leaves this computer".into(),
                 value: "Codex".into(),
-                detail: Some("remote"),
+                detail: Some("remote".into()),
             }
         );
         // A harness without Read access is on but sends nothing, and says so.
@@ -721,7 +732,21 @@ mod tests {
             .unwrap();
         let blocked = row(&mut app);
         assert_eq!(blocked.state, RowState::Blocked);
-        assert_eq!(blocked.detail, Some("remote · needs Read"));
+        assert_eq!(blocked.detail.as_deref(), Some("remote · needs Read"));
+        // Enter on a blocked row reopens its confirmation, which can allow Read.
+        key(&mut app, window, KeyId::Enter);
+        assert_eq!(
+            page(&mut app, window),
+            Page::ConfirmAi {
+                feature: AiFeature::Summary
+            }
+        );
+        key(&mut app, window, KeyId::Char('n'));
+        window
+            .update(&mut app, |inbox, _, _| {
+                inbox.settings_view.ai.readers.insert("codex".into());
+            })
+            .unwrap();
 
         // Turning it off needs no confirmation and keeps the chosen harness.
         key(&mut app, window, KeyId::Enter);
