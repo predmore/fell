@@ -17,6 +17,10 @@ use gpui::SharedString;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderedBody {
     pub blocks: Vec<BodyBlock>,
+    /// The first block of a forwarded message, its header included. It
+    /// and every block after it are the forward, which the reader sets
+    /// apart from the sender's own words.
+    pub forward: Option<usize>,
 }
 
 /// One piece of stored plain text.
@@ -103,10 +107,12 @@ pub fn render_stored_body(body_text: Option<&str>, snippet: &str, subject: &str)
     if raw.trim().is_empty() {
         return RenderedBody {
             blocks: vec![BodyBlock::Text(shared(snippet.trim()))],
+            forward: None,
         };
     }
     let folded = fold_plain_history(&raw, subject);
     let mut blocks = Vec::new();
+    let mut forward = None;
     if matches!(&folded.sections[..], [section]
         if section.fold.is_none() && !section.quiet && !section.quoted)
     {
@@ -115,6 +121,9 @@ pub fn render_stored_body(body_text: Option<&str>, snippet: &str, subject: &str)
         for section in &folded.sections {
             let text = folded.plain_section_text(section);
             let text = text.trim();
+            if section.forwarded && forward.is_none() {
+                forward = Some(blocks.len());
+            }
             if let Some(summary) = &section.forwarded_from {
                 blocks.push(BodyBlock::Forward {
                     summary: crate::present::display_safe(summary).into(),
@@ -134,7 +143,7 @@ pub fn render_stored_body(body_text: Option<&str>, snippet: &str, subject: &str)
             }
         }
     }
-    RenderedBody { blocks }
+    RenderedBody { blocks, forward }
 }
 
 fn push_text(text: &str, blocks: &mut Vec<BodyBlock>) {
@@ -292,9 +301,12 @@ mod tests {
             "{:?}",
             forward.blocks
         );
+        // The forward starts at its header and runs to the end.
+        assert_eq!(forward.forward, Some(1));
         // Nothing above the header: nothing is folded.
         let bare = render_stored_body(Some("From: Ada\nSent: Mon\nSubject: x\n\nHi"), "", "");
         assert!(matches!(&bare.blocks[..], [BodyBlock::Text(_)]));
+        assert_eq!(bare.forward, None);
     }
 
     #[test]
