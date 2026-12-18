@@ -1,6 +1,6 @@
 # Whole lines and a readable target after a keyboard page (#940)
 
-Before is `origin/main` at `5ffb22b3`. After is the `fix/reader-scroll-focus-940` branch (`f83a0cfc`) on the same base. Each size, and each Catppuccin Latte shot, starts from a fresh demo profile, so minutes and unread counts can differ by a little between a pair. Tokyo Night unless the row names Catppuccin Latte. [`capture.sh`](capture.sh) and [`record.sh`](record.sh) reproduce them with `fell-dev`.
+Before is `origin/main` at `5ffb22b3`. After is the `fix/reader-scroll-focus-940` branch (`39c1e9b8`) on the same base; the final judge saw the same set from `f83a0cfc`, which differs only in the two `Ctrl-u` frames (`frames/04`, `frames/05`) after a review fix. The motion strips are from `f83a0cfc`. Each size, and each Catppuccin Latte shot, starts from a fresh demo profile, so minutes and unread counts can differ by a little between a pair. Tokyo Night unless the row names Catppuccin Latte. [`capture.sh`](capture.sh) and [`record.sh`](record.sh) reproduce them with `fell-dev`.
 
 Rows are opened by position in the fresh Inbox and checked by the reader title in every shot: "Q1 offsite: venue, budget and agenda" (12 messages), "Signal Shed project update" and "A letter from Alder Reach".
 
