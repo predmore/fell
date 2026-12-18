@@ -1474,6 +1474,7 @@ mod tests {
                 check_authored_paragraph_end_height();
                 check_standalone_image_rhythm();
                 check_gmail_list_rhythm();
+                check_wrapping_heading_rhythm();
             },
         );
     }
@@ -3232,6 +3233,52 @@ mod tests {
                 Some(web.0)
             );
         }
+        // An item that opens with its nested list, first in the list and
+        // after another item. Native, WebKit and the estimate must agree.
+        let leading = concat!(
+            "<div><a href='https://harbor.test/pier'>Meet at the pier.</a></div><ul>",
+            "<li><ol><li><a href='https://harbor.test/key'>Bring the key</a></li>",
+            "<li>Unlock the gate</li></ol></li>",
+            "<li><a href='https://harbor.test/lantern'>Bring a lantern</a></li>",
+            "<li><ol><li><a href='https://harbor.test/map'>Fold the map</a></li></ol></li>",
+            "</ul><div class='gmail_quote'><div>On Monday, Jo wrote:</div>",
+            "<blockquote><p>Could you share the pier map?</p></blockquote></div>",
+        );
+        let body = prepare(leading);
+        assert!(body.web.mapped_history());
+        let shot = colorless_snapshot(
+            body.web.page_with_style("light", Some(&style), |_| None),
+            600,
+        );
+        let [intro, first, lantern, map] = shot.links.as_ref() else {
+            panic!("expected the intro and three item links");
+        };
+        let top = |link: &WebLink| css_rect(&shot, link.rects[0])[1];
+        let pitch = |above: &WebLink, below: &WebLink, expected: f32, context: &str| {
+            let gap = top(below) - top(above);
+            assert!(
+                (gap - expected).abs() <= 0.5,
+                "{context}: {gap}, expected {expected}"
+            );
+        };
+        // The nested list shares its item's line under the marker. Above it
+        // is the gap any item has: the paragraph gap after the intro, or one
+        // list gap after the item before. The margins collapse, so nothing
+        // adds a second gap.
+        let list_gap = fell_render::reader_list_gap(style.size);
+        pitch(intro, first, intro_to_list, "first item");
+        pitch(lantern, map, line_height + list_gap, "later item");
+        let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, 600.);
+        assert_same_geometry(native, web, "leading nested list");
+        // WebKit snaps the snapshot to whole pixels; the estimate is exact.
+        let estimate = body
+            .web
+            .estimated_height_with_style(600., Some(&style))
+            .unwrap();
+        assert!(
+            (estimate - web.0).abs() <= 0.5,
+            "estimate {estimate}, web {web:?}"
+        );
         let big = fell_render::WebTextStyle { size: 22., ..style };
         let numbered = numbered.replace(
             "Bring a spare lantern and the paper tide chart.",
@@ -3275,6 +3322,80 @@ mod tests {
             let pixels = marker(&shot, link);
             assert!(pixels.iter().filter(|alpha| **alpha > 0).count() > 100);
             assert!(pixels == marker(&reference, link), "marker {}.", 99 + link);
+        }
+    }
+
+    /// A wrapped heading in colourless mail keeps a pitch of 1.25 times
+    /// its own size, so its lines never draw over each other.
+    fn check_wrapping_heading_rhythm() {
+        // The estimator is calibrated for the default reader face.
+        let style = fell_render::WebTextStyle {
+            family: None,
+            size: 15.,
+            foreground: 0x4c4f69,
+            link: 0x1758ad,
+            border: 0x414868,
+            inset: false,
+        };
+        let heading = "Saturday's harbour walk: the route, the tide times and what to bring";
+        for (tag, scale) in [("h1", 2.), ("h2", 1.5)] {
+            // Prose above keeps the first line's glyph box clear of the page top.
+            let html = format!(
+                "<p>Plans for the weekend.</p>\
+                 <{tag}><a href='https://harbor.test/walk'>{heading}</a></{tag}>\
+                 <p><a href='https://harbor.test/pier'>Meet at the pier.</a></p>"
+            );
+            let mail = fell_render::WebMail::prepare(&html);
+            let shot =
+                colorless_snapshot(mail.page_with_style("light", Some(&style), |_| None), 360);
+            let [title, prose] = shot.links.as_ref() else {
+                panic!("expected the heading and paragraph links");
+            };
+            let tops: Vec<f32> = title
+                .rects
+                .iter()
+                .map(|rect| css_rect(&shot, *rect)[1])
+                .collect();
+            assert!(tops.len() >= 2, "{tag} should wrap at 360px: {tops:?}");
+            let pitch = fell_render::ReaderText::Heading.line_height(style.size * scale);
+            for pair in tops.windows(2) {
+                assert!(
+                    (pair[1] - pair[0] - pitch).abs() <= 1.,
+                    "{tag}: {tops:?}, pitch {pitch}"
+                );
+            }
+            // The paragraph after it starts below the heading's last line.
+            let [_, last_top, _, last_height] = css_rect(&shot, *title.rects.last().unwrap());
+            let last_bottom = last_top + last_height;
+            let [_, prose_top, ..] = css_rect(&shot, prose.rects[0]);
+            assert!(
+                prose_top >= last_bottom,
+                "{tag}: {prose_top} < {last_bottom}"
+            );
+            // The estimate reserves the same heading box. Explicit breaks fix
+            // the line count, which the estimator only approximates for bold
+            // type. Two more lines add two heading pitches in both.
+            let [one, three] = [
+                "Harbour walk",
+                "Harbour walk<br>Route and tides<br>What to bring",
+            ]
+            .map(|lines| {
+                let mail = fell_render::WebMail::prepare(&format!(
+                    "<p>Plans for the weekend.</p><{tag}>{lines}</{tag}><p>Meet at the pier.</p>"
+                ));
+                let shot =
+                    colorless_snapshot(mail.page_with_style("light", Some(&style), |_| None), 360);
+                let estimate = mail
+                    .estimated_height_with_style(360., Some(&style))
+                    .unwrap();
+                (shot.display_height(360.), estimate)
+            });
+            for (label, grew) in [("snapshot", three.0 - one.0), ("estimate", three.1 - one.1)] {
+                assert!(
+                    (grew - 2. * pitch).abs() <= 1.,
+                    "{tag} {label}: {grew}, pitch {pitch}"
+                );
+            }
         }
     }
 

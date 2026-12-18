@@ -445,9 +445,18 @@ impl WebMail {
             }
             let size = text.map_or(layout::BODY_FONT_SIZE, |style| style.size);
             let line_height = format!("{}px", ReaderText::Body.line_height(size));
+            // Unitless, so larger runs such as headings keep their own pitch.
             write!(
                 body_css,
-                "system-ui, sans-serif; font-size: {size}px; line-height: {line_height};",
+                "system-ui, sans-serif; font-size: {size}px; line-height: {};",
+                ReaderText::Body.line_height_ratio(),
+            )
+            .unwrap();
+            // Zero specificity: an author's heading or font rule still wins.
+            write!(
+                link_css,
+                ":where(h1, h2, h3, h4, h5, h6) {{ line-height: {}; }} ",
+                ReaderText::Heading.line_height_ratio(),
             )
             .unwrap();
             if let Some(text) = text {
@@ -2635,11 +2644,11 @@ mod tests {
         assert!(
             plain
                 .page("dark", |_| None)
-                .contains("font-size: 15px; line-height: 24px;")
+                .contains("font-size: 15px; line-height: 1.6;")
         );
         assert_eq!(plain.appearance("dark", 0x24283b), ("dark", 0x24283b));
         assert!(page.contains(r#"font-family: "Inter", system-ui, sans-serif"#));
-        assert!(page.contains("font-size: 15px; line-height: 24px; color: #a9b1d6"));
+        assert!(page.contains("font-size: 15px; line-height: 1.6; color: #a9b1d6"));
         assert!(page.contains("a:any-link { color: #7aa2f7; }"));
         let bigger = WebTextStyle {
             size: 20.,
@@ -2679,6 +2688,89 @@ mod tests {
                 18.
             );
         }
+    }
+
+    #[test]
+    fn colorless_headings_take_a_pitch_from_their_own_size() {
+        let style = WebTextStyle {
+            family: None,
+            size: 15.,
+            foreground: 0,
+            link: 0,
+            border: 0,
+            inset: false,
+        };
+        let page =
+            WebMail::prepare("<h1>Harbour</h1>").page_with_style("light", Some(&style), |_| None);
+        assert!(page.contains(":where(h1, h2, h3, h4, h5, h6) { line-height: 1.25; }"));
+        let words = "Saturday harbour walk route tide times and what to bring ".repeat(3);
+        let estimate = |html: &str, size: f32| {
+            WebMail::prepare(html)
+                .estimated_height_with_style(
+                    240.,
+                    Some(&WebTextStyle {
+                        size,
+                        ..style.clone()
+                    }),
+                )
+                .unwrap()
+        };
+        for size in [15., 20.] {
+            // A heading measures as text at its size with a unitless 1.25.
+            for (tag, em) in [("h1", 2.), ("h2", 1.5), ("h3", 1.17)] {
+                assert_eq!(
+                    estimate(&format!("<{tag} style='margin:0'>{words}</{tag}>"), size),
+                    estimate(
+                        &format!("<div style='font-size:{em}em;line-height:1.25'>{words}</div>"),
+                        size,
+                    ),
+                    "{tag} at {size}px",
+                );
+            }
+            // A larger run in prose follows the unitless body line height.
+            assert_eq!(
+                estimate(&format!("<div style='font-size:2em'>{words}</div>"), size),
+                estimate(
+                    &format!("<div style='font-size:2em;line-height:1.6'>{words}</div>"),
+                    size
+                ),
+            );
+        }
+        // The sender's own heading line height still wins.
+        assert_eq!(
+            estimate(
+                &format!("<style>h1 {{ margin: 0; line-height: 20px }}</style><h1>{words}</h1>"),
+                15.
+            ),
+            estimate(
+                &format!("<div style='font-size:2em;line-height:20px'>{words}</div>"),
+                15.
+            ),
+        );
+        // So does a keyword: `inherit` keeps the body's unitless 1.6, and
+        // `revert` falls back to the user agent, which inherits it too.
+        for keyword in ["inherit", "unset", "revert", "revert-layer"] {
+            assert!(
+                estimate(
+                    &format!(
+                        "<style>h1 {{ margin: 0; line-height: {keyword} }}</style><h1>{words}</h1>"
+                    ),
+                    15.,
+                ) >= estimate(
+                    &format!("<div style='font-size:2em;line-height:1.6'>{words}</div>"),
+                    15.
+                ),
+                "{keyword}",
+            );
+        }
+        // Mail with its own colours gets no reader stylesheet.
+        let authored = WebMail::prepare("<h1 style='color:#123456'>Harbour</h1>");
+        assert!(authored.has_author_colors());
+        assert!(
+            !authored
+                .page_with_style("light", Some(&style), |_| None)
+                .contains("line-height: 1.25")
+        );
     }
 
     #[test]

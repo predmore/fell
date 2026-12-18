@@ -18,9 +18,6 @@ use crate::motion::{self, Motion, Transition};
 /// Space between the subject and the snippet.
 pub const SUBJECT_GAP: f32 = 8.0;
 
-/// The longest a subject box gets before it is cut short.
-pub const SUBJECT_MAX: f32 = 280.0;
-
 /// A star appearing or leaving: a small glyph, so a touch quicker than a fade.
 pub const STAR: Duration = Duration::from_millis(100);
 

@@ -50,9 +50,14 @@ pub struct Input {
     pub width: f32,
     /// The list's width beside the conversation in a window this wide.
     pub list_width: f32,
+    /// The narrowest list beside the conversation and the panel: a saved
+    /// split keeps its width, while the automatic list can give way down
+    /// to its minimum.
+    pub list_floor: f32,
     /// The list divider.
     pub list_splitter: f32,
-    /// The reader's reading measure in pixels.
+    /// The reader's width the three panes keep, in pixels: its frame with
+    /// the automatic split, its reading measure with a saved one.
     pub measure: f32,
     /// The panel's remembered width, if it has been dragged.
     pub panel_width: Option<f32>,
@@ -129,7 +134,7 @@ pub fn conversation_min(measure: f32) -> f32 {
 
 /// The narrowest window that shows all three panes.
 pub fn three_pane_min(input: &Input) -> f32 {
-    input.list_width
+    input.list_floor
         + input.list_splitter
         + conversation_min(input.measure)
         + PANEL_SPLITTER_PX
@@ -155,7 +160,7 @@ pub fn arrange(input: &Input) -> Arrangement {
         // The panel gives up width, down to its floor, before the window
         // drops to two panes, so the conversation keeps its measure.
         let room = width
-            - input.list_width
+            - input.list_floor
             - input.list_splitter
             - conversation_min(input.measure)
             - PANEL_SPLITTER_PX;
@@ -192,7 +197,7 @@ pub fn arrange(input: &Input) -> Arrangement {
 pub fn panel_drag_max(input: &Input) -> Option<f32> {
     matches!(arrange(input), Arrangement::Three { .. }).then(|| {
         (input.width
-            - input.list_width
+            - input.list_floor
             - input.list_splitter
             - conversation_min(input.measure)
             - PANEL_SPLITTER_PX)
@@ -240,6 +245,7 @@ mod tests {
         Input {
             width,
             list_width: 380.0,
+            list_floor: 380.0,
             list_splitter: 7.0,
             measure: 587.0,
             panel_width: None,
@@ -270,6 +276,26 @@ mod tests {
         assert_eq!(panel_width, 480.0);
         let conversation = mail_width - wide.list_width - wide.list_splitter;
         assert!(conversation >= conversation_min(wide.measure));
+    }
+
+    #[test]
+    fn an_automatic_list_gives_way_before_two_panes() {
+        // The automatic list would take 1075 px of a 1920 px window
+        // without the panel; beside it, the list can narrow to 340 px.
+        let mut wide = input(1920.0);
+        wide.list_width = 1075.0;
+        wide.list_floor = 340.0;
+        wide.measure = 780.0;
+        let Arrangement::Three { panel_width, .. } = arrange(&wide) else {
+            panic!("three panes at 1920 px");
+        };
+        assert_eq!(panel_width, PANEL_MAX_PX);
+        let mut tile = wide;
+        tile.width = three_pane_min(&wide) - 1.0;
+        assert!(matches!(
+            arrange(&tile),
+            Arrangement::ConversationAgent { .. }
+        ));
     }
 
     #[test]

@@ -301,6 +301,7 @@ fn estimate_font(author_colors: bool, metrics: TextMetrics) -> Font {
         metrics,
         serif: false,
         relative_size: !author_colors,
+        reader: !author_colors,
     }
 }
 
@@ -1629,7 +1630,8 @@ impl LineHeight {
 
     fn resolve(self, size: f32, metrics: TextMetrics) -> f32 {
         match self {
-            Self::Body => super::ReaderText::Body.line_height(BODY_FONT_SIZE),
+            // The reader injects a unitless 1.6, so each run uses its own size.
+            Self::Body => super::ReaderText::Body.line_height(size),
             Self::Normal => (metrics.normal_line)(size),
             Self::Ratio(ratio) => ratio * size,
             Self::Px(pixels) => pixels,
@@ -1644,6 +1646,8 @@ struct Font {
     metrics: TextMetrics,
     serif: bool,
     relative_size: bool,
+    /// Colorless mail with the reader's stylesheet, including its heading rhythm.
+    reader: bool,
 }
 
 impl Font {
@@ -1651,7 +1655,9 @@ impl Font {
         MeasuredLine {
             height: self.line.resolve(self.size, self.metrics),
             relative: self.relative_size && !matches!(self.line, LineHeight::Px(_)),
-            body: matches!(self.line, LineHeight::Body),
+            body: matches!(self.line, LineHeight::Body)
+                && self.relative_size
+                && self.size == BODY_FONT_SIZE,
         }
     }
 
@@ -1709,9 +1715,28 @@ impl Font {
                 size
             }
         };
-        let line = line
-            .and_then(|(_, line)| LineHeight::parse(line, size))
-            .unwrap_or(self.line);
+        let heading = self.reader && matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+        let reader_line = if heading {
+            LineHeight::Ratio(super::ReaderText::Heading.line_height_ratio())
+        } else {
+            self.line
+        };
+        let line = match line.map(|(_, line)| line.trim().to_ascii_lowercase()) {
+            // The sender's keyword beats the reader's zero-specificity rule.
+            // `revert` rolls back to the user agent, which sets no line
+            // height, so an inherited property keeps the parent's line.
+            Some(keyword)
+                if matches!(
+                    keyword.as_str(),
+                    "inherit" | "unset" | "revert" | "revert-layer"
+                ) =>
+            {
+                self.line
+            }
+            Some(keyword) if keyword == "initial" => LineHeight::Normal,
+            Some(line) => LineHeight::parse(&line, size).unwrap_or(reader_line),
+            None => reader_line,
+        };
         let line = if uncertain {
             LineHeight::Px(
                 line.resolve(size, self.metrics)
@@ -3597,8 +3622,9 @@ fn uncertain_rules_keep_matching_hidden_content_without_inflating_other_paragrap
         let html = html.replace("<div style", "<div class='maybe' style");
         let html = html.replace("<div class='maybe'", "<header><div class='maybe'") + "</header>";
         let estimate = WebMail::prepare(&html).estimated_height(440.);
+        // One uncertain 16px line at the unitless body line height of 1.6.
         assert!(
-            (baseline + 18. ..=baseline + 25.).contains(&estimate),
+            (baseline + 18. ..=baseline + 26.).contains(&estimate),
             "{unmodeled}: {estimate}"
         );
     }

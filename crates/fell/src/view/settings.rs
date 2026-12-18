@@ -965,7 +965,13 @@ impl Inbox {
         if self.split_saves == 0 && !self.dragged && !matches {
             changed = true;
             let width = self.window_width.max(1.0);
-            let from = self.list_width(width) / width;
+            // From the divider on screen: beside the agent panel that is
+            // narrower than the window alone would make it.
+            let from = self
+                .pane_slide
+                .drawn_list()
+                .unwrap_or_else(|| self.list_width(width))
+                / width;
             self.split_shift = motion
                 .start(motion::SLIDE, now)
                 .map(|transition| (from, transition));
@@ -1029,7 +1035,15 @@ impl Inbox {
                         // Below the split-view threshold there is no divider
                         // to step from. Start at the first split width.
                         let width = self.window_width.max(crate::present::NARROW_WIDTH);
-                        let share = super::list_width(width, None) / width;
+                        // Step from the divider on screen: beside the agent
+                        // panel the automatic list is narrower than the
+                        // window alone would make it.
+                        let list = self
+                            .pane_slide
+                            .drawn_list()
+                            .filter(|_| self.window_width >= crate::present::NARROW_WIDTH)
+                            .unwrap_or_else(|| super::list_width(width, None, self.theme.ui_px));
+                        let share = list / width;
                         Edit::CyclePaneSplit(
                             settings::automatic_split_step(share, backwards),
                             backwards,

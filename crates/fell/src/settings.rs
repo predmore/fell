@@ -339,13 +339,15 @@ fn split_value(thousandths: u16) -> Value {
     Value::from(f64::from(thousandths) / 1000.0)
 }
 
-pub(crate) fn automatic_list_width(width: f32) -> f32 {
-    (width * (f32::from(DEFAULT_SPLIT_THOUSANDTHS) / 1000.0)).clamp(340.0, 600.0)
-}
-
+/// The first saved step from an automatic split whose list takes `share`
+/// of the window. An automatic share outside the divider's range only
+/// steps back into it, never further out.
 pub(crate) fn automatic_split_step(share: f32, backwards: bool) -> Option<u16> {
     if share < MIN_SPLIT {
         return (!backwards).then_some(*SPLIT_THOUSANDTHS.start());
+    }
+    if share > MAX_SPLIT {
+        return backwards.then_some(*SPLIT_THOUSANDTHS.end());
     }
     Some(step_split(split_thousandths(share), backwards))
 }
@@ -727,7 +729,7 @@ mod tests {
         assert_eq!(initial.values.pane_split, None);
         assert_eq!(Preference::PaneSplit.display(initial.values), "Automatic");
 
-        let automatic = automatic_split_step(automatic_list_width(1920.0) / 1920.0, true);
+        let automatic = automatic_split_step(600.0 / 1920.0, true);
         let saved = save(&path, defaults, Edit::CyclePaneSplit(automatic, true)).unwrap();
         assert_eq!(saved.values.pane_split, Some(300));
         assert_eq!(Preference::PaneSplit.display(saved.values), "30%");
@@ -742,7 +744,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("settings.toml");
         let defaults = Values::default();
-        let share = automatic_list_width(3440.0) / 3440.0;
+        let share = 600.0 / 3440.0;
         let step = |backwards| {
             save(
                 &path,
@@ -755,6 +757,26 @@ mod tests {
         };
         assert_eq!(step(true), None);
         assert_eq!(step(false), Some(220));
+    }
+
+    #[test]
+    fn an_automatic_split_above_the_manual_ceiling_can_only_shrink() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        let defaults = Values::default();
+        let share = 1075.0 / 1920.0;
+        let step = |backwards| {
+            save(
+                &path,
+                defaults,
+                Edit::CyclePaneSplit(automatic_split_step(share, backwards), backwards),
+            )
+            .unwrap()
+            .values
+            .pane_split
+        };
+        assert_eq!(step(false), None);
+        assert_eq!(step(true), Some(520));
     }
 
     #[test]
