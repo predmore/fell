@@ -5,8 +5,8 @@
 all-features = true
 
 [advisories]
-# Fail on yanked crates. Unmaintained gpui transitives (async-std, paste, …)
-# are not ours to upgrade until gpui publishes a newer crates.io release.
+# Fail on yanked crates. Unmaintained crates are reported only for direct
+# dependencies, not for GPUI's transitives.
 yanked = "deny"
 unmaintained = "workspace"
 
@@ -34,13 +34,7 @@ allow = [
     "Unicode-DFS-2016",
     "MPL-2.0",
 ]
-# Permissive licenses pulled only by gpui 0.2.2. Prefer dropping these if a
-# newer gpui release removes the crates.
 exceptions = [
-    { crate = "hexf-parse", allow = ["CC0-1.0"] },
-    { crate = "libfuzzer-sys", allow = ["NCSA"] },
-    # GPUI's headless layout test support pulls this through zed-xim (dev only).
-    { crate = "tiny-keccak", allow = ["CC0-1.0"] },
     # `notify` is the inotify watcher for live draft.md sync. The crate is CC0.
     { crate = "notify", allow = ["CC0-1.0"] },
 ]

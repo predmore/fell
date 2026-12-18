@@ -1004,7 +1004,7 @@ impl Onboarding {
                         el.cursor(CursorStyle::IBeam).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |view, e: &gpui::MouseDownEvent, window, cx| {
-                                window.focus(&view.focus);
+                                window.focus(&view.focus, cx);
                                 view.transition = None;
                                 view.click_field(field, e.position, e.modifiers.shift);
                                 cx.notify();
@@ -1447,18 +1447,17 @@ mod tests {
 
         let rendered = Rc::new(Cell::new(false));
         let completed = rendered.clone();
-        gpui::Application::new().run(move |cx| {
-            let handle = cx
-                .open_window(gpui::WindowOptions::default(), |window, cx| {
-                    cx.new(|cx| {
-                        let mut setup = Onboarding::init(window, cx);
-                        setup.motion = Motion::new(true);
-                        setup.form.choose(Provider::Bridge);
-                        setup
-                    })
+        crate::platform::application().run(move |cx| {
+            let opening = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                cx.new(|cx| {
+                    let mut setup = Onboarding::init(window, cx);
+                    setup.motion = Motion::new(true);
+                    setup.form.choose(Provider::Bridge);
+                    setup
                 })
-                .unwrap();
+            });
             cx.spawn(async move |cx| {
+                let handle = opening.await.unwrap();
                 // Enter the compositor event loop before drawing and quitting.
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(30))
@@ -1468,14 +1467,13 @@ mod tests {
                         .update(cx, |setup, window, cx| {
                             check(setup, cx);
                             window.defer(cx, move |window, cx| {
-                                window.draw(cx).clear();
+                                window.draw(cx).clear(cx);
                                 completed.set(true);
                                 cx.quit();
                             });
                         })
                         .unwrap();
-                })
-                .unwrap();
+                });
             })
             .detach();
         });

@@ -519,7 +519,7 @@ impl Inbox {
                             .focused(cx)
                             .is_some_and(|focus| self.agent_link_item(&focus).is_some())
                     {
-                        window.focus(&self.focus);
+                        window.focus(&self.focus, cx);
                     }
                 }
                 cx.notify();
@@ -628,7 +628,7 @@ impl Inbox {
         }
         self.agent.visual_input = Default::default();
         if selection.start_visual_as(&group, self.agent_viewport(), start) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             self.reader_selection.clear();
             if let Some(line) = selection.head_line() {
                 self.reveal_agent_line(line, px(0.));
@@ -650,7 +650,7 @@ impl Inbox {
         let maximum = line.top() - view.top() - margin;
         let delta = moved.max(minimum).min(maximum.max(minimum));
         if delta != px(0.) {
-            let max = list.max_offset_for_scrollbar().height;
+            let max = list.max_offset_for_scrollbar().y;
             let drawn = (-list.scroll_px_offset_for_scrollbar().y).min(max);
             let destination = (drawn + delta).clamp(px(0.), max);
             list.set_offset_from_scrollbar(gpui::point(px(0.), -destination));
@@ -947,11 +947,7 @@ impl Inbox {
             }
             slot
         } else {
-            // A bottom-aligned list can report its end sentinel as the
-            // scroll top. Normalize it before asking for visible bounds.
-            let top = (-list.scroll_px_offset_for_scrollbar().y).max(px(0.));
-            let drawn = top.min(list.max_offset_for_scrollbar().height);
-            list.scroll_by(drawn - top);
+            anchor_drawn_top(list);
             if item < list.logical_scroll_top().item_ix {
                 0.
             } else {
@@ -963,7 +959,7 @@ impl Inbox {
         let mut page = page;
         apply_deferred_pages(&mut page, viewport);
         let top = f32::from(-list.scroll_px_offset_for_scrollbar().y);
-        let max = f32::from(list.max_offset_for_scrollbar().height);
+        let max = f32::from(list.max_offset_for_scrollbar().y);
         // One frame stays inside the rows the last layout measured. Below
         // the top that is the viewport plus the overdraw, so a viewport
         // step still has measured rows under it. Above the top only the
@@ -1035,8 +1031,7 @@ impl Inbox {
             self.agent.latest_glide = None;
             return;
         }
-        let remaining =
-            list.max_offset_for_scrollbar().height + list.scroll_px_offset_for_scrollbar().y;
+        let remaining = list.max_offset_for_scrollbar().y + list.scroll_px_offset_for_scrollbar().y;
         let reach = f32::from(list.viewport_bounds().size.height) * motion::GLIDE_MAX_VIEWPORTS;
         self.agent.latest_glide = Glide::start(
             &self.motion.motion,
@@ -1059,7 +1054,7 @@ impl Inbox {
         let list = &self.agent.list;
         if glide.running(now) && !at_bottom(list) {
             let remaining =
-                list.max_offset_for_scrollbar().height + list.scroll_px_offset_for_scrollbar().y;
+                list.max_offset_for_scrollbar().y + list.scroll_px_offset_for_scrollbar().y;
             list.scroll_by(remaining - px(glide.value(now)));
         } else {
             pin_bottom(list);
@@ -1357,7 +1352,7 @@ impl Inbox {
             if !self.session.agent_focused {
                 self.session.toggle_agent_panel();
             }
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         if deferring {
             self.session
@@ -2515,7 +2510,7 @@ impl Inbox {
                                             inbox.session.agent_focused = true;
                                             inbox.session.agent_panel.enter(Instant::now());
                                         }
-                                        window.focus(&inbox.focus);
+                                        window.focus(&inbox.focus, cx);
                                         inbox.latest_agent_reply();
                                         cx.notify();
                                     }))
@@ -2844,7 +2839,7 @@ impl Inbox {
                         marker.cursor_pointer().on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|inbox, _, window, cx| {
-                                window.focus(&inbox.focus);
+                                window.focus(&inbox.focus, cx);
                                 inbox.open_agent_mode_picker(cx);
                                 cx.stop_propagation();
                             }),
@@ -2863,7 +2858,7 @@ impl Inbox {
                         mode.cursor_pointer().on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|inbox, _, window, cx| {
-                                window.focus(&inbox.focus);
+                                window.focus(&inbox.focus, cx);
                                 inbox.open_agent_mode_picker(cx);
                                 cx.stop_propagation();
                             }),
@@ -4189,6 +4184,23 @@ fn at_bottom(list: &ListState) -> bool {
     list.logical_scroll_top().item_ix == list.item_count()
 }
 
+/// A bottom-aligned list can report its end sentinel as the scroll top,
+/// and then no row has visible bounds. Anchor the scroll position at the
+/// pixel the list draws instead.
+fn anchor_drawn_top(list: &ListState) {
+    let max = list.max_offset_for_scrollbar().y;
+    if list.logical_scroll_top().item_ix >= list.item_count() {
+        list.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
+        list.scroll_by(max);
+    } else {
+        let top = (-list.scroll_px_offset_for_scrollbar().y).max(px(0.));
+        list.scroll_by(top.min(max) - top);
+    }
+}
+
 fn pin_bottom(list: &ListState) {
     list.scroll_to(ListOffset {
         item_ix: list.item_count(),
@@ -4900,7 +4912,7 @@ mod tests {
                 panel.cursor = Some(Cursor::Item(0));
                 inbox.session.agent_focused = true;
                 inbox.session.agent_full = true;
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.notify();
             })
             .unwrap();
@@ -4908,7 +4920,7 @@ mod tests {
             handle
                 .update(app, |_, window, cx| {
                     window.refresh();
-                    window.draw(cx).clear();
+                    window.draw(cx).clear(cx);
                 })
                 .unwrap();
         };
@@ -5002,13 +5014,13 @@ mod tests {
                 inbox.agent.revealed = panel.cursor;
                 inbox.session.agent_focused = true;
                 inbox.session.agent_full = true;
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.notify();
             })
             .unwrap();
         let draw = |app: &mut gpui::TestAppContext| {
             handle
-                .update(app, |_, window, cx| window.draw(cx).clear())
+                .update(app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         };
         draw(&mut app);
@@ -5027,9 +5039,7 @@ mod tests {
                         panic!("the cursor left the transcript")
                     };
                     let top = list.logical_scroll_top();
-                    let max = list.max_offset_for_scrollbar().height;
-                    let drawn = (-list.scroll_px_offset_for_scrollbar().y).min(max);
-                    list.scroll_by(drawn + list.scroll_px_offset_for_scrollbar().y);
+                    super::anchor_drawn_top(list);
                     let slot =
                         list.bounds_for_item(index).unwrap().top() - list.viewport_bounds().top();
                     list.scroll_to(top);
@@ -5046,7 +5056,7 @@ mod tests {
                     let list = &inbox.agent.list;
                     assert!(inbox.agent.page.is_none(), "unfinished {key}");
                     let viewport = list.viewport_bounds();
-                    let distance = (list.max_offset_for_scrollbar().height
+                    let distance = (list.max_offset_for_scrollbar().y
                         + list.scroll_px_offset_for_scrollbar().y)
                         .max(px(0.));
                     assert!(
@@ -5097,13 +5107,13 @@ mod tests {
                 inbox.agent.revealed = panel.cursor;
                 inbox.session.agent_focused = true;
                 inbox.session.agent_full = true;
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.notify();
             })
             .unwrap();
         let draw = |app: &mut gpui::TestAppContext| {
             handle
-                .update(app, |_, window, cx| window.draw(cx).clear())
+                .update(app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         };
         draw(&mut app);
@@ -5176,7 +5186,7 @@ mod tests {
                 inbox.agent.revealed = panel.cursor;
                 inbox.session.agent_focused = true;
                 inbox.session.agent_full = true;
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.notify();
             })
             .unwrap();
@@ -5185,7 +5195,7 @@ mod tests {
         app.simulate_keystrokes(handle, "2 ctrl-b");
         for _ in 0..16 {
             handle
-                .update(&mut app, |_, window, cx| window.draw(cx).clear())
+                .update(&mut app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         }
         inbox
@@ -5195,8 +5205,7 @@ mod tests {
                 let viewport = f32::from(list.viewport_bounds().size.height);
                 assert!(viewport > 1., "the transcript never laid out");
                 let from_bottom = f32::from(
-                    (list.max_offset_for_scrollbar().height
-                        + list.scroll_px_offset_for_scrollbar().y)
+                    (list.max_offset_for_scrollbar().y + list.scroll_px_offset_for_scrollbar().y)
                         .max(px(0.)),
                 );
                 let pages = from_bottom / viewport;
@@ -5233,13 +5242,13 @@ mod tests {
                 inbox.agent.revealed = panel.cursor;
                 inbox.session.agent_focused = true;
                 inbox.session.agent_full = true;
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.notify();
             })
             .unwrap();
         let draw = |app: &mut gpui::TestAppContext| {
             handle
-                .update(app, |_, window, cx| window.draw(cx).clear())
+                .update(app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         };
         draw(&mut app);
@@ -5278,8 +5287,7 @@ mod tests {
                 let list = &inbox.agent.list;
                 let viewport = f32::from(list.viewport_bounds().size.height);
                 let from_bottom = f32::from(
-                    (list.max_offset_for_scrollbar().height
-                        + list.scroll_px_offset_for_scrollbar().y)
+                    (list.max_offset_for_scrollbar().y + list.scroll_px_offset_for_scrollbar().y)
                         .max(px(0.)),
                 );
                 let pages = from_bottom / viewport;
@@ -5316,14 +5324,14 @@ mod tests {
                 panel.cursor = Some(Cursor::Item(0));
                 inbox.session.agent_focused = true;
                 inbox.session.agent_full = true;
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.notify();
                 (inbox.session.cursor_id.clone(), inbox.session.messages.clone())
             })
             .unwrap();
         let draw = |app: &mut gpui::TestAppContext| {
             handle
-                .update(app, |_, window, cx| window.draw(cx).clear())
+                .update(app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         };
         draw(&mut app);
@@ -5448,7 +5456,7 @@ mod tests {
                     "",
                 );
                 inbox.session.message_cursor = inbox.session.messages.len() - 1;
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.notify();
             })
             .unwrap();
@@ -5469,7 +5477,7 @@ mod tests {
         );
 
         inbox
-            .update(&mut app, |inbox, window, _| window.focus(&inbox.focus))
+            .update(&mut app, |inbox, window, cx| window.focus(&inbox.focus, cx))
             .unwrap();
         draw(&mut app);
         app.simulate_keystrokes(handle, "v 4 f");
@@ -5508,7 +5516,7 @@ mod tests {
         let handle: gpui::AnyWindowHandle = inbox.into();
         let draw = |app: &mut gpui::TestAppContext| {
             handle
-                .update(app, |_, window, cx| window.draw(cx).clear())
+                .update(app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         };
         let id = inbox
@@ -5587,6 +5595,7 @@ mod tests {
                             key_char: None,
                         },
                         is_held: false,
+                        prefer_character_input: false,
                     },
                     window,
                     cx,

@@ -110,6 +110,18 @@ pub(super) fn capture_links(paint: impl FnOnce()) -> Vec<CachedLink> {
     CAPTURE.replace(previous).unwrap_or_default()
 }
 
+/// Zero-size elements that keep Tab stops for `links` while their row is
+/// not built. Paint them where the row would paint.
+pub(super) fn tab_stops(links: &[CachedLink]) -> gpui::AnyElement {
+    gpui::div()
+        .children(
+            links
+                .iter()
+                .map(|link| gpui::div().track_focus(&link.state.handle)),
+        )
+        .into_any_element()
+}
+
 pub(super) fn with_cached_links<T>(links: Rc<[CachedLink]>, paint: impl FnOnce() -> T) -> T {
     let previous = CACHED_ROW.replace(Some(links));
     let result = paint();
@@ -133,10 +145,6 @@ impl CachedLink {
 
     pub fn focused(&self, window: &Window) -> bool {
         self.state.handle.is_focused(window)
-    }
-
-    pub fn register(&self, window: &mut Window) {
-        window.register_tab_stop(&self.state.handle);
     }
 
     #[cfg(test)]
@@ -448,7 +456,7 @@ fn positioned_link(
                                 return;
                             }
                             reader_links::clicked(window, cx, &handle);
-                            window.focus(&handle);
+                            window.focus(&handle, cx);
                             open(target.clone(), window, cx);
                             cx.stop_propagation();
                         })
@@ -478,14 +486,6 @@ struct SnapshotSelection {
     leaf: usize,
     layout: super::select::SnapshotLayout,
     cursor_hitboxes: Vec<gpui::Hitbox>,
-}
-
-impl IntoElement for SnapshotOverlay {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl gpui::Element for SnapshotOverlay {
@@ -776,7 +776,7 @@ pub(super) mod tests {
             Preview(PlainText::from("One\n\nTwo\n\nhttps://example.test/three"))
         });
         let mut window = gpui::VisualTestContext::from_window(preview.into(), &app);
-        let links = window.update(|window, cx| capture_links(|| window.draw(cx).clear()));
+        let links = window.update(|window, cx| capture_links(|| window.draw(cx).clear(cx)));
         let [link] = links.as_slice() else {
             panic!("expected one tab stop for the plain-text URL");
         };
@@ -877,8 +877,8 @@ pub(super) mod tests {
             });
             let mut window = gpui::VisualTestContext::from_window(preview.into(), &app);
             window.update(|window, cx| {
-                window.draw(cx).clear();
-                window.focus_next();
+                window.draw(cx).clear(cx);
+                window.focus_next(cx);
             });
             window.simulate_keystrokes("enter");
             let point = point(px(12.), px(88.));

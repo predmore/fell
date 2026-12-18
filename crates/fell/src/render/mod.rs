@@ -274,8 +274,8 @@ impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.did_focus {
             self.did_focus = true;
-            self.focus.focus(window);
-            cx.on_focus_lost(window, |reader, window, _| reader.focus.focus(window))
+            self.focus.focus(window, cx);
+            cx.on_focus_lost(window, |reader, window, cx| reader.focus.focus(window, cx))
                 .detach();
         }
         self.sync_web(window, cx);
@@ -300,9 +300,9 @@ impl Render for Reader {
                 let mods = &event.keystroke.modifiers;
                 if !mods.control && !mods.alt && !mods.platform && event.keystroke.key == "tab" {
                     if mods.shift {
-                        window.focus_prev();
+                        window.focus_prev(cx);
                     } else {
-                        window.focus_next();
+                        window.focus_next(cx);
                     }
                     cx.stop_propagation();
                     return;

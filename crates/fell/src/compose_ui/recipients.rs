@@ -520,6 +520,7 @@ mod tests {
                     &gpui::KeyDownEvent {
                         keystroke: gpui::Keystroke::parse("escape").unwrap(),
                         is_held: false,
+                        prefer_character_input: false,
                     },
                     cx,
                 );
@@ -642,8 +643,13 @@ mod tests {
             ] {
                 compose.on_key(
                     &gpui::KeyDownEvent {
-                        keystroke: gpui::Keystroke::parse(key).unwrap(),
+                        keystroke: gpui::Keystroke::parse_with_os(
+                            key,
+                            gpui::OperatingSystem::Linux,
+                        )
+                        .unwrap(),
                         is_held: false,
+                        prefer_character_input: false,
                     },
                     cx,
                 );

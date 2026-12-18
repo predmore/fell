@@ -266,7 +266,14 @@ impl Onboarding {
                         ));
                     }
                 }
-                let _ = line.paint(origin, bounds.size.height, window, cx);
+                let _ = line.paint(
+                    origin,
+                    bounds.size.height,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
                 if focused && selected.is_empty() && focus.is_focused(window) {
                     window.paint_quad(fill(
                         Bounds::new(

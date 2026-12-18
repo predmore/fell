@@ -147,7 +147,7 @@ impl AccountWindow {
             let previous = viewport;
             viewport = (window.viewport_size(), window.scale_factor());
             if viewport != previous {
-                window.defer(cx, |window, cx| window.draw(cx).clear());
+                window.defer(cx, |window, cx| window.draw(cx).clear(cx));
             }
         })
         .detach();
@@ -880,7 +880,8 @@ impl AccountWindow {
     }
 
     fn focus(&self, window: &mut Window, cx: &mut App) {
-        window.focus(&self.active.read(cx).focus);
+        let focus = self.active.read(cx).focus.clone();
+        window.focus(&focus, cx);
     }
 
     fn update_choices(&self, catalog_changed: bool, cx: &mut App) {
@@ -1875,7 +1876,7 @@ pub(super) mod tests {
             .unwrap();
         app.update(|cx| {
             gpui::AnyWindowHandle::from(window)
-                .update(cx, |_, window, cx| window.draw(cx).clear())
+                .update(cx, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         });
     }
@@ -2151,7 +2152,7 @@ pub(super) mod tests {
                 .unwrap();
             app.update(|cx| {
                 gpui::AnyWindowHandle::from(window)
-                    .update(cx, |_, window, cx| window.draw(cx).clear())
+                    .update(cx, |_, window, cx| window.draw(cx).clear(cx))
                     .unwrap();
             });
             window
@@ -2731,7 +2732,7 @@ pub(super) mod tests {
         settle_inbox_reads(&mut app, &stores);
         app.update(|cx| {
             gpui::AnyWindowHandle::from(window)
-                .update(cx, |_, window, cx| window.draw(cx).clear())
+                .update(cx, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         });
         let selected = rows.each_ref().map(|row| row.id.clone());
@@ -3848,7 +3849,7 @@ pub(super) mod tests {
             .unwrap();
         app.update(|cx| {
             gpui::AnyWindowHandle::from(window)
-                .update(cx, |_, window, cx| window.draw(cx).clear())
+                .update(cx, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         });
 

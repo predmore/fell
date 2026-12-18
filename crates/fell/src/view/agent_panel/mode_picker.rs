@@ -353,8 +353,10 @@ mod tests {
                            cx: &mut Context<Inbox>| {
                     inbox.on_key_down(
                         &KeyDownEvent {
-                            keystroke: Keystroke::parse(key).unwrap(),
+                            keystroke: Keystroke::parse_with_os(key, gpui::OperatingSystem::Linux)
+                                .unwrap(),
                             is_held,
+                            prefer_character_input: false,
                         },
                         window,
                         cx,

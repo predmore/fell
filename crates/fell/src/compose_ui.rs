@@ -405,7 +405,7 @@ impl Paste {
                 None
             }
             Self::Rich | Self::Plain => {
-                cx.read_html_from_clipboard(fell_core::compose::PASTE_HTML_LIMIT)
+                crate::platform::read_html_from_clipboard(fell_core::compose::PASTE_HTML_LIMIT)
             }
         };
         let image = image || html.as_deref().is_some_and(|html| html.contains("<img"));
@@ -2058,13 +2058,11 @@ impl ComposeView {
                 .await;
             let copy_saved = copy.as_ref().map(Result::is_ok);
             if let Some(Ok((thread, message, rich))) = copy {
-                let _ = cx.update(|cx| crate::view::present_sent_copy(cx, thread, message, rich));
+                cx.update(|cx| crate::view::present_sent_copy(cx, thread, message, rich));
             }
-            let current = cx
-                .update_global::<SendAttempts, _>(|attempts, _| {
-                    attempts.finish(&sent_id, attempt, outcome.as_ref().err().cloned())
-                })
-                .unwrap_or(false);
+            let current = cx.update_global::<SendAttempts, _>(|attempts, _| {
+                attempts.finish(&sent_id, attempt, outcome.as_ref().err().cloned())
+            });
             if current {
                 let shown = this.update(cx, |this, cx| {
                     if this.sending.as_deref() == Some(sent_id.as_str()) {
@@ -2410,7 +2408,7 @@ impl ComposeView {
                     && self.quote_open
                     && event.keystroke.modifiers == gpui::Modifiers::control()
                     && matches!(key, "d" | "u")
-                    && self.quote_scroll.max_offset().height > px(0.) =>
+                    && self.quote_scroll.max_offset().y > px(0.) =>
             {
                 self.bracket = None;
                 self.page_quote(key == "d");
@@ -2655,8 +2653,8 @@ impl ComposeView {
                     42.
                 };
                 let mut offset = self.send_detail_scroll.offset();
-                offset.y = (offset.y + px(delta))
-                    .clamp(-self.send_detail_scroll.max_offset().height, px(0.));
+                offset.y =
+                    (offset.y + px(delta)).clamp(-self.send_detail_scroll.max_offset().y, px(0.));
                 self.send_detail_scroll.set_offset(offset);
             }
             _ => {}
@@ -2929,7 +2927,8 @@ impl ComposeView {
             match source {
                 Source::Clipboard => {
                     cx.write_to_clipboard(item);
-                    self.registers.clipboard = Some((cx.clipboard_checkpoint(), value.clone()));
+                    self.registers.clipboard =
+                        Some((crate::platform::clipboard_checkpoint(cx), value.clone()));
                 }
                 Source::Primary => {
                     cx.write_to_primary(item.clone());
@@ -2938,7 +2937,7 @@ impl ComposeView {
                 Source::Default | Source::Unnamed | Source::BlackHole | Source::Unsupported => {}
             }
         }
-        self.registers.clipboard_at_write = Some(cx.clipboard_checkpoint());
+        self.registers.clipboard_at_write = Some(crate::platform::clipboard_checkpoint(cx));
         self.registers.unnamed = Some(value);
     }
 
@@ -3345,7 +3344,7 @@ impl Render for ComposeView {
         }
         let which = self.which_frame(window);
         let palette_opacity = self.palette_opacity(window);
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         let motion = self.motion;
         let display = &mut self.identity_display;
         let (mut snap, mut lock, reply_check, can_pick_from, kept_signature) = self
@@ -3644,9 +3643,10 @@ impl Render for ComposeView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if let Some(frames) = &this.frames {
-                    frames
-                        .borrow_mut()
-                        .key(std::time::Instant::now(), event.keystroke.unparse());
+                    frames.borrow_mut().key(
+                        std::time::Instant::now(),
+                        event.keystroke.unparse(gpui::OperatingSystem::Linux),
+                    );
                 }
                 this.on_key(event, cx);
                 this.update_recipient_completion(cx);
@@ -4140,7 +4140,7 @@ impl ComposeView {
                             .max_h(height)
                             .overflow_y_scroll()
                             .track_scroll(&self.quote_scroll)
-                            .on_scroll_wheel(cx.listener(|this, _, _, _| {
+                            .on_scroll(cx.listener(|this, _, _, _| {
                                 this.quote_glide = None;
                             }))
                             .child(quote),
@@ -4183,7 +4183,7 @@ impl ComposeView {
         let measured = f32::from(self.quote_scroll.offset().y);
         let end = self.quote_glide.map_or(measured, |glide| glide.to);
         let half = f32::from(self.quote_scroll.bounds().size.height) / 2.;
-        let max = f32::from(self.quote_scroll.max_offset().height);
+        let max = f32::from(self.quote_scroll.max_offset().y);
         let target = (end + if down { -half } else { half }).clamp(-max, 0.);
         self.quote_glide = Glide::start(
             &self.motion,
@@ -6135,8 +6135,19 @@ struct SourcePaint<'a> {
     signature_swap: Option<identity::FooterFade<'a>>,
     line_styles: Option<&'a body_list::LineStyles>,
     interactive: bool,
-    follow_caret: bool,
+    /// Whether the caret asks the list to scroll to it, and how.
+    follow_caret: Option<CaretFollow>,
     selection: Option<registers::Selection>,
+}
+
+/// How the caret's row scrolls the body list to the caret.
+#[derive(Clone, Copy)]
+enum CaretFollow {
+    /// Scroll only as far as needed to show it.
+    Reveal,
+    /// Put its bottom at the bottom of a viewport whose content is this
+    /// tall, even when it is already visible.
+    Bottom(gpui::Pixels),
 }
 
 impl SourcePaint<'_> {
@@ -6599,7 +6610,8 @@ fn clickable_source_line(
     let click_layout = layout.clone();
     let scroll_layout = layout.clone();
     let source_height = paint.line_height();
-    let scroll_to_caret = caret.filter(|_| paint.follow_caret).map(|at| {
+    let follow = paint.follow_caret;
+    let scroll_to_caret = caret.zip(follow).map(|(at, follow)| {
         gpui::canvas(
             move |bounds, window, _| {
                 let line_height = scroll_layout.line_height().max(source_height);
@@ -6615,8 +6627,19 @@ fn clickable_source_line(
                 {
                     origin.y += line_height;
                 }
-                window
-                    .request_autoscroll(gpui::Bounds::new(origin, gpui::size(px(2.), line_height)));
+                let bottom = origin.y + line_height;
+                // A target as tall as the viewport, ending at the caret, puts
+                // the caret's bottom at the viewport's bottom: GPUI aligns a
+                // target's top when it is above the viewport and its bottom
+                // when it is below.
+                let top = match follow {
+                    CaretFollow::Reveal => origin.y,
+                    CaretFollow::Bottom(room) => bottom - room.max(line_height),
+                };
+                window.request_autoscroll(gpui::Bounds::from_corners(
+                    gpui::point(origin.x, top),
+                    gpui::point(origin.x + px(2.), bottom),
+                ));
             },
             |_, _, _, _| {},
         )
@@ -7503,7 +7526,7 @@ fn quote_scroll_fade(scroll: gpui::ScrollHandle, background: u32, top: bool) -> 
             let hidden = if top {
                 -offset
             } else {
-                scroll.max_offset().height + offset
+                scroll.max_offset().y + offset
             };
             if hidden > px(1.) {
                 window.paint_quad(gpui::fill(
@@ -10366,19 +10389,23 @@ mod tests {
                     signature_swap: None,
                     line_styles: None,
                     interactive: false,
-                    follow_caret: false,
+                    follow_caret: None,
                     selection: None,
                 };
-                styled_body(
-                    &editor,
-                    Path::new(""),
-                    &[],
-                    None,
-                    Links::Label,
-                    &paint,
-                    &|_| Vec::new(),
+                // GPUI 0.3 stretches the root element to the window, so
+                // measure the body inside it.
+                div().child(
+                    styled_body(
+                        &editor,
+                        Path::new(""),
+                        &[],
+                        None,
+                        Links::Label,
+                        &paint,
+                        &|_| Vec::new(),
+                    )
+                    .debug_selector(|| "signed-body".to_owned()),
                 )
-                .debug_selector(|| "signed-body".to_owned())
             }
         }
 
@@ -10580,7 +10607,7 @@ mod tests {
         let [super::Piece::Drawn(strong)] = pieces.0.as_mut_slice() else {
             panic!("expected styled emphasis");
         };
-        let style = strong.style().text.as_ref().unwrap();
+        let style = &strong.style().text;
         assert_eq!(style.font_weight, Some(colors.strong()));
         assert_eq!(style.font_family, None);
     }
@@ -11381,12 +11408,14 @@ mod tests {
             stroke if stroke.chars().count() == 1 => (stroke, Some(stroke)),
             stroke => (stroke, None),
         };
-        let mut keystroke = gpui::Keystroke::parse(stroke).unwrap();
+        let mut keystroke =
+            gpui::Keystroke::parse_with_os(stroke, gpui::OperatingSystem::Linux).unwrap();
         keystroke.key_char = typed.map(str::to_string);
         view.on_key(
             &gpui::KeyDownEvent {
                 keystroke,
                 is_held: false,
+                prefer_character_input: false,
             },
             cx,
         );
@@ -11590,7 +11619,8 @@ mod tests {
     fn paste_keys_are_recognized() {
         use super::Paste;
         let paste = |stroke: &str| {
-            let stroke = gpui::Keystroke::parse(stroke).unwrap();
+            let stroke =
+                gpui::Keystroke::parse_with_os(stroke, gpui::OperatingSystem::Linux).unwrap();
             Paste::from_key(&stroke.key, &stroke.modifiers)
         };
         assert_eq!(paste("ctrl-v"), Some(Paste::Rich));

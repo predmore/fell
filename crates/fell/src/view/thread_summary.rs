@@ -200,7 +200,7 @@ impl Inbox {
                                     .as_ref()
                                     .is_some_and(|card| card.focus == focus)
                             {
-                                window.focus(&focus);
+                                window.focus(&focus, cx);
                             }
                         });
                     });
@@ -434,7 +434,7 @@ impl Inbox {
                     inbox
                         .session
                         .show_toast("That citation is no longer available", false);
-                    window.focus(&inbox.focus);
+                    window.focus(&inbox.focus, cx);
                 }
                 cx.notify();
             });
@@ -524,9 +524,9 @@ pub(super) fn render(
                         && !key.modifiers.platform
                     {
                         if key.modifiers.shift {
-                            window.focus_prev();
+                            window.focus_prev(cx);
                         } else {
-                            window.focus_next();
+                            window.focus_next(cx);
                         }
                     } else if key.modifiers == gpui::Modifiers::default()
                         && matches!(key.key.as_str(), "escape" | "r")
@@ -534,14 +534,14 @@ pub(super) fn render(
                         if !event.is_held {
                             if key.key == "escape" {
                                 inbox.toggle_summary(cx);
-                                window.focus(&inbox.focus);
+                                window.focus(&inbox.focus, cx);
                             } else {
                                 inbox.run_summary(true, cx);
                             }
                         }
                     } else {
                         if super::key_from(key).is_some() {
-                            window.focus(&inbox.focus);
+                            window.focus(&inbox.focus, cx);
                         }
                         return;
                     }
@@ -579,7 +579,7 @@ pub(super) fn render(
                                             card.error =
                                                 Some(SummaryError::Runner(AiError::Cancelled));
                                         }
-                                        window.focus(&card.focus);
+                                        window.focus(&card.focus, cx);
                                         cx.notify();
                                     }
                                 },
@@ -598,7 +598,7 @@ pub(super) fn render(
                                 &inbox,
                                 |inbox, window, cx| {
                                     if let Some(card) = &inbox.summary.card {
-                                        window.focus(&card.focus);
+                                        window.focus(&card.focus, cx);
                                     }
                                     inbox.run_summary(true, cx);
                                 },
@@ -613,7 +613,7 @@ pub(super) fn render(
                             &inbox,
                             |inbox, window, cx| {
                                 inbox.toggle_summary(cx);
-                                window.focus(&inbox.focus);
+                                window.focus(&inbox.focus, cx);
                             },
                         )),
                 ),
@@ -773,7 +773,7 @@ mod tests {
             .update(&mut app, |inbox, window, cx| {
                 inbox.account_id = crate::fixtures::fixture_account().id;
                 inbox.session.pane = Pane::Conversation;
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.set_global(InboxWindow(window.window_handle()));
                 cx.notify();
                 inbox.store.seed_citation_mail()
@@ -786,7 +786,7 @@ mod tests {
     fn draw(app: &mut TestAppContext, window: WindowHandle<Inbox>) {
         let handle: AnyWindowHandle = window.into();
         handle
-            .update(app, |_, window, cx| window.draw(cx).clear())
+            .update(app, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
     }
 
@@ -828,11 +828,11 @@ mod tests {
         draw(&mut app, window);
         let handle: AnyWindowHandle = window.into();
         window
-            .update(&mut app, |inbox, window, _| {
+            .update(&mut app, |inbox, window, cx| {
                 let card = inbox.summary.card.as_ref().unwrap();
                 assert!(card.pending.is_none());
                 assert!(card.saved.is_none());
-                window.focus(&card.focus);
+                window.focus(&card.focus, cx);
             })
             .unwrap();
         app.simulate_keystrokes(handle, "escape");
@@ -1029,7 +1029,7 @@ mod tests {
                     pending: None,
                     error: None,
                 });
-                window.focus(&focus);
+                window.focus(&focus, cx);
                 cx.notify();
                 (source, source_row)
             })

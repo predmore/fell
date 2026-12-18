@@ -233,8 +233,8 @@ pub(super) struct Repeat {
 #[derive(Default)]
 pub(super) struct Registers {
     pub unnamed: Option<Register>,
-    pub clipboard_at_write: Option<gpui::ClipboardCheckpoint>,
-    pub clipboard: Option<(gpui::ClipboardCheckpoint, Register)>,
+    pub clipboard_at_write: Option<crate::platform::ClipboardCheckpoint>,
+    pub clipboard: Option<(crate::platform::ClipboardCheckpoint, Register)>,
     pub primary: Option<(gpui::ClipboardItem, Register)>,
     pub pending: Option<Pending>,
     pub naming: bool,
@@ -267,13 +267,13 @@ impl Registers {
             Source::Default => self.unnamed.as_ref().filter(|_| {
                 self.clipboard_at_write
                     .as_ref()
-                    .is_none_or(|checkpoint| cx.clipboard_matches(checkpoint))
+                    .is_none_or(|checkpoint| crate::platform::clipboard_matches(checkpoint, cx))
             }),
             Source::Unnamed => self.unnamed.as_ref(),
             Source::Clipboard => self
                 .clipboard
                 .as_ref()
-                .filter(|(checkpoint, _)| cx.clipboard_matches(checkpoint))
+                .filter(|(checkpoint, _)| crate::platform::clipboard_matches(checkpoint, cx))
                 .map(|(_, value)| value),
             Source::Primary => self
                 .primary

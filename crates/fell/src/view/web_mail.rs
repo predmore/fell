@@ -171,14 +171,6 @@ struct WarmMailLayout {
     next: usize,
 }
 
-impl IntoElement for WarmMailLayout {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl gpui::Element for WarmMailLayout {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -2799,7 +2791,7 @@ impl Inbox {
     pub(super) fn scroll_wide_web(
         &mut self,
         id: &str,
-        event: &gpui::ScrollWheelEvent,
+        event: &gpui::ScrollEvent,
         cx: &mut Context<Self>,
     ) {
         if self.session.overlay != super::Overlay::None
@@ -3379,7 +3371,7 @@ fn prompt_layer(
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme.background)))
                     .on_click(cx.listener(move |inbox, _, window: &mut Window, cx| {
-                        window.focus(&inbox.focus);
+                        window.focus(&inbox.focus, cx);
                         inbox.click_html_action(&message_id, action, cx);
                     }))
             })
@@ -3480,7 +3472,7 @@ mod tests {
             })
             .unwrap();
 
-        view.update(|window, app| window.draw(app).clear());
+        view.update(|window, app| window.draw(app).clear(app));
         assert!(
             allowed.load(Ordering::Acquire),
             "the same reader still owns the request"
@@ -3491,7 +3483,7 @@ mod tests {
                 inbox.session.cursor_id = Some("other-thread".into());
             })
             .unwrap();
-        view.update(|window, app| window.draw(app).clear());
+        view.update(|window, app| window.draw(app).clear(app));
         assert!(
             !allowed.load(Ordering::Acquire),
             "leaving the thread cancels the request"
@@ -3534,7 +3526,7 @@ mod tests {
             })
             .unwrap();
 
-        view.update(|window, app| window.draw(app).clear());
+        view.update(|window, app| window.draw(app).clear(app));
         handle
             .update(&mut app, |inbox, _, _| {
                 let body = inbox.web_mail.shown.get("newer");
@@ -4873,7 +4865,7 @@ mod tests {
                 }
             })
             .unwrap();
-        view.update(|window, app| window.draw(app).clear());
+        view.update(|window, app| window.draw(app).clear(app));
         let header = |inbox: &Inbox| {
             ScrollAnchor::capture_message(&inbox.conv_scroll, 1, inbox.conv_message_start)
                 .expect("cursor header is visible")
@@ -4915,7 +4907,7 @@ mod tests {
                 before
             })
             .unwrap();
-        view.update(|window, app| window.draw(app).clear());
+        view.update(|window, app| window.draw(app).clear(app));
         let from = handle
             .update(&mut app, |inbox, _, _| {
                 assert!(
@@ -4956,7 +4948,7 @@ mod tests {
                     }
                 })
                 .unwrap();
-            view.update(|window, app| window.draw(app).clear());
+            view.update(|window, app| window.draw(app).clear(app));
             let y = handle
                 .update(&mut app, |inbox, _, _| header(inbox))
                 .unwrap();
@@ -4968,7 +4960,7 @@ mod tests {
         if follow_after_opening {
             let former_end = handle
                 .update(&mut app, |inbox, _, _| {
-                    let end = inbox.conv_scroll.max_offset().height;
+                    let end = inbox.conv_scroll.max_offset().y;
                     assert_eq!(inbox.conv_scroll.offset().y, -end);
                     let shown = &inbox.web_mail.shown["newer"];
                     assert!(!shown.frame(inbox.frame_now).animating());
@@ -4983,7 +4975,7 @@ mod tests {
                     end
                 })
                 .unwrap();
-            view.update(|window, app| window.draw(app).clear());
+            view.update(|window, app| window.draw(app).clear(app));
             handle
                 .update(&mut app, |inbox, _, _| {
                     let now = inbox.motion.clock.now();
@@ -4991,10 +4983,10 @@ mod tests {
                     shown.fade = Some(Transition::new(now - motion::FADE / 2, motion::FADE));
                 })
                 .unwrap();
-            view.update(|window, app| window.draw(app).clear());
+            view.update(|window, app| window.draw(app).clear(app));
             handle
                 .update(&mut app, |inbox, _, _| {
-                    let end = inbox.conv_scroll.max_offset().height;
+                    let end = inbox.conv_scroll.max_offset().y;
                     assert!(end > former_end);
                     assert_eq!(
                         inbox.conv_scroll.offset().y,
@@ -5127,7 +5119,7 @@ mod tests {
                     .web_mail
                     .preferences
                     .insert("older@example.test".into(), (Some(true), false));
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.notify();
             })
             .unwrap();
@@ -5228,7 +5220,7 @@ mod tests {
                 );
                 inbox.session.messages.push(tail);
                 inbox.release_landing();
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.notify();
             })
             .unwrap();
@@ -5240,7 +5232,7 @@ mod tests {
                 assert_eq!(inbox.session.message_cursor, 1);
                 assert_eq!(reading_key_target(&inbox.session), Some("older"));
                 assert_eq!(inbox.conv_scroll.offset().y, px(0.));
-                assert!(inbox.conv_scroll.max_offset().height > px(0.));
+                assert!(inbox.conv_scroll.max_offset().y > px(0.));
                 let viewport = inbox.conv_scroll.bounds();
                 let original_y = selected_y(inbox);
                 assert!(original_y > viewport.top() && original_y < viewport.bottom());
@@ -5323,7 +5315,7 @@ mod tests {
                         )));
                 }
                 inbox.land_on_reader();
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.notify();
             })
             .unwrap();
@@ -5337,12 +5329,12 @@ mod tests {
                 if selected == 0 {
                     assert_eq!(y, inbox.conv_scroll.bounds().top());
                     assert_eq!(inbox.conv_scroll.offset().y, px(0.));
-                    assert!(inbox.conv_scroll.max_offset().height > px(0.));
+                    assert!(inbox.conv_scroll.max_offset().y > px(0.));
                 } else {
                     assert!(y > inbox.conv_scroll.bounds().top());
                     assert_eq!(
                         inbox.conv_scroll.offset().y,
-                        -inbox.conv_scroll.max_offset().height
+                        -inbox.conv_scroll.max_offset().y
                     );
                 }
                 let message = &inbox.session.messages[selected];
@@ -5385,7 +5377,10 @@ mod tests {
                 (y, height, message.id.clone(), snapshot_id)
             })
             .unwrap();
-        app.dispatch_keystroke(window.into(), gpui::Keystroke::parse(binding).unwrap());
+        app.dispatch_keystroke(
+            window.into(),
+            gpui::Keystroke::parse_with_os(binding, gpui::OperatingSystem::Linux).unwrap(),
+        );
         for elapsed in [RENDERER_CHANGE / 2, RENDERER_CHANGE] {
             window
                 .update(&mut app, |inbox, _, cx| {
@@ -6109,7 +6104,7 @@ mod tests {
     }
 
     fn shift_wheel_over_wide_card(start_at_edge: bool) -> (f32, gpui::Pixels) {
-        use gpui::{Entity, Modifiers, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent};
+        use gpui::{Entity, Modifiers, Render, ScrollDelta, ScrollEvent, ScrollHandle};
         use gpui::{VisualTestContext, point};
 
         struct ReaderScroll {
@@ -6134,7 +6129,7 @@ mod tests {
                         div()
                             .flex_none()
                             .h(px(800.))
-                            .on_scroll_wheel(move |event, _, cx| {
+                            .on_scroll(move |event, _, cx| {
                                 inbox.update(cx, |inbox, cx| {
                                     split_view(inbox);
                                     let now = inbox.motion.clock.now();
@@ -6164,16 +6159,16 @@ mod tests {
             start_at_edge,
         });
         let mut view = VisualTestContext::from_window(*scroller, &app);
-        view.update(|window, app| window.draw(app).clear());
-        assert!(scroll.max_offset().height >= px(40.));
-        view.simulate_event(ScrollWheelEvent {
+        view.update(|window, app| window.draw(app).clear(app));
+        assert!(scroll.max_offset().y >= px(40.));
+        view.simulate_event(ScrollEvent {
             position: point(px(50.), px(50.)),
             delta: ScrollDelta::Pixels(point(px(-2.), px(-40.))),
             modifiers: Modifiers {
                 shift: true,
                 ..Modifiers::default()
             },
-            ..ScrollWheelEvent::default()
+            ..ScrollEvent::default()
         });
 
         (
@@ -6200,7 +6195,7 @@ mod tests {
             })
             .unwrap();
         let mut view = VisualTestContext::from_window(*handle, &app);
-        view.update(|window, app| window.draw(app).clear());
+        view.update(|window, app| window.draw(app).clear(app));
         handle
             .update(&mut app, |inbox, _, cx| {
                 assert_eq!(reading_key_target(&inbox.session), Some("newer"));

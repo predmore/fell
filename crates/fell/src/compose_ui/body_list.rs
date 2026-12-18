@@ -9,6 +9,8 @@ use super::*;
 
 const OVERSCAN: Pixels = px(120.);
 const ESTIMATED_ROW_HEIGHT: Pixels = px(20.);
+/// Splices of more rows than this give the new rows an estimated height.
+const ESTIMATE_AFTER_SPLICE: usize = 8;
 const STYLE_CACHE_SIZE: usize = 256;
 // Bound the work for a pasted paragraph with thousands of source lines.
 const PARAGRAPH_LINES_PER_ITEM: usize = 32;
@@ -380,15 +382,19 @@ struct CaretSeek {
     align_bottom: bool,
 }
 
+impl BodyList {
+    /// Replace every row. Unmeasured rows reserve an estimated height, so
+    /// wheel scrolling after a distant caret jump does not skip them.
+    fn reset_rows(&self, count: usize) {
+        self.list
+            .reset_with_uniform_height(count, ESTIMATED_ROW_HEIGHT);
+    }
+}
+
 impl Default for BodyList {
     fn default() -> Self {
         Self {
-            list: gpui::ListState::new_with_estimated_item_height(
-                0,
-                gpui::ListAlignment::Top,
-                OVERSCAN,
-                ESTIMATED_ROW_HEIGHT,
-            ),
+            list: gpui::ListState::new(0, gpui::ListAlignment::Top, OVERSCAN),
             state: RefCell::new(State {
                 draft: "".into(),
                 raw: false,
@@ -435,7 +441,7 @@ impl BodyList {
                 glide: None,
                 clock: motion::Clock::default(),
             };
-            self.list.reset(0);
+            self.reset_rows(0);
             self.seek.set(None);
         }
 
@@ -611,7 +617,7 @@ impl BodyList {
         .filter(|_| state.raw == compose.raw);
         state.caret = caret_position;
         if state.raw != compose.raw {
-            self.list.reset(rows.len());
+            self.reset_rows(rows.len());
         } else if state.rows.as_ref() != rows {
             let prefix = state
                 .rows
@@ -626,10 +632,18 @@ impl BodyList {
                 .take_while(|(a, b)| a == b)
                 .count();
             let top = self.list.logical_scroll_top();
-            self.list.splice(
-                prefix..state.rows.len() - suffix,
-                rows.len() - prefix - suffix,
-            );
+            let inserted = rows.len() - prefix - suffix;
+            self.list
+                .splice(prefix..state.rows.len() - suffix, inserted);
+            if inserted > ESTIMATE_AFTER_SPLICE {
+                // Rows the list has not measured count as zero height, so
+                // wheel scrolling would skip them. GPUI's estimate covers
+                // every unmeasured row; this walks every row, so only a
+                // large splice pays for it.
+                self.list
+                    .clone()
+                    .with_uniform_item_height(ESTIMATED_ROW_HEIGHT);
+            }
             if let Some(item_ix) = top_row.and_then(|row| row_slot(&rows, row, signature)) {
                 self.list.scroll_to(gpui::ListOffset { item_ix, ..top });
             }
@@ -735,7 +749,15 @@ impl BodyList {
                 signature_swap: compose.identity_display.footer(),
                 line_styles: Some(&compose.body_list.styles),
                 interactive: true,
-                follow_caret: follow || retry.is_some(),
+                follow_caret: (follow || retry.is_some()).then(|| {
+                    if align_bottom {
+                        // The list's py_2 padding is not part of its content.
+                        let padding = gpui::rems(0.5).to_pixels(window.rem_size()) * 2.;
+                        super::CaretFollow::Bottom(viewport.height - padding)
+                    } else {
+                        super::CaretFollow::Reveal
+                    }
+                }),
                 selection,
             };
             let row = match rows[index] {
@@ -928,12 +950,7 @@ impl BodyList {
                 .absolute()
                 .inset_0(),
             )
-            .child(
-                list.with_bottom_aligned_autoscroll(align_bottom)
-                    .flex_1()
-                    .min_h_0()
-                    .py_2(),
-            )
+            .child(list.flex_1().min_h_0().py_2())
             .children(missing.map(|index| {
                 gpui::canvas(
                     move |bounds, window, _| {
@@ -1377,7 +1394,7 @@ mod tests {
     #[test]
     fn scrolling_across_unmeasured_rows_keeps_the_source_anchor() {
         let body = BodyList::default();
-        body.list.reset(5_000);
+        body.reset_rows(5_000);
         body.list.scroll_to(gpui::ListOffset {
             item_ix: 4_900,
             offset_in_item: px(0.),

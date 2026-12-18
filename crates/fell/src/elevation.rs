@@ -15,6 +15,7 @@ pub(crate) fn shadow(theme: &Theme, opacity: f32) -> BoxShadow {
         offset: point(px(0.), px(8.)),
         blur_radius: px(24.),
         spread_radius: px(-4.),
+        inset: false,
     }
 }
 

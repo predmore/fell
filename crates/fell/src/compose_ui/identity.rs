@@ -398,7 +398,7 @@ impl SenderLine {
             }))
             .children(self.address.map(|address| {
                 div()
-                    .flex_shrink()
+                    .flex_shrink(1.)
                     .whitespace_nowrap()
                     .text_color(rgb(address_color))
                     .child(address)

@@ -1,10 +1,10 @@
-//! The touchpad momentum math in Fell's GPUI patch
-//! (`vendor/gpui/src/kinetic_scroll.rs`), driven with synthetic finger
+//! The touchpad momentum math in Fell's GPUI Linux backend patch
+//! (`vendor/gpui_platform_linux/src/kinetic_scroll.rs`), driven with synthetic finger
 //! sequences. GPUI is not a workspace member, so tests inside it would not run.
 
 use std::time::{Duration, Instant};
 
-use gpui::kinetic_scroll::{
+use gpui_platform_linux::kinetic_scroll::{
     Coast, DECAY, IDLE_LIFT_MS, KineticScroll, MAX_FLING_VELOCITY, STOP_VELOCITY, VelocityTracker,
 };
 

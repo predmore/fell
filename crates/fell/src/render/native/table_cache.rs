@@ -283,14 +283,6 @@ struct ColdLayout {
     state: CacheState,
 }
 
-impl IntoElement for LargeTable {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for LargeTable {
     type RequestLayoutState = LargeTableFrame;
     type PrepaintState = ();
@@ -468,14 +460,6 @@ struct VisibleRows {
     cached: Rc<CachedLayout>,
 }
 
-impl IntoElement for VisibleRows {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for VisibleRows {
     type RequestLayoutState = ();
     type PrepaintState = Vec<(usize, AnyElement)>;
@@ -544,6 +528,14 @@ impl Element for VisibleRows {
                 || interactive && row.links.iter().any(|link| link.focused(window)))
             {
                 locate_links();
+                // The row is not built, but Tab still stops at its links in
+                // document order.
+                if interactive && !row.links.is_empty() {
+                    let mut stops = links::tab_stops(&row.links);
+                    let none = gpui::AvailableSpace::Definite(px(0.));
+                    stops.prepaint_as_root(origin, size(none, none), window, cx);
+                    visible.push((index, stops));
+                }
                 continue;
             }
             replay(&rows[skipped..index]);
@@ -600,23 +592,10 @@ impl Element for VisibleRows {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if !self.table.layout.links {
-            for (_, row) in rows {
-                row.paint(window, cx);
-            }
-            return;
-        }
-        // Div registers focus handles during paint. Interleave the stops for
-        // unbuilt rows with the painted rows to preserve document order.
-        let mut rendered = rows.iter_mut().peekable();
-        for (index, cached) in self.cached.rows.iter().enumerate() {
-            if let Some((_, row)) = rendered.next_if(|(shown, _)| *shown == index) {
-                row.paint(window, cx);
-            } else {
-                for link in cached.links.iter() {
-                    link.register(window);
-                }
-            }
+        // Div registers focus handles during paint, so rows and the tab
+        // stops of unbuilt rows paint in document order.
+        for (_, row) in rows {
+            row.paint(window, cx);
         }
     }
 }

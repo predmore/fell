@@ -46,12 +46,12 @@ use fell_core::{
 use fell_render::ReaderText;
 use futures::StreamExt;
 use gpui::{
-    App, Application, AvailableSpace, Bounds, Context, ElementId, FocusHandle, FontWeight,
-    HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, StyledText, TextStyle,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions, div, point,
-    prelude::*, px, rgb, rgba, size, uniform_list,
+    App, AvailableSpace, Bounds, Context, ElementId, FocusHandle, FontWeight, HighlightStyle,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle, ScrollStrategy,
+    SharedString, StatefulInteractiveElement, Styled, StyledText, TextStyle, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, rgb,
+    rgba, size, uniform_list,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -113,7 +113,7 @@ pub fn run(
         return Ok(());
     };
     fell_core::diagnostic!(INFO, "Opening inbox");
-    Application::new().run(move |cx: &mut App| {
+    crate::platform::application().run(move |cx: &mut App| {
         let trace = trace_start.and_then(|start| match UiTrace::open(start) {
             Ok(trace) => Some(trace),
             Err(error) => {
@@ -150,43 +150,51 @@ pub fn run(
             show: true,
             ..Default::default()
         };
-        let view = if startup.account_missing && !demo {
-            cx.open_window(options, |window, cx| {
-                if let Some(trace) = &trace {
-                    trace.window_created(window);
-                }
-                cx.new(|cx| crate::onboarding::Onboarding::new(window, cx))
-            })
-            .map(gpui::AnyWindowHandle::from)
-        } else {
-            cx.open_window(options, |window, cx| {
-                if let Some(trace) = &trace {
-                    trace.window_created(window);
-                }
-                cx.new(|cx| accounts::AccountWindow::new(startup, demo, None, window, cx))
-            })
-            .map(gpui::AnyWindowHandle::from)
-        };
-        match view {
-            Ok(view) => {
-                cx.on_window_closed(move |cx| {
-                    if cx.windows().contains(&view) {
-                        if let Some(inbox) = cx.try_global::<InboxWindow>().copied() {
-                            inbox.update(cx, |inbox, cx| {
-                                if inbox.motion.has_pending_messages() {
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    } else if let Some(trace) = &trace {
-                        trace.finish();
+        let created = trace.clone();
+        let view: gpui::Task<gpui::Result<gpui::AnyWindowHandle>> =
+            if startup.account_missing && !demo {
+                let opening = cx.open_window(options, move |window, cx| {
+                    if let Some(trace) = &created {
+                        trace.window_created(window);
                     }
-                })
-                .detach();
-            }
-            Err(_) => fell_core::diagnostic!(ERROR, "Could not open inbox window"),
-        }
-        cx.activate(true);
+                    cx.new(|cx| crate::onboarding::Onboarding::new(window, cx))
+                });
+                cx.spawn(async move |_| opening.await.map(Into::into))
+            } else {
+                let opening = cx.open_window(options, move |window, cx| {
+                    if let Some(trace) = &created {
+                        trace.window_created(window);
+                    }
+                    cx.new(|cx| accounts::AccountWindow::new(startup, demo, None, window, cx))
+                });
+                cx.spawn(async move |_| opening.await.map(Into::into))
+            };
+        cx.spawn(async move |cx| {
+            let view = view.await;
+            cx.update(|cx| {
+                match view {
+                    Ok(view) => {
+                        cx.on_window_closed(move |cx, _| {
+                            if cx.windows().contains(&view) {
+                                if let Some(inbox) = cx.try_global::<InboxWindow>().copied() {
+                                    inbox.update(cx, |inbox, cx| {
+                                        if inbox.motion.has_pending_messages() {
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            } else if let Some(trace) = &trace {
+                                trace.finish();
+                            }
+                        })
+                        .detach();
+                    }
+                    Err(_) => fell_core::diagnostic!(ERROR, "Could not open inbox window"),
+                }
+                cx.activate(true);
+            });
+        })
+        .detach();
     });
     Ok(())
 }
@@ -310,7 +318,7 @@ pub(crate) fn compose_agent_panel(account: &fell_core::AccountId, cx: &mut App) 
                 } else {
                     inbox.session.toggle_agent_panel();
                 }
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 inbox.apply_step(Step::default(), before, cx);
             });
             window.activate_window();
@@ -1300,7 +1308,7 @@ impl Inbox {
             SyncKind::LocalOffline
         };
         let motion = Motion::for_preference(values.reduce_motion);
-        gpui::set_kinetic_scrolling(values.touchpad_momentum);
+        gpui_platform_linux::set_kinetic_scrolling(values.touchpad_momentum);
         let mut session = Session::new(name, email, initial, startup.keymap);
         session.loading = true;
         session.read_dwell_ms = values.read_dwell_ms;
@@ -3006,7 +3014,7 @@ impl Inbox {
         // From the rows now in the list, not the last layout, which may
         // predate both the new rows and a density change.
         let max = state.last_item_size.map_or_else(
-            || f32::from(handle.max_offset().height) + rows.max(0) as f32 * row,
+            || f32::from(handle.max_offset().y) + rows.max(0) as f32 * row,
             |size| (self.session.threads.len() as f32 * row - f32::from(size.item.height)).max(0.0),
         );
         let next = (f32::from(offset.y) - rows as f32 * row).clamp(-max, 0.0);
@@ -3922,7 +3930,7 @@ impl Inbox {
         if downloaded && self.reveal != Reveal::Preview && self.body_landing.is_none() {
             self.reveal.body_changed(
                 self.conv_layout_current
-                    && present::conversation_fits(f32::from(self.conv_scroll.max_offset().height)),
+                    && present::conversation_fits(f32::from(self.conv_scroll.max_offset().y)),
             );
         }
         self.body_refresh.messages = Some((messages, generation));
@@ -5661,7 +5669,7 @@ impl Inbox {
         let participants =
             ThreadParticipants::new(&self.session.messages, &self.session.account_email);
         let offset = f32::from(clamped_offset(&self.conv_scroll));
-        let max = f32::from(self.conv_scroll.max_offset().height);
+        let max = f32::from(self.conv_scroll.max_offset().y);
         let at_default_landing = layout.message_cursor
             == self.session.messages.len().saturating_sub(1)
             && (present::conversation_fits(max)
@@ -5889,7 +5897,7 @@ impl Inbox {
             // Prepare the edited field as soon as input dispatch has
             // released the inbox entity. GPUI presents the prepared scene
             // on its normal frame callback.
-            window.defer(cx, |window, cx| window.draw(cx).clear());
+            window.defer(cx, |window, cx| window.draw(cx).clear(cx));
             return;
         }
         if self.agent_panel_key(event, window, cx) {
@@ -5944,7 +5952,7 @@ impl Inbox {
             if key == KeyId::Escape && self.web_mail.pan_focused() {
                 self.web_mail.pan_focus = None;
                 self.web_mail.settle_pans();
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -5979,7 +5987,7 @@ impl Inbox {
                 "escape" if !self.focus.is_focused(window) => {
                     self.reader_links.pending = None;
                     self.reader_links.clear_hover();
-                    window.focus(&self.focus);
+                    window.focus(&self.focus, cx);
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -6009,7 +6017,10 @@ impl Inbox {
         }
         let trace = cx.try_global::<UiTrace>().cloned();
         if let Some(log) = &self.frames {
-            log.borrow_mut().key(started, event.keystroke.unparse());
+            log.borrow_mut().key(
+                started,
+                event.keystroke.unparse(gpui::OperatingSystem::Linux),
+            );
         }
         // Input never waits on an animation.
         self.account_arrival = None;
@@ -6020,7 +6031,7 @@ impl Inbox {
         if self.session.overlay == Overlay::None && self.session.chord.is_empty() {
             self.remember_focused_link(window, cx);
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         if self.session.overlay == Overlay::Help {
             let now = self.motion.clock.now();
             self.help_scroll.prepare(now, || {
@@ -6646,7 +6657,7 @@ impl Inbox {
 
     /// The conversation viewport is scrolled to its end (or does not scroll).
     fn conversation_at_bottom(&self) -> bool {
-        let max = f32::from(self.conv_scroll.max_offset().height);
+        let max = f32::from(self.conv_scroll.max_offset().y);
         let offset = f32::from(self.conv_scroll.offset().y);
         present::conversation_fits(max) || offset <= -max + 24.0
     }
@@ -6696,7 +6707,7 @@ impl Inbox {
         if !self.search_conversation_live() {
             return;
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         self.cancel_pending_keys(cx);
         self.focus_message(index);
         if self.session.fold_message(action) {
@@ -6946,7 +6957,7 @@ impl Inbox {
                 };
                 let view = self.conv_scroll.bounds();
                 let offset = f32::from(self.conv_scroll.offset().y);
-                let max = f32::from(self.conv_scroll.max_offset().height);
+                let max = f32::from(self.conv_scroll.max_offset().y);
                 if let Some(to) = present::offset_to_show_message(
                     (item.top().into(), item.bottom().into()),
                     (view.top().into(), view.bottom().into()),
@@ -7060,7 +7071,7 @@ impl Inbox {
         };
         let view = self.conv_scroll.bounds();
         let offset = f32::from(self.conv_scroll.offset().y);
-        let max = f32::from(self.conv_scroll.max_offset().height);
+        let max = f32::from(self.conv_scroll.max_offset().y);
         let target =
             present::offset_to_message_top(f32::from(item.top()), f32::from(view.top()), max);
         self.glide_conversation(offset, target);
@@ -7101,7 +7112,7 @@ impl Inbox {
             item_bounds.push((f32::from(bounds.top()), f32::from(bounds.bottom())));
             index += 1;
         }
-        let max = f32::from(self.conv_scroll.max_offset().height);
+        let max = f32::from(self.conv_scroll.max_offset().y);
         let measured_y = f32::from(measured.y);
         let mut next_y = (measured_y - delta).clamp(-max, 0.0);
         let top = present::message_after_page(&item_bounds, scrollport_top, measured_y, next_y)
@@ -8571,7 +8582,7 @@ struct Shown<'a> {
     /// What the conversation's bodies animate this frame.
     conv: ConvFrame,
     reader: ReaderLayout,
-    cached_preview: Option<(u64, gpui::AnyView)>,
+    cached_preview: Option<(u64, gpui::ViewElement<gpui::AnyView>)>,
     list: ListContent,
     status_labels: StatusLabelsFrame,
     frame_readout: Option<frame_readout::Frame>,
@@ -8638,7 +8649,7 @@ struct ListContent {
     leaving_banner: Option<(Banner, f32)>,
     leaving: Option<(Arc<[LeavingRow]>, f32)>,
     folder_arriving: Option<f32>,
-    cached_results: Option<(u64, gpui::AnyView)>,
+    cached_results: Option<(u64, gpui::ViewElement<gpui::AnyView>)>,
     legacy_account_actions: Option<[bool; 2]>,
     /// The rows' height and line spacing this frame.
     rows: Rows,
@@ -8797,44 +8808,41 @@ impl ReaderTailPadding {
 /// The observer is painted before the scroll pane, so it runs after that
 /// pane in the bubble phase. Clamping here uses its current layout.
 fn observe_wheel(scroll: ScrollHandle, showing: bool, cx: &mut Context<Inbox>) -> impl IntoElement {
-    use gpui::{DispatchPhase, ScrollWheelEvent};
+    use gpui::{DispatchPhase, ScrollEvent};
 
     let inbox = cx.entity().downgrade();
     gpui::canvas(
         |_, _, _| (),
         move |_, (), window, _| {
             let mut before = px(0.);
-            window.on_mouse_event(
-                move |event: &ScrollWheelEvent, phase, window, cx| match phase {
-                    DispatchPhase::Capture => before = clamped_offset(&scroll),
-                    DispatchPhase::Bubble => {
-                        if accounts::active_inbox(window, cx)
-                            .is_some_and(|active| active.downgrade() != inbox)
-                        {
-                            return;
-                        }
-                        let over_reader = showing && scroll.bounds().contains(&event.position);
-                        let moved = clamped_offset(&scroll) != before;
-                        let _ = inbox.update(cx, |inbox, cx| {
-                            if inbox.reveal == Reveal::Preview
-                                && inbox.session.overlay == Overlay::None
-                            {
-                                inbox.reader_took_over(false);
-                            } else if over_reader && inbox.session.overlay == Overlay::None {
-                                if !moved {
-                                    return;
-                                }
-                                inbox.reader_links.clear_hover();
-                                inbox.reader_took_over(false);
-                            } else {
-                                inbox.reveal.cancel_pending();
-                            }
-                            inbox.motion.cancel_glides();
-                            cx.notify();
-                        });
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| match phase {
+                DispatchPhase::Capture => before = clamped_offset(&scroll),
+                DispatchPhase::Bubble => {
+                    if accounts::active_inbox(window, cx)
+                        .is_some_and(|active| active.downgrade() != inbox)
+                    {
+                        return;
                     }
-                },
-            );
+                    let over_reader = showing && scroll.bounds().contains(&event.position);
+                    let moved = clamped_offset(&scroll) != before;
+                    let _ = inbox.update(cx, |inbox, cx| {
+                        if inbox.reveal == Reveal::Preview && inbox.session.overlay == Overlay::None
+                        {
+                            inbox.reader_took_over(false);
+                        } else if over_reader && inbox.session.overlay == Overlay::None {
+                            if !moved {
+                                return;
+                            }
+                            inbox.reader_links.clear_hover();
+                            inbox.reader_took_over(false);
+                        } else {
+                            inbox.reveal.cancel_pending();
+                        }
+                        inbox.motion.cancel_glides();
+                        cx.notify();
+                    });
+                }
+            });
         },
     )
     .absolute()
@@ -9940,13 +9948,13 @@ fn thread_list(
     // Handle wheel input in capture, before the uniform list consumes the
     // event in bubble. The scroll handle and GPUI's normal delta stay live.
     let folder_wheel = (folder_arriving < 1.0).then(|| {
-        use gpui::{DispatchPhase, HitboxBehavior, ScrollWheelEvent};
+        use gpui::{DispatchPhase, HitboxBehavior, ScrollEvent};
 
         let entity = cx.entity().downgrade();
         gpui::canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |_, hitbox, window, _| {
-                window.on_mouse_event(move |_: &ScrollWheelEvent, phase, window, app| {
+                window.on_mouse_event(move |_: &ScrollEvent, phase, window, app| {
                     if phase == DispatchPhase::Capture && hitbox.should_handle_scroll(window) {
                         let _ = entity.update(app, |inbox, cx| {
                             inbox.motion.settle_folder_switch();
@@ -10486,7 +10494,7 @@ fn thread_list(
     .flex_1()
     .min_h(px(0.))
     .opacity(content.landing_opacity.unwrap_or(1.0))
-    .track_scroll(scroll);
+    .track_scroll(&scroll);
     pane.child(rows.opacity(folder_arriving))
         .children(leaving_banner)
         .children(leaving_rows)
@@ -11119,7 +11127,7 @@ fn render_thread_row(
                     {
                         return;
                     }
-                    window.focus(&inbox.focus);
+                    window.focus(&inbox.focus, cx);
                     inbox.select_thread(id.clone(), cx);
                     cx.notify();
                 }),
@@ -12293,9 +12301,23 @@ fn paint_shaped_text(
         |_, _, _| {},
         move |bounds, _, window, cx| {
             if background {
-                let _ = line.paint_background(bounds.origin, height, window, cx);
+                let _ = line.paint_background(
+                    bounds.origin,
+                    height,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
-            let _ = line.paint(bounds.origin, height, window, cx);
+            let _ = line.paint(
+                bounds.origin,
+                height,
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         },
     )
     .w(width)
@@ -13384,7 +13406,7 @@ fn conversation(
     let title_message = shown.get(message_cursor);
     let focus_title = title_message.filter(|_| selection.is_some()).map(|_| {
         cx.listener(|inbox, _, window, cx| {
-            window.focus(&inbox.focus);
+            window.focus(&inbox.focus, cx);
             inbox.cancel_pending_keys(cx);
             inbox.focus_message(inbox.session.message_cursor);
             cx.notify();
@@ -14437,7 +14459,7 @@ fn earlier_messages(
         div()
             .h(px(1.))
             .w(px(24.))
-            .flex_shrink()
+            .flex_shrink(1.)
             .bg(rgb(theme.border))
     };
     collapsed_message_row(theme, id, cursor, columns)
@@ -14812,21 +14834,23 @@ fn expanded_message_header(
         let identity = [
             (
                 fitted_sender,
+                theme.foreground,
                 sender.as_str(),
                 "sender-name",
                 HeaderPart::Sender,
             ),
             (
                 fitted_email,
+                theme.dimmed,
                 email.as_str(),
                 "sender-address",
                 HeaderPart::SenderAddress,
             ),
         ]
         .into_iter()
-        .filter_map(|(line, full, id, part)| {
+        .filter_map(|(line, color, full, id, part)| {
             line.map(|line| {
-                header_line(line, line_height).when(active && live.0, |line| {
+                header_line(line, rgb(color).into(), line_height).when(active && live.0, |line| {
                     line.selectable(id.into(), part).full_text(full)
                 })
             })
@@ -14901,7 +14925,7 @@ fn expanded_message_header(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, window, cx| {
                 let _ = inbox.update(cx, |inbox, cx| {
-                    window.focus(&inbox.focus);
+                    window.focus(&inbox.focus, cx);
                     inbox.click_html_action(&id, Action::ToggleWebView, cx);
                 });
                 cx.stop_propagation();
@@ -14990,7 +15014,7 @@ fn expanded_message(
                     if !inbox.search_conversation_live() {
                         return;
                     }
-                    window.focus(&inbox.focus);
+                    window.focus(&inbox.focus, cx);
                     inbox.cancel_pending_keys(cx);
                     inbox.focus_message(index);
                     cx.notify();
@@ -15566,7 +15590,7 @@ fn web_message_body(
                     row.cursor(gpui::CursorStyle::PointingHand)
                         .hover(|row| row.text_color(rgb(theme.foreground)))
                         .on_click(cx.listener(move |inbox, _, window, cx| {
-                            window.focus(&inbox.focus);
+                            window.focus(&inbox.focus, cx);
                             inbox.click_html_action(&id, Action::ToggleWebView, cx);
                             cx.stop_propagation();
                         }))
@@ -15592,14 +15616,14 @@ fn web_message_body(
                     let wheel = message.id.clone();
                     let focus = message.id.clone();
                     snapshot
-                        .on_scroll_wheel(cx.listener(move |inbox, event, _, cx| {
+                        .on_scroll(cx.listener(move |inbox, event, _, cx| {
                             inbox.scroll_wide_web(&wheel, event, cx);
                         }))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |inbox, _, window, cx| {
                                 if inbox.focus_wide_web(&focus, cx) {
-                                    window.focus(&inbox.focus);
+                                    window.focus(&inbox.focus, cx);
                                     cx.stop_propagation();
                                 }
                             }),
@@ -16455,7 +16479,7 @@ fn folded_line(
                         if !inbox.search_conversation_live() {
                             return;
                         }
-                        window.focus(&inbox.focus);
+                        window.focus(&inbox.focus, cx);
                         inbox.cancel_pending_keys(cx);
                         inbox.focus_message(index);
                         inbox.session.toggle_quotes(index);
@@ -16575,7 +16599,7 @@ fn recipient_lines(
     let shaped = |text: &str| shape_ui_line(window, &style, text, FontWeight::NORMAL, None);
     let recipient_text = |text: &str, part: Option<(ElementId, HeaderPart)>, round_width| {
         shaped(text).map(|line| {
-            let line = header_line(line, height).inherit_style(round_width);
+            let line = header_line(line, style.color, height).inherit_style(round_width);
             match part.filter(|_| live.0) {
                 Some((id, part)) => line.selectable(id, part),
                 None => line,
@@ -18038,7 +18062,7 @@ fn palette(
                                     return;
                                 }
                                 cx.stop_propagation();
-                                window.focus(&inbox.focus);
+                                window.focus(&inbox.focus, cx);
                                 inbox.reveal.cancel_pending();
                                 if choice.action.reader_only() {
                                     inbox.session.message_cursor = inbox.reader_command_cursor();
@@ -18417,7 +18441,7 @@ fn folder_picker(
                                         return;
                                     }
                                     cx.stop_propagation();
-                                    window.focus(&inbox.focus);
+                                    window.focus(&inbox.focus, cx);
                                     inbox.session.clear_toast();
                                     inbox.session.folder_index = index;
                                     let before = inbox.before_step();
@@ -19746,7 +19770,7 @@ mod tests {
                 inbox.session.loading = false;
             })
             .unwrap();
-        view.update(|window, app| window.draw(app).clear());
+        view.update(|window, app| window.draw(app).clear(app));
         inbox
             .update(&mut app, |inbox, _, _| {
                 inbox.scroll_list_to_cursor();
@@ -19755,7 +19779,7 @@ mod tests {
                 inbox.set_list_offset(viewport / 2.0 - 40.5 * inbox.rows.height);
             })
             .unwrap();
-        view.update(|window, app| window.draw(app).clear());
+        view.update(|window, app| window.draw(app).clear(app));
         let centre = |inbox: &super::Inbox| 40.5 * inbox.rows.height + inbox.list_offset();
         let viewport_offset =
             |inbox: &super::Inbox| inbox.list_viewport().unwrap() / 2.0 - 40.5 * inbox.rows.height;
@@ -19784,7 +19808,7 @@ mod tests {
                     assert_eq!(inbox.rows, density.rows());
                 })
                 .unwrap();
-            view.update(|window, app| window.draw(app).clear());
+            view.update(|window, app| window.draw(app).clear(app));
         }
         // A list at its top stays there when the selection fits.
         inbox
@@ -19834,7 +19858,7 @@ mod tests {
                     inbox.session.loading = false;
                 })
                 .unwrap();
-            view.update(|window, app| window.draw(app).clear());
+            view.update(|window, app| window.draw(app).clear(app));
             inbox
                 .update(&mut app, |inbox, _, cx| {
                     assert!(inbox.list_viewport().unwrap() >= ROW_PX);
@@ -19855,7 +19879,7 @@ mod tests {
                     }
                 })
                 .unwrap();
-            view.update(|window, app| window.draw(app).clear());
+            view.update(|window, app| window.draw(app).clear(app));
             if remaining == 1 {
                 inbox
                     .update(&mut app, |inbox, _, _| {
@@ -19897,7 +19921,7 @@ mod tests {
                 inbox.session.folder_intent = FolderIntent::Move;
             })
             .unwrap();
-        view.update(|window, app| window.draw(app).clear());
+        view.update(|window, app| window.draw(app).clear(app));
         let date_slot = |inbox: &super::Inbox| {
             inbox
                 .painted_list_rows
@@ -19920,14 +19944,14 @@ mod tests {
                 (width, departing)
             })
             .unwrap();
-        view.update(|window, app| window.draw(app).clear());
+        view.update(|window, app| window.draw(app).clear(app));
         inbox
             .update(&mut app, |inbox, _, _| {
                 assert_eq!(date_slot(inbox), before);
                 inbox.motion.list = None;
             })
             .unwrap();
-        view.update(|window, app| window.draw(app).clear());
+        view.update(|window, app| window.draw(app).clear(app));
         inbox
             .update(&mut app, |inbox, _, _| {
                 assert_eq!(date_slot(inbox), before);
@@ -19935,7 +19959,7 @@ mod tests {
                 inbox.session.set_threads(vec![departing, survivor]);
             })
             .unwrap();
-        view.update(|window, app| window.draw(app).clear());
+        view.update(|window, app| window.draw(app).clear(app));
         inbox
             .update(&mut app, |inbox, _, _| assert_eq!(date_slot(inbox), before))
             .unwrap();
@@ -20143,7 +20167,7 @@ mod tests {
                 )
                 .h(px(self.visible as f32 * super::ROW_PX))
                 .w_full()
-                .track_scroll(self.scroll.clone())
+                .track_scroll(&self.scroll)
             }
         }
 
@@ -20167,7 +20191,7 @@ mod tests {
     #[test]
     fn folder_switch_review_scroll_uses_the_live_list_during_the_fade() {
         use gpui::{
-            Context, Entity, Render, ScrollDelta, ScrollStrategy, ScrollWheelEvent, Styled, Window,
+            Context, Entity, Render, ScrollDelta, ScrollEvent, ScrollStrategy, Styled, Window,
             point, px,
         };
 
@@ -20222,7 +20246,7 @@ mod tests {
                 })
                 .unwrap();
             let (_, app) = app.add_window_view(|_, _| FolderListProbe(entity.clone()));
-            app.update(|window, app| window.draw(app).clear());
+            app.update(|window, app| window.draw(app).clear(app));
             let (before, requested) = app.update(|_, cx| {
                 let inbox = entity.read(cx);
                 (inbox.list_offset(), inbox.session.has_fetch())
@@ -20235,7 +20259,7 @@ mod tests {
                 requested, leaving,
                 "register the range even at opacity zero"
             );
-            app.simulate_event(ScrollWheelEvent {
+            app.simulate_event(ScrollEvent {
                 position: point(px(100.), px(35.)),
                 delta: ScrollDelta::Pixels(point(px(0.), px(40.))),
                 ..Default::default()
@@ -21432,7 +21456,7 @@ mod tests {
         let scroll = ScrollHandle::new();
         let cards: AnyWindowHandle = app.add_window(|_, _| Cards(scroll.clone())).into();
         cards
-            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .update(&mut app, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         reader
             .update(&mut app, |inbox, _, _| {
@@ -21525,6 +21549,7 @@ mod tests {
                         &gpui::KeyDownEvent {
                             keystroke: gpui::Keystroke::parse("down").unwrap(),
                             is_held: false,
+                            prefer_character_input: false,
                         },
                         window,
                         cx,
@@ -21544,14 +21569,13 @@ mod tests {
                     gpui::point(bounds.left() + gpui::px(30.), bounds.top() + gpui::px(30.))
                 })
                 .unwrap();
-            gpui::VisualTestContext::from_window(*reader, app).simulate_event(
-                gpui::ScrollWheelEvent {
-                    position,
-                    delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-24.))),
-                    modifiers: gpui::Modifiers::default(),
-                    touch_phase: gpui::TouchPhase::Moved,
-                },
-            );
+            gpui::VisualTestContext::from_window(*reader, app).simulate_event(gpui::ScrollEvent {
+                position,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-24.))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            });
         });
     }
 
@@ -21600,14 +21624,14 @@ mod tests {
                 ));
                 inbox.session.set_messages(messages);
                 inbox.settle_pending_bodies();
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.notify();
             })
             .unwrap();
         let handle: gpui::AnyWindowHandle = reader.into();
         let draw = |app: &mut gpui::TestAppContext| {
             handle
-                .update(app, |_, window, cx| window.draw(cx).clear())
+                .update(app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
             app.run_until_parked();
         };
@@ -21650,7 +21674,7 @@ mod tests {
                 inbox.session.pane = super::Pane::Conversation;
                 inbox.session.message_cursor = inbox.session.messages.len() - 1;
                 let email = inbox.session.messages.last().unwrap().email.clone();
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.notify();
                 email
             })
@@ -21685,7 +21709,10 @@ mod tests {
             // GPUI's simulated IME turns "enter" into a newline. The
             // equivalent "return" keeps the named key for dispatch.
             let key = if key == "enter" { "return" } else { key };
-            app.dispatch_keystroke(inbox.into(), Keystroke::parse(key).unwrap());
+            app.dispatch_keystroke(
+                inbox.into(),
+                Keystroke::parse_with_os(key, gpui::OperatingSystem::Linux).unwrap(),
+            );
         }
     }
 
@@ -21784,7 +21811,7 @@ mod tests {
                 inbox.session.set_messages(vec![focused, newer]);
                 inbox.session.message_cursor = 0;
                 inbox.session.threads[0].subject = "Tide report".into();
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.notify();
             })
             .unwrap();
@@ -21859,7 +21886,7 @@ mod tests {
     fn the_address_picker_copies_the_highlighted_address_on_enter() {
         let (mut app, inbox, _) = visual_reader(&["Body"]);
         inbox
-            .update(&mut app, |inbox, window, _| {
+            .update(&mut app, |inbox, window, cx| {
                 let mut first = inbox.session.messages.last().unwrap().clone();
                 first.id = "first@example.test".into();
                 first.email = "ada@example.test".into();
@@ -21868,7 +21895,7 @@ mod tests {
                 last.id = "last@example.test".into();
                 last.email = "grace@example.test".into();
                 inbox.session.set_messages(vec![first, last]);
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
             })
             .unwrap();
         dispatch_reader_keys(&mut app, inbox, "space y p down enter");
@@ -21925,7 +21952,7 @@ mod tests {
             .unwrap();
         let handle: gpui::AnyWindowHandle = inbox.into();
         handle
-            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .update(&mut app, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         (app, inbox, id)
     }
@@ -21990,7 +22017,7 @@ mod tests {
     fn draw_header_reader(app: &mut gpui::TestAppContext, inbox: gpui::WindowHandle<super::Inbox>) {
         let handle: gpui::AnyWindowHandle = inbox.into();
         handle
-            .update(app, |_, window, cx| window.draw(cx).clear())
+            .update(app, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
     }
 
@@ -22223,6 +22250,7 @@ mod tests {
                     &gpui::KeyDownEvent {
                         keystroke: stroke("space", " ", false),
                         is_held: false,
+                        prefer_character_input: false,
                     },
                     window,
                     cx,
@@ -22325,7 +22353,7 @@ mod tests {
                 let group = &mut message.recipients.as_mut().unwrap().groups[0];
                 group.addresses[0].email = "bea\u{202e}trice@example.test".into();
                 inbox.session.toggle_recipients(0);
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 cx.notify();
             })
             .unwrap();
@@ -23063,6 +23091,7 @@ mod tests {
                         &gpui::KeyDownEvent {
                             keystroke,
                             is_held: false,
+                            prefer_character_input: false,
                         },
                         window,
                         cx,
@@ -23071,7 +23100,7 @@ mod tests {
                 .unwrap();
             let handle: gpui::AnyWindowHandle = inbox.into();
             handle
-                .update(app, |_, window, cx| window.draw(cx).clear())
+                .update(app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         }
     }
@@ -23087,7 +23116,7 @@ mod tests {
             .unwrap();
         let handle: gpui::AnyWindowHandle = inbox.into();
         handle
-            .update(app, |_, window, cx| window.draw(cx).clear())
+            .update(app, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
     }
 
@@ -23293,7 +23322,7 @@ mod tests {
         // thread under the test.
         let draw = |app: &mut gpui::TestAppContext| {
             handle
-                .update(app, |_, window, cx| window.draw(cx).clear())
+                .update(app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         };
         let reopen = |app: &mut gpui::TestAppContext| {
@@ -23365,6 +23394,7 @@ mod tests {
                             key_char: None,
                         },
                         is_held: false,
+                        prefer_character_input: false,
                     },
                     window,
                     cx,
@@ -23423,6 +23453,7 @@ mod tests {
                         &gpui::KeyDownEvent {
                             keystroke: stroke("j", "j", false),
                             is_held: true,
+                            prefer_character_input: false,
                         },
                         window,
                         cx,
@@ -23437,7 +23468,7 @@ mod tests {
             .unwrap();
         // The frame that lands the start types every held key.
         handle
-            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .update(&mut app, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         let landed = inbox
             .update(&mut app, |inbox, _, _| {
@@ -23453,7 +23484,7 @@ mod tests {
         // Released: later frames move nothing.
         for _ in 0..4 {
             handle
-                .update(&mut app, |_, window, cx| window.draw(cx).clear())
+                .update(&mut app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         }
         inbox
@@ -23483,7 +23514,7 @@ mod tests {
             })
             .unwrap();
         handle
-            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .update(&mut app, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         inbox
             .update(&mut app, |inbox, _, _| {
@@ -23610,7 +23641,7 @@ mod tests {
             .unwrap();
         let handle: gpui::AnyWindowHandle = inbox.into();
         handle
-            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .update(&mut app, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         (app, inbox)
     }
@@ -23727,7 +23758,7 @@ mod tests {
             .unwrap();
         let handle: gpui::AnyWindowHandle = inbox.into();
         handle
-            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .update(&mut app, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         let offset = |app: &mut gpui::TestAppContext| {
             inbox
@@ -23793,7 +23824,7 @@ mod tests {
             .unwrap();
         let handle: gpui::AnyWindowHandle = inbox.into();
         handle
-            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .update(&mut app, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         let offset = |app: &mut gpui::TestAppContext| {
             inbox
@@ -23886,6 +23917,7 @@ mod tests {
                         &gpui::KeyDownEvent {
                             keystroke,
                             is_held: false,
+                            prefer_character_input: false,
                         },
                         window,
                         cx,
@@ -23932,7 +23964,7 @@ mod tests {
         let handle: gpui::AnyWindowHandle = inbox.into();
         let draw = |app: &mut gpui::TestAppContext| {
             handle
-                .update(app, |_, window, cx| window.draw(cx).clear())
+                .update(app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         };
         let id = inbox
@@ -23980,6 +24012,7 @@ mod tests {
                             key_char: None,
                         },
                         is_held: false,
+                        prefer_character_input: false,
                     },
                     window,
                     cx,
@@ -24004,7 +24037,7 @@ mod tests {
         let handle: gpui::AnyWindowHandle = inbox.into();
         let draw = |app: &mut gpui::TestAppContext| {
             handle
-                .update(app, |_, window, cx| window.draw(cx).clear())
+                .update(app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         };
         let press = |app: &mut gpui::TestAppContext, key: &str, control: bool| {
@@ -24022,6 +24055,7 @@ mod tests {
                                 key_char: typed,
                             },
                             is_held: false,
+                            prefer_character_input: false,
                         },
                         window,
                         cx,
@@ -24125,6 +24159,7 @@ mod tests {
                             key_char: None,
                         },
                         is_held: false,
+                        prefer_character_input: false,
                     },
                     window,
                     cx,
@@ -24158,7 +24193,7 @@ mod tests {
         let handle: gpui::AnyWindowHandle = inbox.into();
         let draw = |app: &mut gpui::TestAppContext| {
             handle
-                .update(app, |_, window, cx| window.draw(cx).clear())
+                .update(app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         };
         let id = inbox
@@ -24348,7 +24383,7 @@ mod tests {
                         inbox.session.set_threads(rows);
                     }
                     inbox.session.cursor_id = Some(row.id.clone());
-                    window.focus(&inbox.focus);
+                    window.focus(&inbox.focus, cx);
                     cx.notify();
                 })
                 .unwrap();
@@ -24551,7 +24586,7 @@ mod tests {
                         None
                     };
                     inbox.session.cursor_id = Some(THREAD.into());
-                    window.focus(&inbox.focus);
+                    window.focus(&inbox.focus, cx);
                     let before = inbox.before_step();
                     let step = inbox.session.on_key(KeyId::Enter, 10);
                     assert_eq!(step.read_after.is_some(), !searching);
@@ -24603,8 +24638,10 @@ mod tests {
                         .bounds_for_item(target + inbox.conv_message_start)
                         .expect("the target message was laid out");
                     let offset = scroll.offset().y;
+                    // The thread fits, so landing sets an offset of -0. GPUI
+                    // 0.3 orders -0 equal to 0, so check the sign.
                     assert!(
-                        offset < gpui::px(0.),
+                        f32::from(offset).is_sign_negative(),
                         "searching={searching} stayed at the top"
                     );
                     let heading = card.top() + offset;
@@ -24702,7 +24739,7 @@ mod tests {
                     inbox.session.pane = Pane::Conversation;
                     inbox.session.message_cursor = 0;
                     inbox.session.messages[0].expanded = expanded;
-                    window.focus(&inbox.focus);
+                    window.focus(&inbox.focus, cx);
                     cx.notify();
                 })
                 .unwrap();
@@ -24725,7 +24762,7 @@ mod tests {
                 inbox.session.set_threads(vec![row.clone()]);
                 inbox.session.cursor_id = Some(row.id);
 
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 let before = inbox.before_step();
                 let step = inbox.session.on_key(KeyId::Enter, 10);
                 inbox.apply_step(step, before, cx);
@@ -24757,7 +24794,7 @@ mod tests {
                     inbox.session.set_threads(vec![row.clone()]);
                     inbox.session.cursor_id = Some(row.id.clone());
 
-                    window.focus(&inbox.focus);
+                    window.focus(&inbox.focus, cx);
                     let before = inbox.before_step();
                     let step = inbox.session.on_key(KeyId::Enter, 10);
                     inbox.apply_step(step, before, cx);
@@ -24826,7 +24863,7 @@ mod tests {
                 message.rich = super::Rich::Plain;
                 message.expanded = true;
                 message.body_state = fell_core::BodyState::Stored;
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 let before = inbox.before_step();
                 let step = inbox.session.on_key(KeyId::Enter, 10);
                 inbox.apply_step(step, before, cx);
@@ -25657,23 +25694,22 @@ mod tests {
             }
         }
 
-        gpui::Application::new().run(|cx: &mut App| {
-            let window = cx
-                .open_window(gpui::WindowOptions::default(), |_, cx| {
-                    cx.new(|_| {
-                        Headers(
-                            Session::new(
-                                "Robin Ellis",
-                                "robin@demo.test",
-                                SyncKind::LocalOffline,
-                                Keymap::default(),
-                            ),
-                            crate::theme::load(),
-                        )
-                    })
+        crate::platform::application().run(|cx: &mut App| {
+            let opening = cx.open_window(gpui::WindowOptions::default(), |_, cx| {
+                cx.new(|_| {
+                    Headers(
+                        Session::new(
+                            "Robin Ellis",
+                            "robin@demo.test",
+                            SyncKind::LocalOffline,
+                            Keymap::default(),
+                        ),
+                        crate::theme::load(),
+                    )
                 })
-                .unwrap();
+            });
             cx.spawn(async move |cx| {
+                let window = opening.await.unwrap();
                 cx.background_executor()
                     .timer(Duration::from_millis(40))
                     .await;
@@ -25682,7 +25718,7 @@ mod tests {
                         .update(cx, |_, window, cx| {
                             window.defer(cx, |window, cx| {
                                 INBOX_LABEL_X.with_borrow_mut(Vec::clear);
-                                window.draw(cx).clear();
+                                window.draw(cx).clear(cx);
                                 INBOX_LABEL_X.with_borrow(|positions| {
                                     assert_eq!(positions.len(), 10);
                                     for width in positions.as_chunks::<5>().0 {
@@ -25699,8 +25735,7 @@ mod tests {
                             });
                         })
                         .unwrap();
-                })
-                .unwrap();
+                });
             })
             .detach();
         });
@@ -25806,34 +25841,33 @@ mod tests {
 
         let checked = Rc::new(Cell::new(false));
         let completed = checked.clone();
-        gpui::Application::new().run(move |cx: &mut App| {
-            let handle = cx
-                .open_window(gpui::WindowOptions::default(), |_, cx| {
-                    cx.new(|_| {
-                        Landings(
-                            [
-                                (&[160., 90., 200., 80.][..], true, false, Some(3)),
-                                (&[160., 90., 200., 68.][..], true, false, Some(3)),
-                                (&[390., 430., 640., 230.][..], true, false, Some(3)),
-                                (&[60., 80.][..], true, false, Some(1)),
-                                (&[160., 400.][..], true, false, Some(1)),
-                                (&[60., 280., 40.][..], false, true, None),
-                            ]
-                            .into_iter()
-                            .map(|(heights, automatic, pending, expected_header)| Case {
-                                heights,
-                                automatic,
-                                pending,
-                                expected_header,
-                                scroll: ScrollHandle::new(),
-                                newest_height: Rc::default(),
-                            })
-                            .collect(),
-                        )
-                    })
+        crate::platform::application().run(move |cx: &mut App| {
+            let opening = cx.open_window(gpui::WindowOptions::default(), |_, cx| {
+                cx.new(|_| {
+                    Landings(
+                        [
+                            (&[160., 90., 200., 80.][..], true, false, Some(3)),
+                            (&[160., 90., 200., 68.][..], true, false, Some(3)),
+                            (&[390., 430., 640., 230.][..], true, false, Some(3)),
+                            (&[60., 80.][..], true, false, Some(1)),
+                            (&[160., 400.][..], true, false, Some(1)),
+                            (&[60., 280., 40.][..], false, true, None),
+                        ]
+                        .into_iter()
+                        .map(|(heights, automatic, pending, expected_header)| Case {
+                            heights,
+                            automatic,
+                            pending,
+                            expected_header,
+                            scroll: ScrollHandle::new(),
+                            newest_height: Rc::default(),
+                        })
+                        .collect(),
+                    )
                 })
-                .unwrap();
+            });
             cx.spawn(async move |cx| {
+                let handle = opening.await.unwrap();
                 cx.background_executor()
                     .timer(Duration::from_millis(40))
                     .await;
@@ -25842,7 +25876,7 @@ mod tests {
                     handle
                         .update(cx, |_, window, cx| {
                             window.defer(cx, move |window, cx| {
-                                window.draw(cx).clear();
+                                window.draw(cx).clear(cx);
                                 for case in &entity.read(cx).0 {
                                     let view = case.scroll.bounds();
                                     let newest = case
@@ -25854,7 +25888,7 @@ mod tests {
                                         let header = case.scroll.bounds_for_item(header).unwrap();
                                         assert_eq!(header.top() + offset, view.top());
                                     } else {
-                                        assert_eq!(offset, -case.scroll.max_offset().height);
+                                        assert_eq!(offset, -case.scroll.max_offset().y);
                                         assert_eq!(offset, px(-124.));
                                     }
                                     let height = *case.heights.last().unwrap();
@@ -25867,15 +25901,14 @@ mod tests {
                                         );
                                     }
                                     assert!(newest.top() + offset >= view.top());
-                                    assert!(offset >= -case.scroll.max_offset().height);
+                                    assert!(offset >= -case.scroll.max_offset().y);
                                 }
                                 completed.set(true);
                                 cx.quit();
                             });
                         })
                         .unwrap();
-                })
-                .unwrap();
+                });
             })
             .detach();
         });

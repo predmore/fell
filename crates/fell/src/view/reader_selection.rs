@@ -1257,7 +1257,7 @@ impl Inbox {
         // Lines are where the last frame drew them, at this offset, even
         // when held keys page twice before another frame.
         let drawn = self.conv_drawn_y;
-        let max = f32::from(self.conv_scroll.max_offset().height);
+        let max = f32::from(self.conv_scroll.max_offset().y);
         let distance = f32::from(step) * pages as f32;
         // No further than the message's last line at the top, as Vim pages
         // past the end of a file, or its first line at the top, as Vim
@@ -1458,7 +1458,7 @@ impl Inbox {
         let view = self.conv_scroll.bounds();
         let margin = px(REVEAL_MARGIN_PX).min(view.size.height / 4.);
         let offset = f32::from(self.conv_scroll.offset().y);
-        let max = f32::from(self.conv_scroll.max_offset().height);
+        let max = f32::from(self.conv_scroll.max_offset().y);
         let mut target = (offset - f32::from(moved)).clamp(-max, 0.);
         let shift = target - offset;
         let (top, bottom) = (
@@ -1536,7 +1536,7 @@ impl Inbox {
             }
         }
         let offset = f32::from(self.conv_scroll.offset().y);
-        let max = f32::from(self.conv_scroll.max_offset().height);
+        let max = f32::from(self.conv_scroll.max_offset().y);
         let target = (offset - f32::from(delta)).clamp(-max, 0.);
         if target != offset {
             self.glide_conversation(offset, target);

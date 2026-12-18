@@ -133,7 +133,7 @@ impl Onboarding {
 
     fn init(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         Self {
             form: Form::default(),
             focus,
@@ -565,7 +565,7 @@ impl Onboarding {
             let result = work.await;
             if let Some(inbox) = replacing {
                 let path = result.as_ref().ok().cloned();
-                let _ = cx.update(|cx| crate::view::account_replacement_finished(inbox, path, cx));
+                cx.update(|cx| crate::view::account_replacement_finished(inbox, path, cx));
             }
             let _ = setup_window.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |view, cx| match result {

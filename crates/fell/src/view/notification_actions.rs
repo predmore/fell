@@ -138,7 +138,7 @@ impl Inbox {
                 Pane::Conversation
             };
             self.activate_from_notification(window, invoked.token, cx);
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             let reply = self.store.call(move |store| {
                 for id in invoked.messages {
                     if let Some(thread) = store.thread_for_message(&account, &id)?

@@ -2,6 +2,7 @@
 //! supply the shaped line they already use for display.
 
 use super::*;
+use gpui::Hsla;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeaderField {
@@ -181,9 +182,12 @@ pub(super) fn paint_wrapped_joins(
     }
 }
 
-pub(crate) fn header_line(line: gpui::ShapedLine, height: Pixels) -> HeaderText {
+/// `color` is the one color `line` was shaped with. Selected and inherited
+/// text repaint the same glyphs in another color.
+pub(crate) fn header_line(line: gpui::ShapedLine, color: Hsla, height: Pixels) -> HeaderText {
     HeaderText {
         line,
+        color,
         height,
         part: None,
         full_text: None,
@@ -194,6 +198,7 @@ pub(crate) fn header_line(line: gpui::ShapedLine, height: Pixels) -> HeaderText 
 
 pub(crate) struct HeaderText {
     line: gpui::ShapedLine,
+    color: Hsla,
     height: Pixels,
     part: Option<(ElementId, HeaderPart)>,
     full_text: Option<SharedString>,
@@ -220,14 +225,6 @@ impl HeaderText {
     pub(crate) fn inherit_style(mut self, round_width: bool) -> Self {
         self.inherit_style = true;
         self.round_width = round_width;
-        self
-    }
-}
-
-impl IntoElement for HeaderText {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
         self
     }
 }
@@ -292,7 +289,7 @@ impl Element for HeaderText {
             hitbox: Some(hitbox.clone()),
             line_height: bounds.size.height,
             lines: Lines::Header {
-                layout: self.line.layout().clone(),
+                layout: (*self.line).clone(),
                 full_text: self.full_text.clone(),
             },
         })?;
@@ -312,18 +309,37 @@ impl Element for HeaderText {
         if let Some((_, hitbox)) = prepaint {
             window.set_cursor_style(CursorStyle::IBeam, hitbox);
         }
-        let inherited;
-        let line = if self.inherit_style {
-            let color = window.text_style().color;
-            inherited = self.line.with_mapped_colors(|_| color);
-            &inherited
+        let line = &self.line;
+        let color = if self.inherit_style {
+            window.text_style().color
         } else {
-            &self.line
+            self.color
+        };
+        // Repaint the shaped glyphs in one color, without shaping again.
+        let height = self.height;
+        let paint = |color: Hsla, window: &mut Window, cx: &mut App| {
+            let run = gpui::DecorationRun {
+                len: line.len() as u32,
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let layout: &LineLayout = line;
+            let _ = layout.paint(
+                bounds.origin,
+                height,
+                gpui::TextAlign::Left,
+                None,
+                &[run],
+                window,
+                cx,
+            );
         };
         let Some(highlight) =
             Highlight::for_leaf(prepaint.as_ref().map(|(leaf, _)| *leaf), line.font_size)
         else {
-            let _ = line.paint(bounds.origin, self.height, window, cx);
+            paint(color, window, cx);
             return;
         };
         let range = 0..line.text.len();
@@ -345,15 +361,12 @@ impl Element for HeaderText {
             bounds.origin,
             selection_height,
         );
-        let selected = line.with_mapped_colors(|color| highlight.readable(color));
+        let selected = highlight.readable(color);
         highlight.paint_text(
             &rects,
             (bounds.top(), selection_height),
             window,
-            |window, chosen| {
-                let line = if chosen { &selected } else { line };
-                let _ = line.paint(bounds.origin, self.height, window, cx);
-            },
+            |window, chosen| paint(if chosen { selected } else { color }, window, cx),
         );
         highlight.paint_head(
             &line.text,

@@ -97,6 +97,7 @@ impl ImageHandoff {
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         let _ = window.paint_image(
                             raster.bounds,
+                            raster.bounds,
                             Default::default(),
                             raster.image.clone(),
                             0,

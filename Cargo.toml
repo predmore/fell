@@ -10,6 +10,8 @@ members = [
     "crates/fell-confirm",
     "crates/fell-version",
 ]
+# Patched GPUI Linux backend: compiled as a dependency, not linted as ours.
+exclude = ["vendor/gpui_platform_linux"]
 
 [workspace.package]
 edition = "2024"
@@ -18,11 +20,10 @@ repository = "https://github.com/predmore/fell"
 rust-version = "1.100"
 version = "0.1.0"
 
-# gpui 0.2.2 → zed-async-tar → xattr 0.2.3 fails on current libc (no ENOATTR on Linux).
-# gpui 0.2.2 sends a stale serial with a mouse-made Wayland selection (#483).
+# GPUI's Linux backend with Fell's patches (touchpad coasting, rich paste,
+# clipboard checkpoints). See vendor/gpui_platform_linux/FELL-PATCH.md.
 [patch.crates-io]
-xattr = { path = "vendor/xattr" }
-gpui = { path = "vendor/gpui" }
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
 
 [workspace.dependencies]
 fell-agent = { path = "crates/fell-agent", version = "0.1.0" }
@@ -31,10 +32,8 @@ fell-core = { path = "crates/fell-core", version = "0.1.0" }
 fell-render = { path = "crates/fell-render", version = "0.1.0" }
 fell-confirm = { path = "crates/fell-confirm", version = "0.1.0" }
 fell-version = { path = "crates/fell-version", version = "0.1.0" }
-gpui = { version = "0.2.2", default-features = false, features = [
-    "font-kit",
-    "wayland",
-] }
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland"] }
+gpui_platform_linux = { version = "0.3.0", default-features = false, features = ["wayland"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json = "1"
 thiserror = "2"

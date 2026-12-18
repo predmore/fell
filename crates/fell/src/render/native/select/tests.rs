@@ -296,7 +296,7 @@ fn reader_with_scroll(
         pictures: None,
     });
     let mut window = VisualTestContext::from_window(window.into(), &app);
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     (app, window, state)
 }
 
@@ -355,7 +355,7 @@ fn right_click(window: &mut VisualTestContext, position: Point<Pixels>) {
         click_count: 1,
         first_mouse: false,
     });
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 fn drag(window: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>) {
@@ -393,7 +393,7 @@ fn a_drag_across_two_blocks_copies_them_and_sets_the_primary_selection() {
     );
     // A plain click lets go of it.
     click(&mut window, start, 1);
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text(), None);
 }
 
@@ -409,7 +409,7 @@ fn a_selection_follows_its_text_when_the_column_rewraps() {
     drag(&mut window, from, to);
     assert_eq!(state.text().as_deref(), Some("Ships on Monday"));
     window.simulate_resize(gpui::size(px(240.), px(600.)));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text().as_deref(), Some("Ships on Monday"));
 }
 
@@ -632,7 +632,7 @@ fn two_messages() -> (
         clicks: counter,
     });
     let mut window = VisualTestContext::from_window(window.into(), &app);
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     (app, window, state, clicks)
 }
 
@@ -654,7 +654,7 @@ fn shift_click_stays_in_the_selected_message() {
         first_mouse: false,
     });
     window.simulate_mouse_up(other, MouseButton::Left, Modifiers::shift());
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text(), None, "a plain click elsewhere lets go");
     drag(&mut window, first, end);
     // Shift-click in the same message extends it.
@@ -758,7 +758,7 @@ fn moved(window: &mut VisualTestContext, state: &ReaderSelection, motion: Move, 
 fn visual_mode_starts_on_a_character_and_moves_by_words() {
     let (_app, mut window, state) = reader("<p>Ships on Monday from the harbour.</p>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.visual(), Some(VisualKind::Char));
     assert_eq!(state.text().as_deref(), Some("S"));
     moved(&mut window, &state, Move::WordNext, 1);
@@ -788,12 +788,12 @@ fn visual_block_copies_screen_rows_and_trims_trailing_blanks() {
     start_block_at(&mut window, &state, 3);
     moved(&mut window, &state, Move::Down, 3);
     moved(&mut window, &state, Move::Right, 2);
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     // Vim 9.1 yanks "DEF", three blanks, "d  ", and "XYZ".
     assert_eq!(state.text().as_deref(), Some("DEF\n\nd\nXYZ"));
 
     let ranges = state.0.borrow().current_block.as_ref().unwrap().ranges[&0].clone();
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert!(Rc::ptr_eq(
         &ranges,
         &state.0.borrow().current_block.as_ref().unwrap().ranges[&0],
@@ -806,11 +806,11 @@ fn visual_block_dollar_runs_to_each_row_end_and_gv_restores_it() {
     start_block_at(&mut window, &state, 1);
     moved(&mut window, &state, Move::LineEnd, 1);
     moved(&mut window, &state, Move::Down, 2);
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text().as_deref(), Some("bcde\ny\n123456"));
     state.end_visual();
     assert!(state.start_visual_as("message", whole(), VisualStart::Reselect));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.visual(), Some(VisualKind::Block));
     assert_eq!(state.text().as_deref(), Some("bcde\ny\n123456"));
 }
@@ -998,11 +998,11 @@ fn visual_block_swaps_corners_on_or_across_rows() {
     assert_eq!(ends(), (1, 12));
     moved(&mut window, &state, Move::SwapCorners, 1);
     assert_eq!(ends(), (3, 10));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text().as_deref(), Some("bcd\ny\n123"));
     moved(&mut window, &state, Move::SwapEnds, 1);
     assert_eq!(ends(), (10, 3));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text().as_deref(), Some("bcd\ny\n123"));
 }
 
@@ -1021,7 +1021,7 @@ fn visual_block_copies_table_cells_with_tabs_and_quotes_rows_as_text() {
     );
     assert!(state.start_visual_as("message", whole(), VisualStart::Block));
     moved(&mut window, &state, Move::MessageEnd, 1);
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text().as_deref(), Some("One\tXYZ\nTwo\tXYZ"));
     let (lines, blocks) = state.reply_excerpt().unwrap();
     assert_eq!(
@@ -1182,7 +1182,7 @@ fn visual_block_keeps_ranges_on_character_boundaries_in_mixed_text() {
     let (_app, mut window, state) = reader("<p dir=\"rtl\">אבג abc דהו</p>");
     assert!(state.start_visual_as("message", whole(), VisualStart::Block));
     moved(&mut window, &state, Move::Right, 5);
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     let state = state.0.borrow();
     let block = state.current_block.as_ref().unwrap();
     let text = &state.leaves[0].text;
@@ -1235,7 +1235,7 @@ fn a_large_word_count_walks_each_element_and_preserves_unicode_stops() {
     let words = "café ".repeat(5_000);
     let (_app, mut window, state) = reader(&format!("<p>{words}</p><p>{words}港口</p>"));
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     let head = || {
         let state = state.0.borrow();
         state
@@ -1309,7 +1309,7 @@ fn a_partly_offscreen_cached_table_keeps_document_tab_order() {
                 // No prepared sources means render_table uses the full table.
                 reader.update(cx, |reader, _| reader.gallery = ImageGallery::default());
             }
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         let middle = selection
             .0
@@ -1321,7 +1321,7 @@ fn a_partly_offscreen_cached_table_keeps_document_tab_order() {
             .bounds;
         scroll.set_offset(point(px(0.), px(100.) - middle.top()));
         window.update(|window, cx| {
-            let painted = capture_links(|| window.draw(cx).clear());
+            let painted = capture_links(|| window.draw(cx).clear(cx));
             assert_eq!(painted.len(), if cached { 4 } else { order.len() });
         });
         {
@@ -1339,7 +1339,7 @@ fn a_partly_offscreen_cached_table_keeps_document_tab_order() {
         }
 
         for backward in [false, true] {
-            window.update(|window, _| window.blur());
+            window.update(|window, cx| window.blur(cx));
             for (index, &forward_target) in order.iter().enumerate() {
                 let target = if backward {
                     order[order.len() - 1 - index]
@@ -1348,11 +1348,11 @@ fn a_partly_offscreen_cached_table_keeps_document_tab_order() {
                 };
                 window.update(|window, cx| {
                     if backward {
-                        window.focus_prev();
+                        window.focus_prev(cx);
                     } else {
-                        window.focus_next();
+                        window.focus_next(cx);
                     }
-                    window.draw(cx).clear();
+                    window.draw(cx).clear(cx);
                 });
                 window.simulate_keystrokes("y");
                 assert_eq!(
@@ -1385,10 +1385,10 @@ fn a_settled_cached_table_remeasures_after_an_image_insert_and_replacement() {
         reader.update(cx, |reader, _| {
             reader.pictures = Some(RemotePictures::default())
         });
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
     });
     let next_row = |window: &mut VisualTestContext| {
-        window.update(|window, cx| window.draw(cx).clear());
+        window.update(|window, cx| window.draw(cx).clear(cx));
         let state = selection.0.borrow();
         let leaf = state
             .leaves
@@ -1465,11 +1465,11 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
     let scroll = ScrollHandle::new();
     let (app, mut window, selection) = reader_with_scroll(&html, Some(scroll.clone()));
     window.simulate_resize(gpui::size(px(980.), px(700.)));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     let cold = leaf_bounds(&selection);
     let cached = window.update(|window, cx| {
         cx.set_global(OpenedLinks::default());
-        capture_links(|| window.draw(cx).clear())
+        capture_links(|| window.draw(cx).clear(cx))
     });
     let placements: Vec<_> = cached
         .iter()
@@ -1500,26 +1500,26 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
     );
 
     let last = window.update(|window, cx| {
-        window.focus_prev();
+        window.focus_prev(cx);
         let last = window
             .focused(cx)
             .expect("last offscreen link is in the tab order");
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
         assert_eq!(window.focused(cx).as_ref(), Some(&last));
         last
     });
     window.update(|window, cx| {
         let reader = window.root::<Reader>().flatten().unwrap();
-        window.blur();
+        window.blur(cx);
         reader.update(cx, |reader, _| {
             reader.links = false;
             reader.table_fill = Some(0x991122);
         });
         scroll.set_offset(point(px(0.), px(-100.)));
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
         assert!(selection.0.borrow().leaves.is_empty());
         assert!(selection.0.borrow().table_rows.is_empty());
-        window.focus_prev();
+        window.focus_prev(cx);
         assert!(window.focused(cx).is_none());
     });
     window.simulate_mouse_move(old_link, None, Modifiers::default());
@@ -1534,8 +1534,8 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
         let reader = window.root::<Reader>().flatten().unwrap();
         scroll.set_offset(point(px(0.), px(0.)));
         reader.update(cx, |reader, _| reader.links = true);
-        window.draw(cx).clear();
-        window.focus_prev();
+        window.draw(cx).clear(cx);
+        window.focus_prev(cx);
         assert_eq!(window.focused(cx).as_ref(), Some(&last));
         // Deliver the next key before the platform has presented another frame.
         assert!(window.dispatch_keystroke(gpui::Keystroke::parse("y").unwrap(), cx));
@@ -1549,14 +1549,17 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
     let bottom = *leaf_bounds(&selection).last().unwrap();
     scroll.set_offset(point(px(0.), -bottom.top()));
     window.update(|window, cx| {
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
         assert_eq!(window.focused(cx).as_ref(), Some(&last));
     });
     assert!(selection.0.borrow().leaves.last().unwrap().hitbox.is_some());
     for (key, depot) in [("return", 1998), ("o", 1997)] {
         window.update(|window, cx| {
-            window.focus_prev();
-            assert!(window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx));
+            window.focus_prev(cx);
+            assert!(window.dispatch_keystroke(
+                gpui::Keystroke::parse_with_os(key, gpui::OperatingSystem::Linux).unwrap(),
+                cx
+            ));
             assert_eq!(
                 cx.global::<OpenedLinks>().0.last().map(AsRef::as_ref),
                 Some(format!("https://example.test/depot/{depot}").as_str()),
@@ -1565,7 +1568,7 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
     }
 
     scroll.set_offset(point(px(0.), px(0.)));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     let first_depot = selection
         .0
         .borrow()
@@ -1578,10 +1581,10 @@ fn a_cached_linked_table_keeps_offscreen_tab_order_and_live_link_hits() {
     moved(&mut window, &selection, Move::Right, 4);
     let selected = selection.text().unwrap();
     window.simulate_resize(gpui::size(px(255.), px(700.)));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     let stacked = leaf_bounds(&selection);
     assert!(stacked[1].top() > stacked[0].top());
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(leaf_bounds(&selection), stacked);
     assert_eq!(selection.text().as_deref(), Some(selected.as_str()));
 }
@@ -1607,7 +1610,7 @@ fn cached_received_spans_keep_titles_and_interactive_rows_at_both_widths() {
     let (app, mut window, selection) = reader_with_scroll(&html, Some(ScrollHandle::new()));
     for (width, grid) in [(980., true), (275., false)] {
         window.simulate_resize(gpui::size(px(width), px(600.)));
-        window.update(|window, cx| window.draw(cx).clear());
+        window.update(|window, cx| window.draw(cx).clear(cx));
         let geometry = || {
             let state = selection.0.borrow();
             let title = state.leaves.first().expect("title");
@@ -1642,7 +1645,7 @@ fn cached_received_spans_keep_titles_and_interactive_rows_at_both_widths() {
             (leaves, rows)
         };
         let cold = geometry();
-        window.update(|window, cx| window.draw(cx).clear());
+        window.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(geometry(), cold);
         assert!(
             selection
@@ -1656,9 +1659,9 @@ fn cached_received_spans_keep_titles_and_interactive_rows_at_both_widths() {
             "only visible rows have hitboxes at width {width}",
         );
         window.update(|window, cx| {
-            window.focus_prev();
+            window.focus_prev(cx);
             assert!(window.dispatch_keystroke(gpui::Keystroke::parse("y").unwrap(), cx));
-            window.blur();
+            window.blur(cx);
         });
         assert_eq!(
             app.read_from_clipboard()
@@ -1683,7 +1686,7 @@ fn stacked_receipt_hides_an_empty_field_label_without_losing_its_slot() {
     );
     for (width, stacked) in [(980., false), (275., true)] {
         window.simulate_resize(gpui::size(px(width), px(600.)));
-        window.update(|window, cx| window.draw(cx).clear());
+        window.update(|window, cx| window.draw(cx).clear(cx));
         let state = selection.0.borrow();
         let price = state
             .leaves
@@ -1742,7 +1745,7 @@ fn a_large_visual_line_count_walks_grid_and_stacked_table_cells() {
     let (_app, mut window, selection) = reader_with_scroll(&html, Some(scroll.clone()));
     let assert_warm = |window: &mut VisualTestContext| {
         let cold = leaf_bounds(&selection);
-        window.update(|window, cx| window.draw(cx).clear());
+        window.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(leaf_bounds(&selection), cold);
         let state = selection.0.borrow();
         assert!(
@@ -1778,7 +1781,7 @@ fn a_large_visual_line_count_walks_grid_and_stacked_table_cells() {
         moved(window, &selection, Move::LineStart, 1);
     };
     window.simulate_resize(gpui::size(px(980.), px(700.)));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_warm(&mut window);
     assert!(selection.start_visual_as("message", whole(), VisualStart::Block));
     moved(&mut window, &selection, Move::MessageEnd, 1);
@@ -1798,7 +1801,7 @@ fn a_large_visual_line_count_walks_grid_and_stacked_table_cells() {
     assert_eq!(head().0 as usize, ROWS);
     let bottom = *leaf_bounds(&selection).last().unwrap();
     scroll.set_offset(point(px(0.), -bottom.top()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert!(selection.0.borrow().leaves.last().unwrap().hitbox.is_some());
     window.update(|window, _| {
         let state = selection.0.borrow();
@@ -1811,13 +1814,13 @@ fn a_large_visual_line_count_walks_grid_and_stacked_table_cells() {
     scroll.set_offset(point(px(0.), px(0.)));
     assert_eq!(head().0, 0);
 
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     start(&mut window);
     moved(&mut window, &selection, Move::Right, 3);
     let before_resize = selection.text().expect("selected part of the first depot");
 
     window.simulate_resize(gpui::size(px(255.), px(700.)));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_warm(&mut window);
     assert_eq!(selection.text().as_deref(), Some(before_resize.as_str()));
     start(&mut window);
@@ -1850,7 +1853,7 @@ fn visual_lines_and_paragraphs_cross_blocks_within_the_message() {
         );
     }
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     moved(&mut window, &state, Move::Down, 1);
     let text = state.text().unwrap();
     assert!(text.starts_with("First paragraph here.\n\nS"), "{text:?}");
@@ -1909,7 +1912,7 @@ fn a_mouse_selection_carries_into_visual_mode_and_a_press_ends_it() {
 fn visual_lines_keep_both_ends_when_they_swap() {
     let (_app, mut window, state) = reader("<p>First line.</p><p>Second line.</p>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     state.set_visual_kind(VisualKind::Line);
     moved(&mut window, &state, Move::Down, 1);
     assert_eq!(state.text().as_deref(), Some("First line.\n\nSecond line."));
@@ -1935,7 +1938,7 @@ fn head_row(state: &ReaderSelection) -> usize {
 }
 
 fn redraw(window: &mut VisualTestContext) {
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 #[test]
@@ -2974,7 +2977,7 @@ fn v_from_the_start_selects_the_line_at_once() {
 fn a_count_past_the_last_line_still_reports_where_the_head_is() {
     let (_app, mut window, state) = reader("<p>One.</p><p>Two.</p><p>Three.</p>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     let last = leaf_bounds(&state)[2];
     let line = window.update(|window, _| state.visual_move(Move::Down, 999, window));
     assert_eq!(line.map(|line| line.top()), Some(last.top()));
@@ -3057,13 +3060,13 @@ fn visual_mode_ends_when_its_message_collapses() {
         shown: toggle,
     });
     let mut window = VisualTestContext::from_window(window.into(), &app);
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert!(state.start_visual("message", whole()));
     assert_eq!(state.visual(), Some(VisualKind::Char));
     shown.set(false);
     window.update(|window, cx| {
         window.refresh();
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
     });
     assert_eq!(state.visual(), None);
     assert_eq!(state.text(), None);
@@ -3081,19 +3084,19 @@ fn a_visual_start_before_the_text_is_drawn_waits_and_reports_a_miss() {
         shown: toggle,
     });
     let mut window = VisualTestContext::from_window(window.into(), &app);
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     // Nothing drawn yet: the request waits rather than failing.
     assert!(state.start_visual("message", whole()));
     window.update(|window, cx| {
         window.refresh();
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
     });
     assert_eq!(state.visual(), None);
     assert!(state.take_visual_missed().is_none());
     shown.set(true);
     window.update(|window, cx| {
         window.refresh();
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
     });
     assert_eq!(state.visual(), Some(VisualKind::Char));
     assert_eq!(state.text().as_deref(), Some("S"));
@@ -3104,7 +3107,7 @@ fn a_visual_start_before_the_text_is_drawn_waits_and_reports_a_miss() {
     for _ in 0..6 {
         window.update(|window, cx| {
             window.refresh();
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         misses += usize::from(state.take_visual_missed().is_some());
     }
@@ -3116,7 +3119,7 @@ fn a_visual_start_before_the_text_is_drawn_waits_and_reports_a_miss() {
 fn a_drag_in_visual_mode_replaces_the_selection_and_stays_in_it() {
     let (_app, mut window, state) = reader("<p>Ships on Monday from the harbour.</p>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     let leaf = leaf_bounds(&state)[0];
     let y = leaf.top() + px(4.);
     let from = point(x_of(&mut window, &state, 0, 9), y);
@@ -3136,7 +3139,7 @@ fn j_and_k_in_a_table_move_down_the_column_not_across_the_row() {
          <tr><td>South</td><td>Dee</td></tr></table>",
     );
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text().as_deref(), Some("N"));
     moved(&mut window, &state, Move::Down, 1);
     // From "North" down to "South", not across to "Rafa". The range runs
@@ -3150,7 +3153,7 @@ fn j_and_k_in_a_table_move_down_the_column_not_across_the_row() {
 fn paragraph_back_skips_a_run_of_blank_lines() {
     let (_app, mut window, state) = reader("<pre>First\n\n\n\nSecond</pre>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     moved(&mut window, &state, Move::ParagraphNext, 1);
     assert!(state.text().unwrap().ends_with('S'));
     moved(&mut window, &state, Move::ParagraphBack, 1);
@@ -3158,7 +3161,7 @@ fn paragraph_back_skips_a_run_of_blank_lines() {
     // Blank lines at the end of the element before count as the gap too.
     let (_app, mut window, state) = reader("<pre>First\n\n\n </pre><p>Second</p>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     moved(&mut window, &state, Move::ParagraphNext, 1);
     assert!(state.text().unwrap().ends_with('S'));
     moved(&mut window, &state, Move::ParagraphBack, 1);
@@ -3177,13 +3180,13 @@ fn a_visual_start_on_a_message_with_no_text_is_a_miss_after_a_few_frames() {
         shown: toggle,
     });
     let mut window = VisualTestContext::from_window(window.into(), &app);
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert!(state.start_visual("message", whole()));
     let mut missed = false;
     for _ in 0..6 {
         window.update(|window, cx| {
             window.refresh();
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         missed |= state.take_visual_missed().is_some();
     }
@@ -3196,7 +3199,7 @@ fn after_dollar_j_and_k_keep_to_the_ends_of_lines() {
     let (_app, mut window, state) =
         reader("<p>A longer first line.</p><p>Short.</p><p>The third one here.</p>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     moved(&mut window, &state, Move::LineEnd, 1);
     moved(&mut window, &state, Move::Down, 2);
     assert!(state.text().unwrap().ends_with("The third one here."));
@@ -3210,7 +3213,7 @@ fn after_dollar_j_and_k_keep_to_the_ends_of_lines() {
 fn the_head_mark_sits_on_the_end_that_moves_and_o_swaps_it() {
     let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     let mark = |state: &ReaderSelection| {
         let state = state.0.borrow();
         state.head_mark(0).map(|(range, after, _)| (range, after))
@@ -3229,7 +3232,7 @@ fn the_head_mark_sits_on_the_end_that_moves_and_o_swaps_it() {
 fn v_starts_on_a_line_the_viewport_cuts_into() {
     let (_app, mut window, state) = reader(&format!("<p>{}</p>", "word ".repeat(80)));
     window.simulate_resize(gpui::size(px(240.), px(600.)));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     let leaf = leaf_bounds(&state)[0];
     // The first line shows all but its top pixel.
     let viewport = Bounds {
@@ -3237,7 +3240,7 @@ fn v_starts_on_a_line_the_viewport_cuts_into() {
         size: gpui::size(leaf.size.width, px(300.)),
     };
     assert!(state.start_visual("message", viewport));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text().as_deref(), Some("w"));
     // On the first line, not the one below it.
     assert_eq!(state.head_line().map(|line| line.top()), Some(leaf.top()));
@@ -3253,7 +3256,7 @@ fn v_on_a_message_scrolled_out_of_view_starts_on_its_nearest_line() {
     };
     // Scrolled past it: the nearest line is its last.
     assert!(state.start_visual("message", below));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.visual(), Some(VisualKind::Char));
     assert_eq!(state.text().as_deref(), Some("S"));
     let line = state.head_line().unwrap();
@@ -3265,7 +3268,7 @@ fn v_on_a_message_scrolled_out_of_view_starts_on_its_nearest_line() {
         size: gpui::size(px(4000.), px(300.)),
     };
     assert!(state.start_visual("message", above));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text().as_deref(), Some("F"));
     assert!(state.take_visual_missed().is_none());
 }
@@ -3275,13 +3278,13 @@ fn paragraph_next_skips_lines_of_only_spaces() {
     // A line of just a tab, as a code block keeps it.
     let (_app, mut window, state) = reader("<pre>First\n\n\t\nSecond</pre>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     moved(&mut window, &state, Move::ParagraphNext, 1);
     assert!(state.text().unwrap().ends_with('S'), "{:?}", state.text());
     // A code block that ends in blank lines moves on to the next element.
     let (_app, mut window, state) = reader("<pre>First\n\n\n </pre><p>Second</p>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     moved(&mut window, &state, Move::ParagraphNext, 1);
     assert!(state.text().unwrap().ends_with('S'), "{:?}", state.text());
 }
@@ -3297,7 +3300,7 @@ fn v_with_the_viewport_between_paragraphs_starts_on_the_nearer_line() {
     };
     assert!(between.bottom() <= leaves[2].top() && between.top() >= leaves[1].bottom());
     assert!(state.start_visual("message", between));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(
         state.head_line().map(|line| line.top()),
         Some(leaves[2].top())
@@ -3397,7 +3400,7 @@ fn check_snapshot_selection(wide: bool) {
         }
     });
     let mut window = VisualTestContext::from_window(handle.into(), &app);
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     let body = leaf_bounds(&state)[0];
     let scale = f32::from(body.size.width) / 800.;
     let at = |x, y| body.origin + point(px(x) * scale, px(y) * scale);
@@ -3419,7 +3422,7 @@ fn check_snapshot_selection(wide: bool) {
             std::mem::take(&mut reader.picture.links)
         })
         .unwrap();
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert!(
         !state.menu_open(),
         "a menu closes when its only link is gone"
@@ -3430,7 +3433,7 @@ fn check_snapshot_selection(wide: bool) {
             cx.notify();
         })
         .unwrap();
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     right_click(&mut window, start);
     let (menu, _) = state
         .menu_frame(Instant::now(), Motion::new(false))
@@ -3506,7 +3509,7 @@ fn check_snapshot_selection(wide: bool) {
     // Visual mode walks native lines only: web view text keeps to the
     // mouse, and `v` leaves its selection alone rather than failing on it.
     assert!(!state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.visual(), None);
     assert_eq!(state.text().as_deref(), Some("tracking"));
     click(&mut window, at(480., 32.), 3);
@@ -3593,7 +3596,7 @@ fn mixed_reader() -> (TestAppContext, VisualTestContext, ReaderSelection) {
         },
     });
     let mut window = VisualTestContext::from_window(handle.into(), &app);
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     (app, window, state)
 }
 
@@ -3601,7 +3604,7 @@ fn mixed_reader() -> (TestAppContext, VisualTestContext, ReaderSelection) {
 fn shift_click_from_visual_lines_into_web_text_does_not_panic() {
     let (_app, mut window, state) = mixed_reader();
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     state.set_visual_kind(VisualKind::Line);
     assert_eq!(state.text().as_deref(), Some("Native first line."));
     let web = {
@@ -3630,7 +3633,7 @@ fn shift_click_from_visual_lines_into_web_text_does_not_panic() {
         modifiers: Modifiers::shift(),
         click_count: 1,
     });
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     // Visual mode ends, the selection runs from the native text into the
     // web text, and nothing asked a snapshot for lines it does not have.
     assert_eq!(state.visual(), None);
@@ -3644,7 +3647,7 @@ fn shift_click_from_visual_lines_into_web_text_does_not_panic() {
 fn shift_click_before_a_visual_anchor_keeps_the_anchor_character() {
     let (_app, mut window, state) = reader("<p>ABCDE</p>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     // Anchor on "C", head on "A".
     moved(&mut window, &state, Move::Right, 2);
     moved(&mut window, &state, Move::SwapEnds, 1);
@@ -3682,13 +3685,13 @@ fn a_visual_start_that_waited_for_its_text_asks_to_be_revealed_once() {
         shown: toggle,
     });
     let mut window = VisualTestContext::from_window(window.into(), &app);
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     // Nothing drawn yet: the start waits for the text.
     assert!(state.start_visual("message", whole()));
     shown.set(true);
     window.update(|window, cx| {
         window.refresh();
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
     });
     assert_eq!(state.visual(), Some(VisualKind::Char));
     assert!(state.take_visual_reveal());
@@ -3696,7 +3699,7 @@ fn a_visual_start_that_waited_for_its_text_asks_to_be_revealed_once() {
     // A start on text already drawn glides at once and asks for nothing.
     state.end_visual();
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert!(!state.take_visual_reveal());
 }
 
@@ -3710,7 +3713,7 @@ fn a_reply_keeps_the_quote_depth_of_a_selection_inside_quoted_history() {
         size: gpui::size(quoted.size.width, quoted.size.height),
     };
     assert!(state.start_visual("message", viewport));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     moved(&mut window, &state, Move::WordEnd, 1);
     // A copy is just the characters; a reply says whose words they were.
     assert_eq!(state.text().as_deref(), Some("Can"));
@@ -3726,7 +3729,7 @@ fn a_reply_keeps_the_quote_depth_of_a_selection_inside_quoted_history() {
 fn the_selection_knows_its_message_while_the_next_frame_renders() {
     let (_app, mut window, state) = reader("<p>Ships on Monday.</p>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     // The menu is built during render, after the frame has started.
     state.frame_started();
     assert_eq!(
@@ -3741,7 +3744,7 @@ fn a_blank_selection_inside_quoted_history_gets_no_quote_markers() {
         reader("<p>Yes.</p><blockquote><p>Can you send the rota?</p></blockquote>");
     let quoted = leaf_bounds(&state)[1];
     assert!(state.start_visual("message", quoted));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     // Just the space after "Can".
     moved(&mut window, &state, Move::Right, 3);
     moved(&mut window, &state, Move::SwapEnds, 1);
@@ -3920,7 +3923,7 @@ fn received_table_positions_follow_row_and_column_spans() {
     );
     let (_app, mut window, state) = reader_with_scroll(html, Some(ScrollHandle::new()));
     window.simulate_resize(gpui::size(px(980.), px(700.)));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     let verify = |must_align: bool| {
         let state = state.0.borrow();
         let leaf = |text: &str| {
@@ -3969,7 +3972,7 @@ fn received_table_positions_follow_row_and_column_spans() {
     };
     verify(true);
     window.simulate_resize(gpui::size(px(325.), px(700.)));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     verify(false);
 }
 
@@ -3984,7 +3987,7 @@ fn a_received_table_fits_spanned_labels_when_the_pane_has_room() {
     let (_app, mut window, state) = reader_with_scroll(html, Some(ScrollHandle::new()));
     for width in [980., 500.] {
         window.simulate_resize(gpui::size(px(width), px(700.)));
-        window.update(|window, cx| window.draw(cx).clear());
+        window.update(|window, cx| window.draw(cx).clear(cx));
         let state = state.0.borrow();
         let leaf = |text: &str| {
             state
@@ -4268,7 +4271,7 @@ fn a_reply_keeps_the_depth_of_one_quoted_web_view_paragraph() {
         },
     });
     let mut window = VisualTestContext::from_window(handle.into(), &app);
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     let web = leaf_bounds(&state)[0];
     let scale = web.size.width / px(800.);
     // A triple-click on "Arrives": the quoted paragraph alone.
@@ -4288,7 +4291,7 @@ fn j_stays_in_its_table_column_beside_a_taller_cell() {
          <tr><td>South</td><td>End</td></tr></table>",
     );
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text().as_deref(), Some("N"));
     moved(&mut window, &state, Move::Down, 1);
     // Down the column to "South", not into the taller cell beside it.
@@ -4309,7 +4312,7 @@ fn the_nearest_line_off_screen_is_nearest_on_screen_not_in_reading_order() {
         size: gpui::size(px(4000.), px(300.)),
     };
     assert!(state.start_visual("message", below));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     // The left cell reaches lowest: its last line, "Bottom".
     assert_eq!(state.text().as_deref(), Some("B"));
 }
@@ -4318,7 +4321,7 @@ fn the_nearest_line_off_screen_is_nearest_on_screen_not_in_reading_order() {
 fn gg_and_capital_g_go_to_the_ends_of_the_message() {
     let (_app, mut window, state) = reader("<p>First one.</p><p>Second one.</p>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     moved(&mut window, &state, Move::MessageEnd, 1);
     assert_eq!(state.text().as_deref(), Some("First one.\n\nSecond one."));
     moved(&mut window, &state, Move::MessageStart, 1);
@@ -4366,7 +4369,7 @@ fn j_reads_the_rest_of_a_table_cell_before_moving_down_the_column() {
          <tr><td>Below</td><td>x</td></tr></table>",
     );
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text().as_deref(), Some("O"));
     moved(&mut window, &state, Move::Down, 1);
     assert!(state.text().unwrap().ends_with('T'), "{:?}", state.text());
@@ -4376,7 +4379,7 @@ fn j_reads_the_rest_of_a_table_cell_before_moving_down_the_column() {
 fn a_shift_drag_across_a_visual_anchor_keeps_its_character() {
     let (_app, mut window, state) = reader("<p>ABCDE</p>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     // Anchor on "C", head on "A".
     moved(&mut window, &state, Move::Right, 2);
     moved(&mut window, &state, Move::SwapEnds, 1);
@@ -4414,7 +4417,7 @@ fn a_right_click_past_the_end_of_a_line_selects_nothing() {
         click_count: 1,
         first_mouse: false,
     });
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text(), None);
     assert!(!state.menu_open());
 }
@@ -4424,7 +4427,7 @@ fn paging_moves_the_head_by_distance_on_screen() {
     let (_app, mut window, state) =
         reader("<p>One.</p><p>Two.</p><p>Three.</p><p>Four.</p><p>Five.</p>");
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     let leaves = leaf_bounds(&state);
     // As far as the third paragraph is below the first.
     let distance = leaves[2].top() - leaves[0].top();
@@ -4743,7 +4746,7 @@ fn paging_down_a_grid_table_keeps_to_the_column() {
     };
     let leaves = leaf_bounds(&state);
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     // From "Left 0" over to "Right 0".
     moved(&mut window, &state, Move::WordNext, 2);
     assert_eq!(state.text().as_deref(), Some("Left 0\tR"));
@@ -4841,7 +4844,7 @@ fn j_keeps_to_a_grid_column_from_a_cells_second_paragraph() {
     };
     let viewport = leaf_bounds(&state)[two];
     assert!(state.start_visual("message", viewport));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text().as_deref(), Some("T"));
     moved(&mut window, &state, Move::Down, 1);
     // Down the right column to "Three", not across into "B".
@@ -4884,7 +4887,7 @@ fn v_leaves_a_selection_in_web_view_text_alone() {
     // Visual mode can't walk web view text: `v` neither starts nor replaces
     // the selection with one native character.
     assert!(!state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.visual(), None);
     assert_eq!(state.text().as_deref(), Some("words"));
 }
@@ -4893,7 +4896,7 @@ fn v_leaves_a_selection_in_web_view_text_alone() {
 fn shift_click_from_visual_lines_into_web_text_keeps_the_whole_anchor_line() {
     let (_app, mut window, state) = mixed_reader();
     assert!(state.start_visual("message", whole()));
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     // The anchor mid-line, on "first"; the head at the line's start.
     moved(&mut window, &state, Move::WordNext, 1);
     moved(&mut window, &state, Move::SwapEnds, 1);
@@ -4942,7 +4945,7 @@ fn a_right_click_in_empty_web_view_space_selects_nothing() {
         click_count: 1,
         first_mouse: false,
     });
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text(), None);
     assert!(!state.menu_open());
     // Beside "words" on its row, past the text's end.
@@ -4954,7 +4957,7 @@ fn a_right_click_in_empty_web_view_space_selects_nothing() {
         click_count: 1,
         first_mouse: false,
     });
-    window.update(|window, cx| window.draw(cx).clear());
+    window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(state.text(), None);
     assert!(!state.menu_open());
 }

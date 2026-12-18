@@ -647,6 +647,8 @@ pub(super) enum Lines {
     Object(SharedString),
 }
 
+// Built per call and dropped, so the shaped line's size is not worth a box.
+#[allow(clippy::large_enum_variant)]
 enum Shaped<'a> {
     Mail(gpui::WrappedLine),
     Pre(gpui::ShapedLine),
@@ -3152,14 +3154,6 @@ pub(super) fn visual_object(
     .into_any_element()
 }
 
-impl IntoElement for Region {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Region {
     type RequestLayoutState = ();
     type PrepaintState = Option<Range<usize>>;
@@ -3339,14 +3333,6 @@ impl Scope {
     /// The colour of visual mode's mark on the head.
     pub(crate) fn head_color(mut self, color: u32) -> Self {
         self.head_color = color;
-        self
-    }
-}
-
-impl IntoElement for Scope {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
         self
     }
 }
@@ -3682,7 +3668,7 @@ impl Scope {
             return;
         };
         let offset = scroll.offset();
-        let max = scroll.max_offset().height;
+        let max = scroll.max_offset().y;
         let y = (offset.y + px(step)).clamp(-max, px(0.));
         if y != offset.y {
             scroll.set_offset(point(offset.x, y));

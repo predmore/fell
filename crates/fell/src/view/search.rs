@@ -263,7 +263,7 @@ impl Inbox {
         &mut self,
         animating: bool,
         list_width: f32,
-    ) -> Option<(u64, gpui::AnyView)> {
+    ) -> Option<(u64, gpui::ViewElement<gpui::AnyView>)> {
         let search = self.session.search.as_ref().filter(|search| {
             search.editing
                 && !animating
@@ -315,7 +315,7 @@ impl Inbox {
         subject: &str,
         (columns, subject_rule): (ReaderColumns, f32),
         web: &HashMap<String, super::web_mail::Frame>,
-    ) -> Option<(u64, gpui::AnyView)> {
+    ) -> Option<(u64, gpui::ViewElement<gpui::AnyView>)> {
         if panes != (true, true)
             || animating
             || self.session.pane != Pane::List
@@ -395,7 +395,8 @@ impl Inbox {
             && self.correspondent_key(key)
         {
             if let Some(log) = &self.frames {
-                log.borrow_mut().key(started, stroke.unparse());
+                log.borrow_mut()
+                    .key(started, stroke.unparse(gpui::OperatingSystem::Linux));
             }
             cx.notify();
             return true;
@@ -430,7 +431,8 @@ impl Inbox {
             return false;
         }
         if let Some(log) = &self.frames {
-            log.borrow_mut().key(started, stroke.unparse());
+            log.borrow_mut()
+                .key(started, stroke.unparse(gpui::OperatingSystem::Linux));
         }
         let previous = self.session.search_generation;
         let step = match text {
@@ -1650,7 +1652,7 @@ pub(super) fn header(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|inbox, _, window, cx| {
-                        window.focus(&inbox.focus);
+                        window.focus(&inbox.focus, cx);
                         let before = inbox.before_step();
                         let step = inbox.session.perform(Action::Search, inbox.page_rows());
                         inbox.apply_step(step, before, cx);
@@ -1818,7 +1820,7 @@ pub(super) fn rows(
     })
     .flex_1()
     .min_h_0()
-    .track_scroll(scroll)
+    .track_scroll(&scroll)
 }
 
 /// A folder list's offset after its rows went from `from` to `to` pixels
@@ -2492,7 +2494,7 @@ mod tests {
             .unwrap();
         let window: gpui::AnyWindowHandle = handle.into();
         window
-            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .update(&mut app, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         handle
             .update(&mut app, |inbox, _, cx| {
@@ -2505,7 +2507,7 @@ mod tests {
             })
             .unwrap();
         window
-            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .update(&mut app, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         handle
             .update(&mut app, |inbox, _, _| {
