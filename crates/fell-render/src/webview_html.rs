@@ -39,6 +39,11 @@ impl ReaderText {
 /// one is the paragraph gap.
 pub const READER_HEADING_GAP_BELOW: f32 = 0.35;
 
+/// Heading sizes in pixels, `h1` to `h6`, in the native reader and in
+/// colourless web mail: GPUI's `text_xl`, `text_lg` and `text_base` at its
+/// 16 px rem.
+pub const READER_HEADING_SIZES: [f32; 6] = [20., 18., 16., 16., 16., 16.];
+
 /// Space between items in a native or colorless web list.
 pub fn reader_list_gap(size: f32) -> f32 {
     size * 0.25
@@ -453,9 +458,13 @@ impl WebMail {
             )
             .unwrap();
             // Zero specificity: an author's heading or font rule still wins.
+            // Headings take the native reader's sizes, so `w` keeps them.
+            let [h1, h2, h3, ..] = READER_HEADING_SIZES;
             write!(
                 link_css,
-                ":where(h1, h2, h3, h4, h5, h6) {{ line-height: {}; }} ",
+                ":where(h1, h2, h3, h4, h5, h6) {{ line-height: {}; }} \
+                 :where(h1) {{ font-size: {h1}px; }} :where(h2) {{ font-size: {h2}px; }} \
+                 :where(h3, h4, h5, h6) {{ font-size: {h3}px; }} ",
                 ReaderText::Heading.line_height_ratio(),
             )
             .unwrap();
@@ -2705,6 +2714,11 @@ mod tests {
         let page =
             WebMail::prepare("<h1>Harbour</h1>").page_with_style("light", Some(&style), |_| None);
         assert!(page.contains(":where(h1, h2, h3, h4, h5, h6) { line-height: 1.25; }"));
+        // The native reader's heading sizes, whatever the UI size.
+        assert!(page.contains(
+            ":where(h1) { font-size: 20px; } :where(h2) { font-size: 18px; } \
+             :where(h3, h4, h5, h6) { font-size: 16px; }"
+        ));
         let words = "Saturday harbour walk route tide times and what to bring ".repeat(3);
         let estimate = |html: &str, size: f32| {
             WebMail::prepare(html)
@@ -2718,17 +2732,33 @@ mod tests {
                 .unwrap()
         };
         for size in [15., 20.] {
-            // A heading measures as text at its size with a unitless 1.25.
-            for (tag, em) in [("h1", 2.), ("h2", 1.5), ("h3", 1.17)] {
+            // A heading measures as text at the native reader's size with a
+            // unitless 1.25, whatever the UI size.
+            for (tag, px) in ["h1", "h2", "h3", "h4", "h5", "h6"]
+                .into_iter()
+                .zip(READER_HEADING_SIZES)
+            {
                 assert_eq!(
                     estimate(&format!("<{tag} style='margin:0'>{words}</{tag}>"), size),
                     estimate(
-                        &format!("<div style='font-size:{em}em;line-height:1.25'>{words}</div>"),
+                        &format!("<div style='font-size:{px}px;line-height:1.25'>{words}</div>"),
                         size,
                     ),
                     "{tag} at {size}px",
                 );
             }
+            // The sender's own heading size still wins.
+            assert_eq!(
+                estimate(
+                    &format!("<style>h2 {{ margin: 0; font-size: 2em }}</style><h2>{words}</h2>"),
+                    size
+                ),
+                estimate(
+                    &format!("<div style='font-size:2em;line-height:1.25'>{words}</div>"),
+                    size,
+                ),
+                "authored h2 at {size}px",
+            );
             // A larger run in prose follows the unitless body line height.
             assert_eq!(
                 estimate(&format!("<div style='font-size:2em'>{words}</div>"), size),
@@ -2745,7 +2775,7 @@ mod tests {
                 15.
             ),
             estimate(
-                &format!("<div style='font-size:2em;line-height:20px'>{words}</div>"),
+                &format!("<div style='font-size:20px;line-height:20px'>{words}</div>"),
                 15.
             ),
         );
@@ -2759,7 +2789,7 @@ mod tests {
                     ),
                     15.,
                 ) >= estimate(
-                    &format!("<div style='font-size:2em;line-height:1.6'>{words}</div>"),
+                    &format!("<div style='font-size:20px;line-height:1.6'>{words}</div>"),
                     15.
                 ),
                 "{keyword}",
@@ -2804,7 +2834,7 @@ mod tests {
             let gap = reader_paragraph_gap(size);
             let below = size * READER_HEADING_GAP_BELOW;
             let prose = "<p>Plans for the weekend.</p>";
-            let flat = "<div style='font-size:1.5em;line-height:1.25'>Harbour walk</div>";
+            let flat = "<div style='font-size:18px;line-height:1.25'>Harbour walk</div>";
             // One paragraph gap above a heading and 0.35 em under it, as
             // the native reader spaces them.
             let between = estimate(&format!("{prose}<h2>Harbour walk</h2>{prose}"));
@@ -2836,7 +2866,7 @@ mod tests {
                 .estimated_height_with_style(600., Some(&style))
                 .unwrap()
         };
-        let flat = "<div style='font-size:1.5em;line-height:1.25'>Harbour walk</div>";
+        let flat = "<div style='font-size:18px;line-height:1.25'>Harbour walk</div>";
         assert!(
             (estimate("<h2>Harbour walk</h2><p>Plans.</p>")
                 - estimate(&format!("{flat}<p>Plans.</p>"))
@@ -2868,7 +2898,7 @@ mod tests {
         // The sender's own heading margins still win.
         let authored =
             "<style>h2 { margin: 0 }</style><p>Plans.</p><h2>Harbour walk</h2><p>Plans.</p>";
-        let flat = "<p>Plans.</p><div style='font-size:1.5em;line-height:1.25'>Harbour walk</div><p>Plans.</p>";
+        let flat = "<p>Plans.</p><div style='font-size:18px;line-height:1.25'>Harbour walk</div><p>Plans.</p>";
         let estimate = |html: &str| {
             WebMail::prepare(html)
                 .estimated_height_with_style(600., Some(&style))

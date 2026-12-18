@@ -1670,7 +1670,17 @@ impl Font {
             "h6" => 0.67,
             _ => 1.,
         };
-        let default = self.size * scale;
+        // Colourless mail's headings take the native reader's pixel sizes.
+        let reader_heading = self
+            .reader
+            .then(|| {
+                ["h1", "h2", "h3", "h4", "h5", "h6"]
+                    .iter()
+                    .position(|tag| *tag == name)
+            })
+            .flatten()
+            .map(|level| super::READER_HEADING_SIZES[level]);
+        let default = reader_heading.unwrap_or(self.size * scale);
         let mut size: Option<(bool, Option<Length>)> = None;
         let mut line: Option<(bool, &str)> = None;
         let mut family: Option<(bool, &str)> = None;
@@ -1702,7 +1712,9 @@ impl Font {
                 _ => {}
             }
         }
-        let relative_size = self.relative_size && !matches!(size, Some((_, Some(Length::Px(_)))));
+        let relative_size = self.relative_size
+            && !matches!(size, Some((_, Some(Length::Px(_)))))
+            && !(reader_heading.is_some() && size.is_none_or(|(_, size)| size.is_none()));
         let size = if zero {
             0.
         } else {
@@ -3517,7 +3529,8 @@ fn height_estimates_account_for_headings_image_hints_and_table_rows() {
         r#"<table><tr><td><h1>Today</h1></td><td><h1>News</h1></td></tr><tr><td colspan="2"><img width="300" src="https://example.test/photo"></td></tr></table>"#,
     );
     let height = mail.estimated_height(420.);
-    assert!((300. ..330.).contains(&height), "{height}");
+    // Two 20 px headings in a row above a 200 px image row.
+    assert!((285. ..310.).contains(&height), "{height}");
     assert!(mail.estimated_height(180.) < height);
 }
 

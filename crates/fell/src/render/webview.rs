@@ -3338,7 +3338,11 @@ mod tests {
             inset: false,
         };
         let heading = "Saturday's harbour walk: the route, the tide times and what to bring";
-        for (tag, scale) in [("h1", 2.), ("h2", 1.5)] {
+        // The native reader's heading sizes, as `native.rs` paints them.
+        for (tag, size) in [
+            ("h1", fell_render::READER_HEADING_SIZES[0]),
+            ("h2", fell_render::READER_HEADING_SIZES[1]),
+        ] {
             // Prose above keeps the first line's glyph box clear of the page top.
             let html = format!(
                 "<p>Plans for the weekend.</p>\
@@ -3357,7 +3361,7 @@ mod tests {
                 .map(|rect| css_rect(&shot, *rect)[1])
                 .collect();
             assert!(tops.len() >= 2, "{tag} should wrap at 360px: {tops:?}");
-            let pitch = fell_render::ReaderText::Heading.line_height(style.size * scale);
+            let pitch = fell_render::ReaderText::Heading.line_height(size);
             for pair in tops.windows(2) {
                 assert!(
                     (pair[1] - pair[0] - pitch).abs() <= 1.,
