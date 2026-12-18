@@ -134,7 +134,36 @@ fn heading_line(line: &str) -> bool {
         word.chars().any(char::is_alphabetic)
             && word.chars().all(|c| !c.is_alphabetic() || c.is_lowercase())
     });
-    lowercase_word && !when(line) && !closing_line(line) && !clause(&line.to_lowercase())
+    lowercase_word
+        && !when(line)
+        && !closing_line(line)
+        && !thanks_line(line)
+        && !clause(&line.to_lowercase())
+}
+
+/// Thanks or a closing word running on into prose: "Thanks for the
+/// update", "Cheers to the volunteers". Finished prose like this doesn't hide
+/// a heading below it, but it isn't a heading itself. "Best practices for
+/// the team" still is.
+fn thanks_line(line: &str) -> bool {
+    const LEADS: &[&str] = &[
+        "thanks",
+        "thank you",
+        "many thanks",
+        "cheers",
+        "love",
+        "best of",
+        "best wishes",
+        "take care",
+    ];
+    const PROSE: &[&str] = &["for", "to", "the", "of", "your", "you", "so", "again", "a"];
+    let words = plain_words(line);
+    LEADS.iter().any(|lead| {
+        let lead: Vec<&str> = lead.split(' ').collect();
+        words.len() > lead.len()
+            && words.iter().zip(&lead).all(|(word, lead)| word == lead)
+            && (lead.len() > 1 || PROSE.contains(&words[1].as_str()))
+    })
 }
 
 /// A time, a phone number or a line made only of day words: "Tuesday 3pm",
@@ -205,8 +234,9 @@ fn clause(lower: &str) -> bool {
         "i", "i'm", "i've", "i'll", "i'd", "we", "we're", "we've", "we'll", "we'd", "you",
         "you're", "you've", "you'll", "you'd", "he", "he's", "he'll", "he'd", "she", "she's",
         "she'll", "she'd", "they", "they're", "they've", "they'll", "they'd", "it", "it's",
-        "it'll", "that's", "there's", "let's", "let", "can", "can't", "could", "would", "should",
-        "will", "won't", "shall", "might", "must", "please", "is", "are", "was", "were", "am",
+        "it'll", "that's", "who's", "how's", "where's", "me", "him", "her", "us", "them",
+        "there's", "let's", "let", "can", "can't", "could", "would", "should", "will", "won't",
+        "shall", "might", "must", "please", "is", "are", "was", "were", "am",
     ];
     lower
         .split_whitespace()
@@ -407,6 +437,14 @@ mod tests {
             "All the best to you",
             "It worked",
             "He's bringing the van",
+            "Thanks for coming",
+            "Thanks for the update",
+            "Many thanks for your help",
+            "Love the new layout",
+            "Best of the three drafts",
+            "Cheers to the volunteers who stayed late",
+            "Works for me",
+            "Who's bringing the chairs",
             "I can do Tuesday",
             "Let me know",
             "Please confirm the date",
@@ -423,6 +461,11 @@ mod tests {
         ] {
             assert_eq!(headings(&sectioned(line)), Vec::<&str>::new(), "{line}");
         }
+        // Labels that only look like they start a sign-off are still headings.
+        assert_eq!(
+            headings(&sectioned("Best practices for the room")),
+            ["Best practices for the room", "Budget and timing"]
+        );
         // The real section is found once a second one joins it.
         assert_eq!(
             headings(&sectioned("What worked")),
