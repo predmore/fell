@@ -1845,7 +1845,7 @@ const MAX_BINDING_ROWS: f32 = 9.;
 const IDENTITY_ROW_HEIGHT: f32 = 48.;
 const INDEX_FOOTER_HEIGHT: f32 = 21.;
 const SEARCH_SUMMARY_HEIGHT: f32 = 70.;
-const AI_CONFIRM_HEIGHT: f32 = 260.;
+const AI_CONFIRM_HEIGHT: f32 = 232.;
 const VALUE_TEXT_SIZE: f32 = 13.;
 const VALUE_ROW_PADDING: f32 = 10.;
 const NOTE_LINE_HEIGHT: f32 = 15.;
@@ -1917,7 +1917,7 @@ pub(super) fn card_height(nav: &nav::Nav, room: f32, narrow: bool, font_size: f3
         Page::ConfirmAi { .. } => {
             AI_CONFIRM_HEIGHT
                 + if nav.ai_confirm_note { 24. } else { 0. }
-                + if narrow { 44. } else { 0. }
+                + if narrow { 30. } else { 0. }
         }
         Page::IdentityImport => 54. + (nav.identity_candidates + 1) as f32 * IDENTITY_ROW_HEIGHT,
         Page::Bindings => unreachable!(),
@@ -2297,7 +2297,8 @@ pub(super) fn card(
                             cx,
                         ));
                 } else if let Row::Ai(feature) = setting {
-                    let row_view = ai::row_view(&view.ai, view.harnesses.as_ref(), feature);
+                    let row_view =
+                        ai::row_view(&view.ai, view.harnesses.as_ref(), feature, width < 560.);
                     // With nothing to run a feature, its value can't change.
                     let runnable = !view.harnesses.as_ref().is_some_and(|harnesses| {
                         harnesses.config.is_ok() && ai::options(Some(harnesses)).is_empty()
@@ -2318,10 +2319,11 @@ pub(super) fn card(
                                     .text_size(px(12.))
                                     .line_height(px(15.))
                                     .truncate()
+                                    .when(blocked, |line| line.font_weight(FontWeight::SEMIBOLD))
                                     .text_color(rgb(if blocked {
                                         theme.error
                                     } else if row_view.state == ai::RowState::On
-                                        && row_view.description.contains("off this computer")
+                                        && row_view.description.starts_with("Sends text off")
                                     {
                                         remote_tint(theme)
                                     } else if selected {

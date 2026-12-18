@@ -131,8 +131,8 @@ pub(super) fn destination(locality: Locality) -> &'static str {
 }
 
 /// A blocked row's reason; the key that fixes it shows only on the selected row.
-pub(super) const BLOCKED_READ: &str = "Can't read this mailbox · Enter allows Read";
-pub(super) const BLOCKED_READ_SHORT: &str = "Can't read this mailbox";
+pub(super) const BLOCKED_READ: &str = "Can't read mail · Enter allows Read";
+pub(super) const BLOCKED_READ_SHORT: &str = "Can't read mail";
 pub(super) const INTRO: &str = "Each feature stays off until you turn it on here.";
 pub(super) const INTRO_NO_HARNESS: &str = "No harness is installed yet. Press a for Agents.";
 pub(super) const SEARCH: &str = "Uses the local model, so mail never leaves this computer";
@@ -163,11 +163,20 @@ pub(super) struct RowView {
 }
 
 /// The row's description and value for the current settings.
+/// `compact` drops "panel" so remote or local survives in a narrow card.
 pub(super) fn row_view(
     state: &AiState,
     harnesses: Option<&HarnessSettings>,
     feature: AiFeature,
+    compact: bool,
 ) -> RowView {
+    let panel_mark = |follows_panel: bool| {
+        if follows_panel && !compact {
+            " · panel"
+        } else {
+            ""
+        }
+    };
     let view = |state, description: String, value: &str, detail: Option<&str>| RowView {
         state,
         description,
@@ -186,12 +195,23 @@ pub(super) fn row_view(
                 .iter()
                 .find(|option| option.id == settings.harness_override)
                 .or(options.first())?;
-            Some(format!(
-                "{} · {}",
-                chosen.name,
-                locality_word(chosen.locality)
+            Some((
+                chosen.locality,
+                format!(
+                    "{}{} · {}",
+                    chosen.name,
+                    panel_mark(chosen.id.is_none()),
+                    locality_word(chosen.locality)
+                ),
             ))
         });
+        // Off says what turning it on would send, in the same words, dimmer.
+        let description = match detail.as_ref().map(|(locality, _)| *locality) {
+            Some(Locality::Remote) => "Would send text off this computer".to_owned(),
+            Some(Locality::Local) => "Would keep text on this computer".to_owned(),
+            None => blurb(feature).into(),
+        };
+        let detail = detail.map(|(_, detail)| detail);
         let detail = detail.or_else(|| {
             harnesses
                 .is_some_and(|harnesses| harnesses.config.is_ok())
@@ -199,7 +219,7 @@ pub(super) fn row_view(
         });
         return RowView {
             state: RowState::Off,
-            description: blurb(feature).into(),
+            description,
             value: "Off".into(),
             detail,
         };
@@ -255,15 +275,11 @@ pub(super) fn row_view(
     }
     // One line, so turning a feature on never moves the rows below.
     let description = match locality {
-        Locality::Remote => "Sends conversation text off this computer".to_owned(),
-        Locality::Local => "Conversation text stays on this computer".to_owned(),
+        Locality::Remote => "Sends text off this computer".to_owned(),
+        Locality::Local => "Keeps text on this computer".to_owned(),
     };
     // A feature that follows the panel says so: changing the panel moves it too.
-    let panel = if settings.harness_override.is_none() {
-        " · panel"
-    } else {
-        ""
-    };
+    let panel = panel_mark(settings.harness_override.is_none());
     RowView {
         state: RowState::On,
         description,
@@ -330,6 +346,7 @@ impl Inbox {
                     &self.settings_view.ai,
                     self.settings_view.harnesses.as_ref(),
                     feature,
+                    false,
                 );
                 let can_run = !options(self.settings_view.harnesses.as_ref()).is_empty();
                 if current.enabled && row.state == RowState::Blocked && can_run {
@@ -708,6 +725,7 @@ mod tests {
                         &inbox.settings_view.ai,
                         inbox.settings_view.harnesses.as_ref(),
                         AiFeature::Summary,
+                        false,
                     )
                 })
                 .unwrap()
@@ -716,7 +734,7 @@ mod tests {
             row(&mut app),
             RowView {
                 state: RowState::On,
-                description: "Sends conversation text off this computer".into(),
+                description: "Sends text off this computer".into(),
                 value: "On".into(),
                 detail: Some("Codex · remote".into()),
             }
@@ -786,7 +804,8 @@ mod tests {
                 .update(&mut app, |inbox, _, _| row_view(
                     &inbox.settings_view.ai,
                     inbox.settings_view.harnesses.as_ref(),
-                    AiFeature::Summary
+                    AiFeature::Summary,
+                    false
                 )
                 .state)
                 .unwrap(),
@@ -844,6 +863,7 @@ mod tests {
                         &inbox.settings_view.ai,
                         inbox.settings_view.harnesses.as_ref(),
                         AiFeature::Summary,
+                        false,
                     )
                     .state
                 })
