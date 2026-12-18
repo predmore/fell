@@ -7343,7 +7343,8 @@ impl Inbox {
     }
 
     /// The empty space at the end of the conversation: its bottom padding,
-    /// and the padding and gap below an open last message.
+    /// and the padding inside an open last message's card. The card's
+    /// margin is outside its bounds, so `end - last` already counts it.
     fn blank_below_messages(&self, item_bounds: &[(f32, f32)]) -> f32 {
         let Some(&(_, last)) = item_bounds.last() else {
             return 0.;
@@ -7356,7 +7357,7 @@ impl Inbox {
             .last()
             .is_some_and(|message| message.expanded)
         {
-            EXPANDED_CARD_BOTTOM_PX + MESSAGE_GAP_PX
+            EXPANDED_CARD_BOTTOM_PX
         } else {
             0.
         };
@@ -22366,7 +22367,7 @@ mod tests {
             (vec![100., 40., 40., 150.], 0., 9, -130., 2, None),
             // Unless the end hides no more than the open last message's
             // blank padding: then the folded row shows whole.
-            (vec![40., 40., 40., 135.], 0., 9, -40., 1, None),
+            (vec![40., 40., 40., 130.], 0., 9, -40., 1, None),
             // An open body whose header scrolled away stays the target.
             (vec![400., 40., 150.], 0., 1, -100., 0, None),
             // A page that would cut a folded row shows it whole when that
@@ -22383,7 +22384,10 @@ mod tests {
             (vec![100., 40., 40., 150.], -130., 9, -130., 3, Some(3)),
             // It may settle up by blank space to show a folded row whole,
             // and still keeps the selected message.
-            (vec![40., 40., 40., 135.], -55., 9, -40., 3, Some(3)),
+            (vec![40., 40., 40., 130.], -50., 9, -40., 3, Some(3)),
+            // More than that blank stays at the end: the card's margin is
+            // not extra blank, so no landing cuts its last line.
+            (vec![40., 40., 40., 135.], 0., 9, -55., 2, None),
         ];
         for (heights, start, half_pages, landing, target, selected) in cases {
             let (mut app, reader) = pending_inbox();
