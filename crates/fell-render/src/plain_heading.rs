@@ -203,9 +203,10 @@ fn when(line: &str) -> bool {
 fn clause(lower: &str) -> bool {
     const WORDS: &[&str] = &[
         "i", "i'm", "i've", "i'll", "i'd", "we", "we're", "we've", "we'll", "we'd", "you",
-        "you're", "you've", "you'll", "you'd", "he", "she", "they", "they're", "it's", "that's",
-        "there's", "let's", "let", "can", "can't", "could", "would", "should", "will", "won't",
-        "shall", "might", "must", "please", "is", "are", "was", "were", "am",
+        "you're", "you've", "you'll", "you'd", "he", "he's", "he'll", "he'd", "she", "she's",
+        "she'll", "she'd", "they", "they're", "they've", "they'll", "they'd", "it", "it's",
+        "it'll", "that's", "there's", "let's", "let", "can", "can't", "could", "would", "should",
+        "will", "won't", "shall", "might", "must", "please", "is", "are", "was", "were", "am",
     ];
     lower
         .split_whitespace()
@@ -266,10 +267,22 @@ fn closing_line(line: &str) -> bool {
         if words.len() < phrase || words[..phrase].join(" ") != *closing {
             return false;
         }
-        let rest = &raw[phrase..];
+        let mut rest = &raw[phrase..];
+        // "Thanks to everyone", "Best to you all".
+        if rest.len() > 1 && rest[0].eq_ignore_ascii_case("to") {
+            rest = &rest[1..];
+        }
         let comma = raw[phrase - 1].ends_with(',');
         // A name, or the group it's addressed to: "Cheers Sam", "Thanks all".
-        const GROUP: &[&str] = &["all", "everyone", "everybody", "both", "team", "folks"];
+        const GROUP: &[&str] = &[
+            "all",
+            "everyone",
+            "everybody",
+            "both",
+            "team",
+            "folks",
+            "you",
+        ];
         let named = rest.iter().all(|word| {
             word.chars().next().is_some_and(char::is_uppercase)
                 || GROUP.contains(&word.trim_end_matches([',', '!']).to_lowercase().as_str())
@@ -388,6 +401,12 @@ mod tests {
             "Cheers all",
             "Thanks team",
             "Thanks again everyone",
+            "Thanks to everyone",
+            "Thanks to all",
+            "Best to all",
+            "All the best to you",
+            "It worked",
+            "He's bringing the van",
             "I can do Tuesday",
             "Let me know",
             "Please confirm the date",
