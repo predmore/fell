@@ -114,6 +114,11 @@ fn agent_reply_waits_for_editor_send_and_records_one_threaded_copy() {
         .unwrap();
     let hub = Arc::new(DraftHub::new());
     let mut app = TestAppContext::single();
+    // The MCP client and the draft socket wake GPUI tasks from their own
+    // threads. GPUI 0.3's test scheduler records each such wake with a
+    // symbolized backtrace while holding its lock, unless parking is allowed,
+    // which stalls the app thread long enough to time out request_send.
+    app.executor().allow_parking();
     app.update(|cx| draft_host::host_agent_drafts(cx, hub.clone()));
     let _requests = draft_host::inbox_socket(hub.clone(), None)
         .unwrap()

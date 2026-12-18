@@ -1419,13 +1419,11 @@ pub fn rpc_call(request: &Value) -> Result<Value, String> {
             err.to_string()
         }
     })?;
-    // The editor's reply can wait for a draft save and for its window to
-    // open and show the draft, which takes longer on a busy machine.
     stream
-        .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_write_timeout(Some(std::time::Duration::from_secs(2)))
         .ok();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
         .ok();
     writeln!(stream, "{request}").map_err(|err| err.to_string())?;
     let mut line = String::new();
