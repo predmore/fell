@@ -1655,16 +1655,17 @@ fn parts(row: &DraftMail<'_>) -> MessageParts {
 /// The part list sync would store for a fixture's attachments, so the
 /// row's paperclip and names come from it as they do for synced mail.
 fn attachment_parts(row: &DraftMail<'_>) -> Vec<fell_core::MimePart> {
-    attachment_names(row)
-        .into_iter()
+    attachments(row)
+        .iter()
         .enumerate()
-        .map(|(at, name)| fell_core::MimePart {
+        .map(|(at, file)| fell_core::MimePart {
             section: (at + 2).to_string(),
             role: fell_core::PartRole::Attachment,
-            mime_type: "application/octet-stream".into(),
-            filename: Some(name),
-            size: 0,
-            encoded_size: 0,
+            mime_type: file.mime_type.into(),
+            filename: Some(file.name.into()),
+            size: file.size,
+            // Base64 grows a part by a third.
+            encoded_size: file.size.div_ceil(3) * 4,
             encoding: fell_core::TransferEncoding::default(),
             content_id: None,
             disposition: fell_core::Disposition::Attachment,
@@ -1748,17 +1749,60 @@ fn reply_address(id: &str) -> Vec<Address> {
 }
 
 /// Names for the fixture attachments, as a forward lists them.
-fn attachment_names(row: &DraftMail<'_>) -> Vec<String> {
+/// A demo attachment as sync would describe it, with a believable size.
+struct FixtureFile {
+    name: &'static str,
+    mime_type: &'static str,
+    size: u64,
+}
+
+fn attachments(row: &DraftMail<'_>) -> &'static [FixtureFile] {
     if !row.attachment {
-        return Vec::new();
+        return &[];
     }
-    let names: &[&str] = match row.id {
-        "rows@fell.test" => &["inbox-rows.png"],
-        "tickets@fell.test" => &["tickets-friday.pdf", "seat-map.png"],
-        "offsite-q1-12@fell.test" => &["q1-offsite-agenda.pdf", "q1-offsite-budget.xlsx"],
-        _ => &["attachment"],
-    };
-    names.iter().map(|name| (*name).to_string()).collect()
+    match row.id {
+        "rows@fell.test" => &[FixtureFile {
+            name: "inbox-rows.png",
+            mime_type: "image/png",
+            size: 186_204,
+        }],
+        "tickets@fell.test" => &[
+            FixtureFile {
+                name: "tickets-friday.pdf",
+                mime_type: "application/pdf",
+                size: 94_731,
+            },
+            FixtureFile {
+                name: "seat-map.png",
+                mime_type: "image/png",
+                size: 412_877,
+            },
+        ],
+        "offsite-q1-12@fell.test" => &[
+            FixtureFile {
+                name: "q1-offsite-agenda.pdf",
+                mime_type: "application/pdf",
+                size: 248_391,
+            },
+            FixtureFile {
+                name: "q1-offsite-budget.xlsx",
+                mime_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                size: 38_620,
+            },
+        ],
+        _ => &[FixtureFile {
+            name: "attachment",
+            mime_type: "application/octet-stream",
+            size: 24_576,
+        }],
+    }
+}
+
+fn attachment_names(row: &DraftMail<'_>) -> Vec<String> {
+    attachments(row)
+        .iter()
+        .map(|file| file.name.to_string())
+        .collect()
 }
 
 fn first_line(body: &str) -> String {
@@ -1868,6 +1912,44 @@ mod tests {
             agenda.attachment_names,
             ["q1-offsite-agenda.pdf", "q1-offsite-budget.xlsx"]
         );
+    }
+
+    #[test]
+    fn demo_attachments_have_real_sizes() {
+        let messages = fixture_messages(&fixture_account());
+        let mut seen = 0;
+        for message in &messages {
+            let parts = message
+                .parts
+                .as_ref()
+                .map_or(&[][..], |parts| &parts.mime_parts[..]);
+            let names: Vec<_> = parts
+                .iter()
+                .filter_map(|part| part.filename.clone())
+                .collect();
+            assert_eq!(
+                names, message.attachment_names,
+                "{}",
+                message.headers.message_id.0
+            );
+            for part in parts {
+                assert!(part.size > 0, "{:?} has no size", part.filename);
+                assert!(part.encoded_size >= part.size);
+                seen += 1;
+            }
+        }
+        assert!(seen >= 5);
+        let agenda = messages
+            .iter()
+            .find(|message| message.headers.message_id.0 == "offsite-q1-12@fell.test")
+            .and_then(|message| message.parts.as_ref())
+            .unwrap();
+        let labels: Vec<_> = agenda
+            .mime_parts
+            .iter()
+            .map(|part| crate::attachments::chip_size_label(part.size))
+            .collect();
+        assert_eq!(labels, ["242.6 KiB", "37.7 KiB"]);
     }
 
     #[test]

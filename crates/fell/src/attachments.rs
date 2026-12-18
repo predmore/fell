@@ -62,6 +62,16 @@ impl Download {
     }
 }
 
+/// A chip's size, or nothing while the size is unknown. Sync stores 0 for
+/// a part whose size it hasn't learned, and "0 B" would read as an empty file.
+pub fn chip_size_label(bytes: u64) -> String {
+    if bytes == 0 {
+        String::new()
+    } else {
+        size_label(bytes)
+    }
+}
+
 pub fn size_label(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
@@ -322,6 +332,21 @@ mod tests {
             size: file.metadata().unwrap().len(),
             file,
         }
+    }
+
+    #[test]
+    fn chips_leave_an_unknown_size_blank() {
+        assert_eq!(chip_size_label(0), "");
+        assert_eq!(chip_size_label(1), "1 B");
+        assert_eq!(chip_size_label(1023), "1023 B");
+        assert_eq!(chip_size_label(1024), "1.0 KiB");
+        assert_eq!(chip_size_label(1024 * 1024), "1.0 MiB");
+        // Download progress without a total still counts from zero.
+        let start = Download {
+            fetched: 0,
+            total: 0,
+        };
+        assert_eq!(start.label(), "0 B");
     }
 
     #[test]
