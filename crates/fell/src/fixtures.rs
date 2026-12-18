@@ -1817,6 +1817,45 @@ fn first_line(body: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Only the project update breaks its plain text into sections. Every
+    /// other demo body, greetings, sign-offs, short replies and the long
+    /// letter included, stays paragraphs.
+    #[test]
+    fn only_sectioned_plain_mail_gets_headings() {
+        use crate::text_render::{BodyBlock, render_stored_body};
+
+        let headed: Vec<(String, Vec<String>)> = fixture_messages(&fixture_account())
+            .iter()
+            .filter_map(|message| {
+                let body = message.body_text.as_deref()?;
+                let headings: Vec<String> =
+                    render_stored_body(Some(body), &message.snippet, &message.headers.subject)
+                        .blocks
+                        .iter()
+                        .filter_map(|block| match block {
+                            BodyBlock::Heading(text) => Some(text.to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                (!headings.is_empty()).then(|| (message.headers.subject.clone(), headings))
+            })
+            .collect();
+        assert_eq!(
+            headed,
+            [(
+                "Signal Shed project update".to_string(),
+                [
+                    "What worked",
+                    "What to change before the next opening",
+                    "Budget and timing",
+                    "Decisions for Tuesday",
+                ]
+                .map(String::from)
+                .to_vec(),
+            )]
+        );
+    }
+
     fn seeded_fixtures() -> (Store, Account, SyncReport) {
         let store = Store::open_in_memory().unwrap();
         let account = fixture_account();

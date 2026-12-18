@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use fell_render::{Block, Fold, fold_plain_history, plain_list_runs};
+use fell_render::{Block, Fold, fold_plain_history, plain_heading_ranges, plain_list_runs};
 use gpui::SharedString;
 
 /// A message body the conversation view can paint.
@@ -27,6 +27,8 @@ pub struct RenderedBody {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BodyBlock {
     Text(PlainText),
+    /// A short line that heads the section under it in plain mail.
+    Heading(PlainText),
     List(Arc<[Block]>),
     /// Quoted history. Collapsed until the reader expands it.
     Quote(PlainText),
@@ -147,19 +149,33 @@ pub fn render_stored_body(body_text: Option<&str>, snippet: &str, subject: &str)
 }
 
 fn push_text(text: &str, blocks: &mut Vec<BodyBlock>) {
-    let push_prose = |text: &str, blocks: &mut Vec<BodyBlock>| {
-        let text = text.trim();
-        if !text.is_empty() {
-            blocks.push(BodyBlock::Text(shared(text)));
+    let headings = plain_heading_ranges(text);
+    // Prose between lists, with any section headings split out of it.
+    let push_prose = |range: Range<usize>, blocks: &mut Vec<BodyBlock>| {
+        let push = |text: &str, blocks: &mut Vec<BodyBlock>| {
+            let text = text.trim();
+            if !text.is_empty() {
+                blocks.push(BodyBlock::Text(shared(text)));
+            }
+        };
+        let mut at = range.start;
+        for heading in headings
+            .iter()
+            .filter(|heading| range.contains(&heading.start))
+        {
+            push(&text[at..heading.start], blocks);
+            blocks.push(BodyBlock::Heading(shared(&text[heading.clone()])));
+            at = heading.end;
         }
+        push(&text[at..range.end], blocks);
     };
     let mut at = 0;
     for (range, list) in plain_list_runs(text) {
-        push_prose(&text[at..range.start], blocks);
+        push_prose(at..range.start, blocks);
         blocks.push(BodyBlock::List(list.into()));
         at = range.end;
     }
-    push_prose(&text[at..], blocks);
+    push_prose(at..text.len(), blocks);
 }
 
 #[cfg(test)]
@@ -175,6 +191,63 @@ mod tests {
                 assert!(!text.contains("**"));
             }
             other => panic!("expected one text block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn section_lines_become_headings_between_prose_and_lists() {
+        let prose = "We finished the first trial on Friday and the room stayed quiet.";
+        let body = format!(
+            "Hi Tessa,\n\n{prose}\n\nWhat worked\n\n{prose}\n\nNext steps\n\n\
+             1. Move the stools.\n2. Hang the tools.\n\nThanks,\nLiora\n\n-- \nLiora\nSignal Shed"
+        );
+        let rendered = render_stored_body(Some(&body), "", "");
+        let kinds: Vec<_> = rendered
+            .blocks
+            .iter()
+            .map(|block| match block {
+                BodyBlock::Text(text) => format!("text {}", text.lines().next().unwrap()),
+                BodyBlock::Heading(text) => format!("heading {}", text.as_str()),
+                BodyBlock::List(_) => "list".into(),
+                BodyBlock::Quiet(_) | BodyBlock::Signature(_) => "signature".into(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "text Hi Tessa,",
+                "heading What worked",
+                "text We finished the first trial on Friday and the room stayed quiet.",
+                "heading Next steps",
+                "list",
+                "text Thanks,",
+                "signature",
+            ]
+        );
+        // The prose before the first heading keeps its own paragraphs.
+        let BodyBlock::Text(opening) = &rendered.blocks[0] else {
+            unreachable!()
+        };
+        assert_eq!(opening.as_str(), format!("Hi Tessa,\n\n{prose}"));
+    }
+
+    #[test]
+    fn a_short_reply_has_no_heading() {
+        for body in [
+            "Sounds good\n\nI'll book the hall for Saturday and send the receipt to Sam.",
+            "See attached.",
+            "Thanks\n\nLiora",
+            "Venue update\n\nThe hall on Mill Lane holds eighty and the projector stays up.",
+        ] {
+            let rendered = render_stored_body(Some(body), "", "");
+            assert!(
+                !rendered
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, BodyBlock::Heading(_))),
+                "{body}"
+            );
         }
     }
 

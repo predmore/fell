@@ -14,6 +14,7 @@ mod fixtures;
 mod history;
 mod html;
 mod markdown;
+mod plain_heading;
 mod plain_history;
 mod plain_links;
 mod quote;
@@ -41,6 +42,7 @@ pub use html::{
     looks_like_html, plain_to_document,
 };
 pub use markdown::markdown_to_document;
+pub use plain_heading::plain_heading_ranges;
 pub use plain_history::{PlainHistory, is_quote_line, is_signature_rule, plain_history};
 pub use plain_links::{
     UriComponentError, decode_uri_component, plain_link_targets, reader_link_target,
@@ -54,8 +56,8 @@ pub use quote_table::{
 };
 pub use typed_list::plain_list_runs;
 pub use webview_html::{
-    READER_LIST_INDENT, READER_MARKER_GAP, ReaderText, WEB_SNAPSHOT_WIDTH_LIMIT, WebHeightLimit,
-    WebMail, WebTextStyle, address_is_blocked, reader_decimal_indent, reader_list_gap,
-    reader_paragraph_gap, remote_image_key, remote_image_url, sanitize_html, strip_remote_css_urls,
-    targets_private_network,
+    READER_HEADING_GAP_BELOW, READER_LIST_INDENT, READER_MARKER_GAP, ReaderText,
+    WEB_SNAPSHOT_WIDTH_LIMIT, WebHeightLimit, WebMail, WebTextStyle, address_is_blocked,
+    reader_decimal_indent, reader_list_gap, reader_paragraph_gap, remote_image_key,
+    remote_image_url, sanitize_html, strip_remote_css_urls, targets_private_network,
 };
