@@ -21,6 +21,7 @@ use fell_agent::{
 use fell_api::ai::{CachedThreadSummary, ThreadSummaryStatus};
 use fell_core::{
     AccountId, Error as CoreError, ListKey, MessageId, Result as CoreResult, Store, ThreadId,
+    ai_ledger::AiLedgerEntry,
     ai_policy::{AiDenial, AiFeature, AiFeatureSettings, AiPolicy},
     diagnostic,
     store::context::format_context_hash,
@@ -575,6 +576,7 @@ impl SummaryStore {
         let account = work.input.account().clone();
         let harness = work.harness_id().to_owned();
         let uses_panel = work.uses_panel_harness();
+        let message_count = u32::try_from(work.input.context().items.len()).unwrap_or(u32::MAX);
         send(
             &self.lane,
             move |store| {
@@ -590,6 +592,20 @@ impl SummaryStore {
                 if !grant.enabled || !grant.read {
                     return Err(SummaryError::ReadAccess);
                 }
+                // The task launches next, so the ledger notes it now.
+                let locality = config.locality(&harness).unwrap_or_default();
+                store
+                    .record_ai_task(
+                        &account,
+                        &AiLedgerEntry {
+                            sent_unix: crate::present::now_unix(),
+                            feature: AiFeature::Summary,
+                            harness_id: harness,
+                            locality,
+                            message_count,
+                        },
+                    )
+                    .map_err(|_| SummaryError::Storage)?;
                 Ok(())
             },
             None,
@@ -1136,6 +1152,70 @@ pub(crate) mod tests {
             client.summaries(),
             futures::executor::block_on(request).unwrap(),
         )
+    }
+
+    #[test]
+    fn only_an_authorized_summary_is_noted_in_the_ledger() {
+        use futures::executor::block_on;
+        let config = || crate::agent_config::parse("[panel]\nharness = 'goose'\n").unwrap();
+        let (store, request) = summary_fixture(true);
+        let account = AccountId(request.account.as_str().into());
+        let ledger = |store: &SummaryStore| {
+            let account = account.clone();
+            block_on(send(
+                &store.lane,
+                move |store| store.ai_task_ledger(&account, 10).unwrap(),
+                None,
+            ))
+            .unwrap()
+        };
+        let Ok(PreparedSummary::Generate(work)) =
+            block_on(store.prepare(&request, Ok(config()))).unwrap()
+        else {
+            panic!("the fixture thread has no summary yet");
+        };
+        let messages = work.input.context().items.len() as u32;
+        assert!(messages > 0);
+
+        // Revoking read access stops the launch and leaves no row.
+        let revoke = account.clone();
+        block_on(send(
+            &store.lane,
+            move |store| {
+                store
+                    .set_agent_grant(&revoke, "goose", fell_core::AgentGrant::DISABLED)
+                    .unwrap()
+            },
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            block_on(store.authorize(&work, config())).unwrap(),
+            Err(SummaryError::ReadAccess)
+        );
+        assert!(ledger(&store).is_empty());
+
+        let grant = account.clone();
+        block_on(send(
+            &store.lane,
+            move |store| {
+                store
+                    .set_agent_grant(
+                        &grant,
+                        "goose",
+                        fell_core::AgentGrant::enabled(true, false, false),
+                    )
+                    .unwrap()
+            },
+            None,
+        ))
+        .unwrap();
+        assert_eq!(block_on(store.authorize(&work, config())).unwrap(), Ok(()));
+        let ledger = ledger(&store);
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(ledger[0].feature, AiFeature::Summary);
+        assert_eq!(ledger[0].harness_id, "goose");
+        assert_eq!(ledger[0].message_count, messages);
     }
 
     #[test]
