@@ -7127,11 +7127,14 @@ impl Inbox {
         if !self.nudge_conversation(pages, half_pages, lines) {
             self.reveal = Reveal::Reading { selected };
         }
-        self.page_landing = (pages != 0 || half_pages != 0).then(|| {
-            self.motion
-                .conv_glide
-                .map_or(f32::from(self.conv_scroll.offset().y), |glide| glide.to)
-        });
+        // A line scroll leaves the landing, so the cover fades as it moves.
+        if pages != 0 || half_pages != 0 {
+            self.page_landing = Some(
+                self.motion
+                    .conv_glide
+                    .map_or(f32::from(self.conv_scroll.offset().y), |glide| glide.to),
+            );
+        }
     }
 
     /// True when the reader moves the way the key asked.
