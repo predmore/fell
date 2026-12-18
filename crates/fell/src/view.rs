@@ -21403,6 +21403,11 @@ mod tests {
         messages[0].body_state = fell_core::BodyState::Pending;
 
         let mut app = TestAppContext::single();
+        // The store answers on its own thread. GPUI 0.3's test scheduler
+        // records each such cross-thread wake with a symbolized backtrace
+        // while holding its lock unless parking is allowed, which can stall
+        // the app thread for about a second on a loaded runner.
+        app.executor().allow_parking();
         let inbox = app.add_window(|window, cx| {
             super::Inbox::with_store(
                 crate::mailbox::Startup {
