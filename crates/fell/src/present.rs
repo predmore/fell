@@ -1352,9 +1352,9 @@ fn reader_date_label(now: i64, then: i64, compact: bool, parts: fn(i64) -> Parts
 /// certainty, so it matches the message dates around it, and stays as the
 /// sender's client wrote it otherwise.
 pub(crate) fn forward_summary(now: i64, from: &fell_render::ForwardedFrom) -> String {
-    let summary = match from.when {
-        Some(when) => from.summary_with(&reader_date(now, when.unix(local_offset))),
-        None => from.summary(),
+    let summary = match from.when.map(|when| when.unix(local_offset)) {
+        Some(then) if then > 0 => from.summary_with(&reader_date(now, then)),
+        _ => from.summary(),
     };
     display_safe(&summary)
 }
@@ -2714,6 +2714,11 @@ mod tests {
             // Unsure dates stay as written.
             ("Monday 9:00 AM", "Monday 9:00 AM"),
             ("11/24/2026 2:40 PM", "11/24/2026 2:40 PM"),
+            // Before the epoch, the reader has no date form.
+            (
+                "Tue, 17 Nov 1969 16:05:12 +0000",
+                "Tue, 17 Nov 1969 16:05:12 +0000",
+            ),
         ] {
             assert_eq!(
                 forward_summary(now, &from(date)),

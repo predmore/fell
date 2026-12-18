@@ -22,10 +22,15 @@ pub struct HeaderDate {
 }
 
 impl HeaderDate {
-    /// Seconds since the epoch. A time without a zone is read in
-    /// `local_offset`, the reader's zone at about that time.
-    pub fn unix(self, local_offset: impl FnOnce(i64) -> i64) -> i64 {
-        self.wall - self.offset.unwrap_or_else(|| local_offset(self.wall))
+    /// Seconds since the epoch. A time without a zone is read in the
+    /// reader's zone: `local_offset` gives its offset at an instant. The
+    /// offset is taken again at the first guess, so a time just after a
+    /// daylight-saving change uses the offset in force then.
+    pub fn unix(self, local_offset: impl Fn(i64) -> i64) -> i64 {
+        match self.offset {
+            Some(offset) => self.wall - offset,
+            None => self.wall - local_offset(self.wall - local_offset(self.wall)),
+        }
     }
 }
 
@@ -54,9 +59,9 @@ const WEEKDAYS: [&str; 7] = [
     "sunday",
 ];
 
-/// Zone names that mean one offset. Ambiguous ones, such as IST and BST,
-/// leave the date as written.
-const ZONES: [(&str, i64); 14] = [
+/// Zone names that mean one offset in mail. Ambiguous ones, such as CST
+/// (US Central or China), IST and BST, leave the date as written.
+const ZONES: [(&str, i64); 12] = [
     ("UT", 0),
     ("UTC", 0),
     ("GMT", 0),
@@ -65,8 +70,6 @@ const ZONES: [(&str, i64); 14] = [
     ("CEST", 120),
     ("EST", -300),
     ("EDT", -240),
-    ("CST", -360),
-    ("CDT", -300),
     ("MST", -420),
     ("MDT", -360),
     ("PST", -480),
@@ -117,19 +120,38 @@ fn clock(word: &str) -> Option<(i64, i64, i64, Option<bool>)> {
     parts.next().is_none().then_some((hour, minute, second, pm))
 }
 
-/// "+0100", "-0500", "+01:00".
+/// "+0100", "-0500", "+01:00", and Apple Mail's "GMT+8" or "GMT-05:30"
+/// for a zone without a name.
 fn numeric_zone(word: &str) -> Option<i64> {
+    let (word, short) = match word
+        .strip_prefix("GMT")
+        .or_else(|| word.strip_prefix("UTC"))
+    {
+        Some(rest) => (rest, true),
+        None => (word, false),
+    };
     let sign = match word.as_bytes().first()? {
         b'+' => 1,
         b'-' => -1,
         _ => return None,
     };
-    let digits: String = word[1..].chars().filter(|ch| *ch != ':').collect();
-    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let rest = &word[1..];
+    if !rest.is_ascii() {
         return None;
     }
-    let hours: i64 = digits[..2].parse().ok()?;
-    let minutes: i64 = digits[2..].parse().ok()?;
+    let (hours, minutes) = match rest.split_once(':') {
+        Some((hours, minutes)) => (hours, minutes),
+        None if short && rest.len() <= 2 => (rest, "00"),
+        None if rest.len() == 4 => rest.split_at(2),
+        None => return None,
+    };
+    let digits =
+        |part: &str| (1..=2).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit());
+    if !digits(hours) || minutes.len() != 2 || !digits(minutes) || (!short && hours.len() != 2) {
+        return None;
+    }
+    let hours: i64 = hours.parse().ok()?;
+    let minutes: i64 = minutes.parse().ok()?;
     (hours <= 14 && minutes < 60).then_some(sign * (hours * 60 + minutes))
 }
 
@@ -325,6 +347,15 @@ mod tests {
             parse_header_date("17. November 2026 at 16:05:12 CEST"),
             zoned(at(2026, 11, 17, 16, 5, 12), 120)
         );
+        // A zone without a name: China, India.
+        assert_eq!(
+            parse_header_date("17 November 2026 at 16:05:12 GMT+8"),
+            zoned(at(2026, 11, 17, 16, 5, 12), 480)
+        );
+        assert_eq!(
+            parse_header_date("17 November 2026 at 16:05:12 GMT+05:30"),
+            zoned(at(2026, 11, 17, 16, 5, 12), 330)
+        );
     }
 
     #[test]
@@ -361,6 +392,11 @@ mod tests {
             "17 novembre 2026 à 16:05",
             "17 November 2026 at 16:05:12 IST",
             "17 November 2026 at 16:05:12 BST",
+            "17 November 2026 at 16:05:12 CST",
+            "17 November 2026 at 16:05:12 GMT+",
+            "17 November 2026 at 16:05:12 GMT+123",
+            "Tue, 17 Nov 2026 16:05:12 +100",
+            "Tue, 17 Nov 2026 16:05:12 +€1",
             "Nov 24, 2026, 2:40 PM and then some",
             "Nov 31, 2026, 2:40 PM",
             "Feb 29, 2026, 2:40 PM",
@@ -389,6 +425,14 @@ mod tests {
         assert_eq!(date.unix(|_| 3600), wall - 3600);
         let zoned = parse_header_date("Nov 24, 2026, 2:40 PM PST").unwrap();
         assert_eq!(zoned.unix(|_| 3600), wall + 8 * 3600);
+        // New York springs forward at 07:00 UTC on March 8, 2026. A time
+        // that morning takes the daylight offset in force then.
+        let change = at(2026, 3, 8, 7, 0, 0);
+        let new_york = |unix: i64| if unix < change { -5 * 3600 } else { -4 * 3600 };
+        let morning = parse_header_date("Mar 8, 2026, 3:30 AM").unwrap();
+        assert_eq!(morning.unix(new_york), at(2026, 3, 8, 7, 30, 0));
+        let night = parse_header_date("Mar 7, 2026, 11:30 PM").unwrap();
+        assert_eq!(night.unix(new_york), at(2026, 3, 8, 4, 30, 0));
     }
 
     #[test]

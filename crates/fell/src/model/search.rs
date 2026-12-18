@@ -944,11 +944,14 @@ fn folded_match(message: &ConvMessage, preview: &SearchPreview) -> bool {
         target.push(' ');
         target.push_str(&one_line(text).to_lowercase());
     };
+    // A forward's compact line as the reader paints it.
+    let now = crate::present::now_unix();
+    let summary = |from| crate::present::forward_summary(now, from);
     match &message.rich {
         Rich::Html(html) => {
             for section in &html.folded.sections {
                 if let Some(from) = &section.forwarded_from {
-                    include(false, &from.summary());
+                    include(false, &summary(from));
                 }
                 include(
                     section.fold.is_some() || section.forwarded_from.is_some(),
@@ -969,7 +972,7 @@ fn folded_match(message: &ConvMessage, preview: &SearchPreview) -> bool {
                     | BodyBlock::Quoted(text)
                     | BodyBlock::Quiet(text) => include(false, text),
                     BodyBlock::Forward { from, header } => {
-                        include(false, &from.summary());
+                        include(false, &summary(from));
                         include(true, header);
                     }
                     BodyBlock::List(blocks) => {
@@ -1077,6 +1080,44 @@ mod tests {
 
     fn land(session: &mut Session, mut reply: SearchReply) {
         assert!(session.apply_search_reply(session.search_generation, &mut reply));
+    }
+
+    #[test]
+    fn a_forward_header_opens_for_words_its_compact_line_leaves_out() {
+        let body = "FYI\n\n---------- Forwarded message ---------\nFrom: Vela Tarn <orders@example.test>\nDate: Nov 24, 2026, 2:40 PM\nSubject: Lunch\nTo: Tessa\n\nLunch for 28.";
+        let message = ConvMessage {
+            muted: false,
+            wake_at: None,
+            id: "m1".into(),
+            joined_by_subject: false,
+            merged_by_you: false,
+            sender: "Ada".into(),
+            email: "ada@example.test".into(),
+            sender_name: None,
+            mail_headers: Vec::new(),
+            folders: vec!["Inbox".into()],
+            date_unix: 0,
+            snippet: String::new(),
+            body: crate::text_render::render_stored_body(Some(body), "", "Fwd: Lunch"),
+            rich: Rich::Plain,
+            expanded: true,
+            unread: false,
+            has_attachment: false,
+            attachments: Vec::new(),
+            recipients: None,
+            context: None,
+            body_state: fell_core::BodyState::Stored,
+            reader_parts: Default::default(),
+        };
+        let hit = |word: &str| SearchPreview {
+            text: format!("{word} lunch"),
+            highlights: std::iter::once(0..word.len()).collect(),
+        };
+        // The compact line shows the sender, so a match there is on screen.
+        assert!(!folded_match(&message, &hit("Tarn")));
+        // The time is only in the folded header: open it.
+        assert!(folded_match(&message, &hit("2:40")));
+        assert!(folded_match(&message, &hit("Subject")));
     }
 
     #[test]
