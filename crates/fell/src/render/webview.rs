@@ -3422,6 +3422,8 @@ mod tests {
                     gap + below,
                 ),
                 (format!("<p>Plans.</p>{heading}"), 0.),
+                // Opening the mail, it starts at the top as native does.
+                (format!("{heading}<p>Meet at the pier.</p>"), below),
             ] {
                 let spaced = heights(&source);
                 let flush = heights(&format!("<style>{tag} {{ margin: 0 }}</style>{source}"));
@@ -3435,6 +3437,34 @@ mod tests {
                     );
                 }
             }
+            // Above folded history, the heading ends what shows and keeps
+            // nothing under it, in the snapshot and the estimate.
+            let quote = "<div class='gmail_quote'><div>On Monday, Jo wrote:</div>\
+                         <blockquote><p>Could you share the pier map?</p></blockquote></div>";
+            let [spaced, flush] = [
+                format!("<p>Plans.</p>{heading}{quote}"),
+                format!("<style>{tag} {{ margin-bottom: 0 }}</style><p>Plans.</p>{heading}{quote}"),
+            ]
+            .map(|source| {
+                let body = crate::mail_body::prepare_html(
+                    &source,
+                    &[("Subject".into(), "Re: Pier map".into())],
+                );
+                assert!(body.web.mapped_history(), "{source}");
+                let shot = colorless_snapshot(
+                    body.web.page_with_style("light", Some(&style), |_| None),
+                    360,
+                );
+                let estimate = body
+                    .web
+                    .estimated_height_with_style(360., Some(&style))
+                    .unwrap();
+                (shot.display_height(360.), estimate)
+            });
+            assert!(
+                (spaced.0 - flush.0).abs() <= 1. && (spaced.1 - flush.1).abs() <= 1.,
+                "{tag} above history: {spaced:?} vs {flush:?}"
+            );
         }
     }
 

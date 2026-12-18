@@ -2411,8 +2411,20 @@ impl Layout {
         } else if paragraph {
             Some(ReaderMargin::Fixed(0.))
         } else if heading {
-            // A paragraph gap above, as before a paragraph.
-            Some(ReaderMargin::ParagraphGap)
+            // A paragraph gap above, as before a paragraph, but none at the
+            // top of the mail: `body > :first-child` has no top margin.
+            let opens_body = node
+                .parent()
+                .and_then(|parent| parent.value().as_element())
+                .is_some_and(|parent| parent.name() == "body")
+                && node
+                    .prev_siblings()
+                    .all(|sibling| sibling.value().as_element().is_none());
+            Some(if opens_body {
+                ReaderMargin::Fixed(0.)
+            } else {
+                ReaderMargin::ParagraphGap
+            })
         } else {
             None
         };

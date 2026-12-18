@@ -561,7 +561,7 @@ impl WebMail {
             content.push_str(" data-fell-collapsed");
             link_css.push_str(
                 " body[data-fell-collapsed] [data-fell-folded] { display: none !important; }
-                  :where(body[data-fell-collapsed] :is(p, ul, ol):nth-last-child(1 of :not([data-fell-folded]))) { margin-block-end: 0; }",
+                  :where(body[data-fell-collapsed] :is(p, ul, ol, h1, h2, h3, h4, h5, h6):nth-last-child(1 of :not([data-fell-folded]))) { margin-block-end: 0; }",
             );
         }
         let mut offset = 0;
@@ -2829,6 +2829,42 @@ mod tests {
                     < 0.01
             );
         }
+        // A heading that opens the mail starts at the top, as the native
+        // reader's first block does: `body > :first-child` has no margin.
+        let estimate = |html: &str| {
+            WebMail::prepare(html)
+                .estimated_height_with_style(600., Some(&style))
+                .unwrap()
+        };
+        let flat = "<div style='font-size:1.5em;line-height:1.25'>Harbour walk</div>";
+        assert!(
+            (estimate("<h2>Harbour walk</h2><p>Plans.</p>")
+                - estimate(&format!("{flat}<p>Plans.</p>"))
+                - 15. * READER_HEADING_GAP_BELOW)
+                .abs()
+                < 0.01
+        );
+        // Above folded history, a heading ends the visible mail and keeps
+        // nothing under it, as a paragraph does.
+        let quote = concat!(
+            "<div class='gmail_quote'><div>On Monday, Jo wrote:</div>",
+            "<blockquote><p>Could you share the pier map?</p></blockquote></div>",
+        );
+        let collapsed = |heading: &str| {
+            let html = format!("<p>Plans for the weekend.</p>{heading}{quote}");
+            let folded = crate::fold_history(crate::html_to_document(&html), "Re: Pier map");
+            let mail = WebMail::prepare_with_history(&html, &folded);
+            assert!(mail.mapped_history());
+            let page = mail.page_with_style("light", Some(&style), |_| None);
+            assert!(page.contains(
+                ":is(p, ul, ol, h1, h2, h3, h4, h5, h6):nth-last-child(1 of :not([data-fell-folded]))"
+            ));
+            mail.estimated_height_with_style(600., Some(&style))
+                .unwrap()
+        };
+        // The paragraph's gap is above both; nothing is under either.
+        let [heading, plain] = [collapsed("<h2>Harbour walk</h2>"), collapsed(flat)];
+        assert!((heading - plain).abs() < 0.01, "{heading} vs {plain}");
         // The sender's own heading margins still win.
         let authored =
             "<style>h2 { margin: 0 }</style><p>Plans.</p><h2>Harbour walk</h2><p>Plans.</p>";
