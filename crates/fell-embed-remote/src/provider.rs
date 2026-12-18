@@ -24,6 +24,8 @@ pub const MAX_CONCURRENCY: usize = 8;
 const MAX_ATTEMPTS: u32 = 4;
 const MAX_BATCH: usize = 2048;
 const MAX_RESPONSE_BYTES: usize = 64 << 20;
+/// The longest request timeout a configuration may ask for.
+const MAX_TIMEOUT: Duration = Duration::from_secs(600);
 /// Bytes allowed per vector component in a response, generous enough for
 /// pretty-printed JSON.
 const BYTES_PER_VALUE: usize = 48;
@@ -58,7 +60,9 @@ pub enum RemoteError {
     Endpoint(#[from] EndpointError),
     #[error("enter the embedding model name")]
     Model,
-    #[error("batch size, input tokens, timeout and dimensions must be greater than zero")]
+    #[error(
+        "batch size, input tokens and dimensions must be greater than zero, and the timeout between zero and ten minutes"
+    )]
     Limits,
     #[error("{}", describe(host, *error))]
     Request { host: String, error: EmbedError },
@@ -177,7 +181,12 @@ impl RemoteProvider {
             dims,
             limits: EmbeddingLimits {
                 max_input_tokens: config.max_input_tokens,
-                max_batch: config.max_batch.min(MAX_BATCH),
+                // Keep each response under the size cap.
+                max_batch: config.max_batch.min(MAX_BATCH).min(
+                    ((MAX_RESPONSE_BYTES - (64 << 10))
+                        / dims.saturating_mul(BYTES_PER_VALUE).max(1))
+                    .max(1),
+                ),
                 max_chars_per_input: config.max_input_tokens.saturating_mul(CHARS_PER_TOKEN),
             },
             concurrency: options.concurrency.clamp(1, MAX_CONCURRENCY),
@@ -191,8 +200,9 @@ impl RemoteProvider {
         self.client.endpoint.host()
     }
 
-    fn embed_chunk(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
-        self.client.embed(texts, self.dimensions, Some(self.dims))
+    fn embed_chunk(&self, texts: &[&str], stop: &AtomicBool) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.client
+            .embed_until(texts, self.dimensions, Some(self.dims), stop)
     }
 }
 
@@ -224,7 +234,7 @@ impl EmbeddingProvider for RemoteProvider {
         let chunks: Vec<&[&str]> = texts.chunks(self.limits.max_batch).collect();
         match chunks.as_slice() {
             [] => return Ok(Vec::new()),
-            [only] => return self.embed_chunk(only),
+            [only] => return self.embed_chunk(only, &AtomicBool::new(false)),
             _ => {}
         }
         let next = AtomicUsize::new(0);
@@ -239,7 +249,7 @@ impl EmbeddingProvider for RemoteProvider {
                         if i >= chunks.len() || failed.load(Ordering::Relaxed) {
                             break;
                         }
-                        let result = self.embed_chunk(chunks[i]);
+                        let result = self.embed_chunk(chunks[i], &failed);
                         // Stop early only for provider-wide failures, so a
                         // timeout on one chunk cannot hide a bad key on another.
                         if let Err(EmbedError::Fatal { .. } | EmbedError::Unavailable) = result {
@@ -271,7 +281,9 @@ impl EmbeddingProvider for RemoteProvider {
     }
 
     fn embed_query(&self, query: &str) -> Result<Vec<f32>, EmbedError> {
-        self.embed_chunk(&[query])?.pop().ok_or(EmbedError::Invalid)
+        self.embed_chunk(&[query], &AtomicBool::new(false))?
+            .pop()
+            .ok_or(EmbedError::Invalid)
     }
 }
 
@@ -319,6 +331,7 @@ impl Client {
         if config.max_batch == 0
             || config.max_input_tokens == 0
             || config.timeout.is_zero()
+            || config.timeout > MAX_TIMEOUT
             || config.dimensions == Some(0)
         {
             return Err(RemoteError::Limits);
@@ -350,6 +363,18 @@ impl Client {
         dimensions: Option<u32>,
         expected: Option<usize>,
     ) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.embed_until(texts, dimensions, expected, &AtomicBool::new(false))
+    }
+
+    /// As [`Client::embed`], but gives up before another try once `stop` is
+    /// set, so a provider-wide failure elsewhere does not keep resending.
+    fn embed_until(
+        &self,
+        texts: &[&str],
+        dimensions: Option<u32>,
+        expected: Option<usize>,
+        stop: &AtomicBool,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -374,10 +399,16 @@ impl Client {
             };
             let delay = retry_after.unwrap_or_else(|| backoff(attempt));
             let wake = self.clock.now().checked_add(delay);
-            if attempt >= MAX_ATTEMPTS || wake.is_none_or(|wake| wake >= deadline) {
+            if attempt >= MAX_ATTEMPTS
+                || wake.is_none_or(|wake| wake >= deadline)
+                || stop.load(Ordering::Relaxed)
+            {
                 return Err(EmbedError::Retryable { retry_after });
             }
             self.clock.sleep(delay);
+            if stop.load(Ordering::Relaxed) {
+                return Err(EmbedError::Retryable { retry_after });
+            }
         }
     }
 

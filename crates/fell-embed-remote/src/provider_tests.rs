@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::json;
 
@@ -221,6 +222,58 @@ fn a_fatal_chunk_is_reported_over_an_earlier_retryable_one() {
 }
 
 #[test]
+fn large_vectors_shrink_the_batch_so_responses_fit_the_cap() {
+    let mut config = config(Some(3072));
+    config.max_batch = 2048;
+    let clock = Arc::new(FakeClock::default());
+    let transport = Arc::new(ScriptedTransport::default());
+    let provider = RemoteProvider::open(&config, None, transport, options(&clock)).unwrap();
+    let batch = provider.limits().max_batch;
+    assert!(batch < 2048 && batch * 3072 * BYTES_PER_VALUE + (64 << 10) <= MAX_RESPONSE_BYTES);
+}
+
+/// The first input `slow` times out after `fatal` (on another worker) has
+/// stopped the batch, so `slow` must not try again.
+struct SlowAfterFatal {
+    fatal_sent: AtomicBool,
+    slow_tries: AtomicUsize,
+}
+
+impl HttpTransport for SlowAfterFatal {
+    fn post(&self, request: &HttpRequest<'_>) -> Result<HttpResponse, TransportError> {
+        let body: serde_json::Value = serde_json::from_slice(request.body).unwrap();
+        if body["input"][0] == "fatal" {
+            self.fatal_sent.store(true, Ordering::SeqCst);
+            return status(401, None);
+        }
+        self.slow_tries.fetch_add(1, Ordering::SeqCst);
+        while !self.fatal_sent.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        // Give the fatal worker time to record its result.
+        std::thread::sleep(Duration::from_millis(50));
+        Err(TransportError::Timeout)
+    }
+}
+
+#[test]
+fn a_fatal_chunk_stops_other_chunks_from_retrying() {
+    let mut config = config(Some(1));
+    config.max_batch = 1;
+    let clock = Arc::new(FakeClock::default());
+    let transport = Arc::new(SlowAfterFatal {
+        fatal_sent: AtomicBool::new(false),
+        slow_tries: AtomicUsize::new(0),
+    });
+    let provider = RemoteProvider::open(&config, None, transport.clone(), options(&clock)).unwrap();
+    assert_eq!(
+        provider.embed_batch(&passages(&["slow", "fatal"])),
+        Err(EmbedError::Fatal { status: Some(401) })
+    );
+    assert_eq!(transport.slow_tries.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn server_errors_and_timeouts_retry_with_backoff_then_fail() {
     let (provider, transport, clock) = open(
         Some(1),
@@ -395,6 +448,8 @@ fn configuration_is_checked_before_any_request() {
         |c: &mut RemoteConfig| c.max_batch = 0,
         |c: &mut RemoteConfig| c.max_input_tokens = 0,
         |c: &mut RemoteConfig| c.timeout = Duration::ZERO,
+        |c: &mut RemoteConfig| c.timeout = Duration::from_secs(601),
+        |c: &mut RemoteConfig| c.timeout = Duration::MAX,
         |c: &mut RemoteConfig| c.dimensions = Some(0),
     ] {
         let mut config = with("https://embed.example.test");
