@@ -62,7 +62,7 @@ fn finished_prose(text: &str) -> bool {
 
 /// A paragraph long enough to be the section a heading introduces.
 fn substantial(text: &str) -> bool {
-    text.split_whitespace().count() >= MIN_FOLLOWING_WORDS && !heading_line(text)
+    text.split_whitespace().count() >= MIN_FOLLOWING_WORDS
 }
 
 /// Trimmed, blank-line separated paragraphs as byte ranges into `text`.
@@ -313,6 +313,15 @@ mod tests {
                 "Decisions for Tuesday",
             ]
         );
+    }
+
+    #[test]
+    fn an_eight_word_line_can_be_the_section_below() {
+        let text = format!(
+            "{PROSE}\n\nWhat worked\n\nSam agreed to move the stools on Friday\n\n{PROSE}\n\n\
+             Budget and timing\n\n{PROSE}"
+        );
+        assert_eq!(headings(&text), ["What worked", "Budget and timing"]);
     }
 
     #[test]
