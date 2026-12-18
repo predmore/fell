@@ -9,8 +9,6 @@ use super::*;
 
 const OVERSCAN: Pixels = px(120.);
 const ESTIMATED_ROW_HEIGHT: Pixels = px(20.);
-/// Splices of more rows than this give the new rows an estimated height.
-const ESTIMATE_AFTER_SPLICE: usize = 8;
 const STYLE_CACHE_SIZE: usize = 256;
 // Bound the work for a pasted paragraph with thousands of source lines.
 const PARAGRAPH_LINES_PER_ITEM: usize = 32;
@@ -643,11 +641,10 @@ impl BodyList {
             let inserted = rows.len() - prefix - suffix;
             self.list
                 .splice(prefix..state.rows.len() - suffix, inserted);
-            if inserted > ESTIMATE_AFTER_SPLICE {
+            if inserted > 0 {
                 // Rows the list has not measured count as zero height, so
-                // wheel scrolling would skip them. GPUI's estimate covers
-                // every unmeasured row; this walks every row, so only a
-                // large splice pays for it.
+                // wheel scrolling would skip new rows away from the caret,
+                // such as an agent's edit. Give them GPUI's estimate.
                 self.list
                     .clone()
                     .with_uniform_item_height(ESTIMATED_ROW_HEIGHT);
