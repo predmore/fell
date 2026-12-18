@@ -5484,7 +5484,18 @@ mod tests {
         let reader_input = inbox
             .update(&mut app, |inbox, _, cx| {
                 let (label, input) = inbox.focused_visual_status();
-                assert!(label.is_some());
+                assert!(
+                    label.is_some(),
+                    "reader visual did not start: agent_focused={} pane={:?} open={:?} cursor={:?} messages={} count={} pending={:?} overlay={:?}",
+                    inbox.session.agent_focused,
+                    inbox.session.pane,
+                    inbox.open_thread,
+                    inbox.session.cursor_id,
+                    inbox.session.messages.len(),
+                    input.count,
+                    input.pending.label(),
+                    inbox.session.overlay,
+                );
                 assert_eq!(input.count, 4);
                 assert_eq!(input.pending.label(), "f");
                 inbox.click_agent_item(0);
