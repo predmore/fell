@@ -1304,6 +1304,59 @@ fn relative_date_label(now: i64, then: i64, compact: bool) -> String {
     month_day(now, then, compact)
 }
 
+/// A message's time in the reader. Every row in a thread uses the same
+/// calendar form, so its order reads at a glance: "14:05" today,
+/// "Tue 14:05" in the six days before, "Mar 3" this year and "Mar 3, 2025"
+/// before. The list keeps its relative ages.
+pub(crate) fn reader_date(now: i64, then: i64) -> String {
+    reader_date_label(now, then, false, local_parts)
+}
+
+/// The reader date for a narrow row: "Tue" without its time, "3/3/25" for
+/// an earlier year.
+pub(crate) fn compact_reader_date(now: i64, then: i64) -> String {
+    reader_date_label(now, then, true, local_parts)
+}
+
+type Parts = (i32, u8, u8, u8, u8, u8);
+
+fn reader_date_label(now: i64, then: i64, compact: bool, parts: fn(i64) -> Parts) -> String {
+    if then <= 0 {
+        return String::new();
+    }
+    let (ny, nmo, nd, _, _, _) = parts(now);
+    let (ty, tmo, td, th, tm, tw) = parts(then);
+    if (ny, nmo, nd) == (ty, tmo, td) {
+        return format!("{th:02}:{tm:02}");
+    }
+    let days = civil_day(ny, nmo, nd) - civil_day(ty, tmo, td);
+    if ty == ny && (1..7).contains(&days) {
+        return if compact {
+            weekday(tw).into()
+        } else {
+            format!("{} {th:02}:{tm:02}", weekday(tw))
+        };
+    }
+    if ty == ny {
+        format!("{} {td}", month_name(tmo))
+    } else if compact {
+        format!("{tmo}/{td}/{:02}", ty.rem_euclid(100))
+    } else {
+        format!("{} {td}, {ty}", month_name(tmo))
+    }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date.
+fn civil_day(year: i32, month: u8, day: u8) -> i64 {
+    let year = i64::from(year) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let month = i64::from(month);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 fn month_day(now: i64, then: i64, compact: bool) -> String {
     let (now_year, _, _, _, _, _) = local_parts(now);
     let (year, month, day, _, _, _) = local_parts(then);
@@ -2579,6 +2632,63 @@ mod tests {
             boundary += 86_400;
         }
         panic!("local calendar has no year boundary within five days");
+    }
+
+    #[test]
+    fn reader_dates_use_one_calendar_form() {
+        let at = |y: i32, mo: u8, d: u8, h: i64, mi: i64| {
+            civil_day(y, mo, d) * 86_400 + h * 3600 + mi * 60
+        };
+        let label = |now, then| reader_date_label(now, then, false, utc_parts);
+        let compact = |now, then| reader_date_label(now, then, true, utc_parts);
+        // Thursday, March 12, 2026, 13:30.
+        let now = at(2026, 3, 12, 13, 30);
+        assert_eq!(utc_parts(now).5, 4);
+        // Today is the clock time, whatever the age: no "10h" beside "02:50".
+        assert_eq!(label(now, now), "13:30");
+        assert_eq!(label(now, now - 30), "13:29");
+        assert_eq!(label(now, at(2026, 3, 12, 11, 5)), "11:05");
+        assert_eq!(label(now, at(2026, 3, 12, 2, 50)), "02:50");
+        assert_eq!(label(now, at(2026, 3, 12, 0, 0)), "00:00");
+        assert_eq!(compact(now, at(2026, 3, 12, 2, 50)), "02:50");
+        // Later today, from a clock that runs behind, is still today.
+        assert_eq!(label(now, at(2026, 3, 12, 23, 59)), "23:59");
+        // The six days before are a weekday and time, yesterday included.
+        assert_eq!(label(now, at(2026, 3, 11, 23, 59)), "Wed 23:59");
+        assert_eq!(label(now, at(2026, 3, 6, 0, 0)), "Fri 00:00");
+        assert_eq!(compact(now, at(2026, 3, 11, 9, 0)), "Wed");
+        // A week back is the date, so a weekday never names two days.
+        assert_eq!(label(now, at(2026, 3, 5, 23, 59)), "Mar 5");
+        assert_eq!(compact(now, at(2026, 3, 5, 9, 0)), "Mar 5");
+        assert_eq!(label(now, at(2026, 1, 1, 0, 0)), "Jan 1");
+        // Another year names it.
+        assert_eq!(label(now, at(2025, 12, 31, 23, 59)), "Dec 31, 2025");
+        assert_eq!(compact(now, at(2025, 3, 3, 9, 0)), "3/3/25");
+        // Tomorrow is a date, not a weekday.
+        assert_eq!(label(now, at(2026, 3, 13, 0, 0)), "Mar 13");
+        assert_eq!(label(now, at(2027, 1, 2, 0, 0)), "Jan 2, 2027");
+        // Across New Year the date and year beat a weekday.
+        let new_year = at(2026, 1, 2, 9, 0);
+        assert_eq!(label(new_year, at(2025, 12, 31, 18, 0)), "Dec 31, 2025");
+        assert_eq!(label(new_year, at(2026, 1, 1, 18, 0)), "Thu 18:00");
+        // Leap day and the day after, against the calendar days between.
+        let leap = at(2024, 3, 1, 8, 0);
+        assert_eq!(label(leap, at(2024, 2, 29, 8, 0)), "Thu 08:00");
+        assert_eq!(label(leap, at(2024, 2, 23, 8, 0)), "Feb 23");
+        for then in [0, -1] {
+            assert_eq!(label(now, then), "");
+            assert_eq!(reader_date(now, then), "");
+            assert_eq!(compact_reader_date(now, then), "");
+        }
+    }
+
+    #[test]
+    fn civil_days_match_the_epoch() {
+        assert_eq!(civil_day(1970, 1, 1), 0);
+        for unix in [0_i64, 951_782_400, 1_709_251_200, 1_773_000_000, -86_400] {
+            let (y, mo, d, _, _, _) = utc_parts(unix);
+            assert_eq!(civil_day(y, mo, d), unix.div_euclid(86_400));
+        }
     }
 
     #[test]
