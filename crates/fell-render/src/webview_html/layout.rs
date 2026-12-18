@@ -1670,12 +1670,25 @@ impl Font {
             "h6" => 0.67,
             _ => 1.,
         };
-        let default = self.size * scale;
+        // Colourless mail's headings take the native reader's pixel sizes.
+        let reader_heading = self
+            .reader
+            .then(|| {
+                ["h1", "h2", "h3", "h4", "h5", "h6"]
+                    .iter()
+                    .position(|tag| *tag == name)
+            })
+            .flatten()
+            .map(|level| super::READER_HEADING_SIZES[level]);
+        // Whether the sender sizes the element, even in a value the
+        // estimate can't read (`inherit`, `rem`, `smaller`).
+        let mut sized = false;
         let mut size: Option<(bool, Option<Length>)> = None;
         let mut line: Option<(bool, &str)> = None;
         let mut family: Option<(bool, &str)> = None;
         for declaration in style {
             let important = declaration.important;
+            sized |= matches!(declaration.name.as_str(), "font-size" | "font");
             match declaration.name.as_str() {
                 "font-size" if size.is_none_or(|(important, _)| !important) || important => {
                     size = Some((important, Length::parse(&declaration.value)));
@@ -1702,8 +1715,14 @@ impl Font {
                 _ => {}
             }
         }
-        let relative_size = self.relative_size && !matches!(size, Some((_, Some(Length::Px(_)))));
-        let size = if zero {
+        // The sender's own size wins. Otherwise the reader's absolute size
+        // applies, even inside a zero-size parent, as it does in WebKit.
+        let reader_size = reader_heading.filter(|_| !sized);
+        let default = reader_size.unwrap_or(self.size * scale);
+        let relative_size = self.relative_size
+            && !matches!(size, Some((_, Some(Length::Px(_)))))
+            && reader_size.is_none();
+        let size = if zero && reader_size.is_none() {
             0.
         } else {
             let size = size
@@ -1806,6 +1825,7 @@ enum ReaderMargin {
     Fixed(f32),
     ParagraphGap,
     ListGap,
+    HeadingGapBelow,
 }
 
 impl ReaderMargin {
@@ -1814,6 +1834,7 @@ impl ReaderMargin {
             Self::Fixed(margin) => margin,
             Self::ParagraphGap => super::reader_paragraph_gap(size),
             Self::ListGap => super::reader_list_gap(size),
+            Self::HeadingGapBelow => size * super::READER_HEADING_GAP_BELOW,
         }
     }
 }
@@ -2381,6 +2402,7 @@ impl Layout {
             .map(|value| value != "hidden");
         let list = matches!(name, "ul" | "ol");
         let paragraph = name == "p" || list;
+        let heading = matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
         let in_list_item = node
             .parent()
             .and_then(|parent| parent.value().as_element())
@@ -2407,28 +2429,66 @@ impl Layout {
             Some(ReaderMargin::ParagraphGap)
         } else if paragraph {
             Some(ReaderMargin::Fixed(0.))
+        } else if !heading
+            && node
+                .parent()
+                .and_then(|parent| parent.value().as_element())
+                .is_some_and(|parent| parent.name() == "body")
+            && node
+                .prev_siblings()
+                .all(|sibling| sibling.value().as_element().is_none())
+        {
+            // `body > :first-child` has no top margin: the mail starts at the
+            // top, as the native reader's first block does. A heading opens
+            // the mail only with nothing but whitespace before it, which
+            // `:first-child` can't see; the serializer marks that one.
+            Some(ReaderMargin::Fixed(0.))
+        } else if heading {
+            // A paragraph gap above, as before a paragraph, but none for a
+            // heading that opens the mail inside a wrapper or two.
+            Some(if element.attr("data-fell-reader-opening").is_some() {
+                ReaderMargin::Fixed(0.)
+            } else {
+                ReaderMargin::ParagraphGap
+            })
         } else {
             None
         };
-        let reader_margin_bottom = (paragraph && margin[2].is_none()).then(|| {
-            if nested_list && element.attr("data-fell-reader-list-continuation").is_some() {
-                ReaderMargin::ListGap
-            } else if !nested_list
-                && node
-                    .next_siblings()
-                    .filter_map(|sibling| sibling.value().as_element())
-                    .find(|sibling| {
-                        !styles.collapse_history || sibling.attr("data-fell-folded").is_none()
-                    })
-                    .is_some_and(|next| {
-                        !(in_list_item && name == "p" && matches!(next.name(), "ul" | "ol"))
-                    })
-            {
-                ReaderMargin::ParagraphGap
+        let has_next = || {
+            node.next_siblings()
+                .filter_map(|sibling| sibling.value().as_element())
+                .any(|sibling| {
+                    !styles.collapse_history || sibling.attr("data-fell-folded").is_none()
+                })
+        };
+        let reader_margin_bottom = if heading && margin[2].is_none() {
+            // Closer to the text it introduces. A last child keeps none.
+            Some(if has_next() {
+                ReaderMargin::HeadingGapBelow
             } else {
                 ReaderMargin::Fixed(0.)
-            }
-        });
+            })
+        } else {
+            (paragraph && margin[2].is_none()).then(|| {
+                if nested_list && element.attr("data-fell-reader-list-continuation").is_some() {
+                    ReaderMargin::ListGap
+                } else if !nested_list
+                    && node
+                        .next_siblings()
+                        .filter_map(|sibling| sibling.value().as_element())
+                        .find(|sibling| {
+                            !styles.collapse_history || sibling.attr("data-fell-folded").is_none()
+                        })
+                        .is_some_and(|next| {
+                            !(in_list_item && name == "p" && matches!(next.name(), "ul" | "ol"))
+                        })
+                {
+                    ReaderMargin::ParagraphGap
+                } else {
+                    ReaderMargin::Fixed(0.)
+                }
+            })
+        };
         let border = border_edges(&style, font);
         let cell = matches!(name, "td" | "th");
         let default_body_padding = name == "body" && styles.native_body_inset;
@@ -3483,7 +3543,8 @@ fn height_estimates_account_for_headings_image_hints_and_table_rows() {
         r#"<table><tr><td><h1>Today</h1></td><td><h1>News</h1></td></tr><tr><td colspan="2"><img width="300" src="https://example.test/photo"></td></tr></table>"#,
     );
     let height = mail.estimated_height(420.);
-    assert!((300. ..330.).contains(&height), "{height}");
+    // Two 20 px headings in a row above a 200 px image row.
+    assert!((285. ..310.).contains(&height), "{height}");
     assert!(mail.estimated_height(180.) < height);
 }
 

@@ -1165,13 +1165,11 @@ fn render_block(
     let paragraph_gap = fell_render::reader_paragraph_gap(body_size);
     match block {
         Block::Heading { level, inlines } => {
-            let mut heading = div().font_weight(FontWeight::BOLD);
-            heading = match level {
-                1 => heading.text_xl(),
-                2 => heading.text_lg(),
-                _ => heading.text_base(),
-            };
-            heading
+            // The web view gives colourless headings the same sizes.
+            let size = fell_render::READER_HEADING_SIZES[usize::from(*level).clamp(1, 6) - 1];
+            div()
+                .font_weight(FontWeight::BOLD)
+                .text_size(px(size))
                 .line_height(gpui::DefiniteLength::Fraction(
                     ReaderText::Heading.line_height_ratio(),
                 ))

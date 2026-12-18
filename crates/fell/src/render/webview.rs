@@ -3338,7 +3338,11 @@ mod tests {
             inset: false,
         };
         let heading = "Saturday's harbour walk: the route, the tide times and what to bring";
-        for (tag, scale) in [("h1", 2.), ("h2", 1.5)] {
+        // The native reader's heading sizes, as `native.rs` paints them.
+        for (tag, size) in [
+            ("h1", fell_render::READER_HEADING_SIZES[0]),
+            ("h2", fell_render::READER_HEADING_SIZES[1]),
+        ] {
             // Prose above keeps the first line's glyph box clear of the page top.
             let html = format!(
                 "<p>Plans for the weekend.</p>\
@@ -3357,7 +3361,7 @@ mod tests {
                 .map(|rect| css_rect(&shot, *rect)[1])
                 .collect();
             assert!(tops.len() >= 2, "{tag} should wrap at 360px: {tops:?}");
-            let pitch = fell_render::ReaderText::Heading.line_height(style.size * scale);
+            let pitch = fell_render::ReaderText::Heading.line_height(size);
             for pair in tops.windows(2) {
                 assert!(
                     (pair[1] - pair[0] - pitch).abs() <= 1.,
@@ -3396,6 +3400,122 @@ mod tests {
                     "{tag} {label}: {grew}, pitch {pitch}"
                 );
             }
+            // The heading takes the native reader's gaps (`gap_between`): a
+            // paragraph gap above, which collapses with a paragraph's own,
+            // and 0.35 em under it, none when it ends the mail. The
+            // estimate reserves the same, and a sender's margin wins.
+            let gap = fell_render::reader_paragraph_gap(style.size);
+            let below = style.size * fell_render::READER_HEADING_GAP_BELOW;
+            let heights = |source: &str| {
+                let mail = fell_render::WebMail::prepare(source);
+                let shot =
+                    colorless_snapshot(mail.page_with_style("light", Some(&style), |_| None), 360);
+                let estimate = mail
+                    .estimated_height_with_style(360., Some(&style))
+                    .unwrap();
+                (shot.display_height(360.), estimate)
+            };
+            let heading = format!("<{tag}>Harbour walk</{tag}>");
+            for (source, extra) in [
+                (
+                    format!("<p>Plans.</p>{heading}<p>Meet at the pier.</p>"),
+                    below,
+                ),
+                (
+                    format!("<div>Plans.</div>{heading}<p>Meet at the pier.</p>"),
+                    gap + below,
+                ),
+                (format!("<p>Plans.</p>{heading}"), 0.),
+                // Opening the mail, it starts at the top as native does,
+                // also inside the wrapper Gmail writes around a message.
+                (format!("{heading}<p>Meet at the pier.</p>"), below),
+                (
+                    format!("<div dir='ltr'>{heading}<p>Meet at the pier.</p></div>"),
+                    below,
+                ),
+            ] {
+                let spaced = heights(&source);
+                let flush = heights(&format!("<style>{tag} {{ margin: 0 }}</style>{source}"));
+                for (label, grew) in [
+                    ("snapshot", spaced.0 - flush.0),
+                    ("estimate", spaced.1 - flush.1),
+                ] {
+                    assert!(
+                        (grew - extra).abs() <= 1.,
+                        "{tag} {label} {source}: {grew}, expected {extra}"
+                    );
+                }
+            }
+            // The estimate agrees with WebKit wherever the heading opens the
+            // mail or follows bare text: its error is a paragraph's.
+            let error = |source: &str| {
+                let (snapshot, estimate) = heights(source);
+                estimate - snapshot
+            };
+            let reference = error("<p>Meet at the pier.</p>");
+            for source in [
+                format!("<div dir='ltr'>Plans.{heading}<p>Meet at the pier.</p></div>"),
+                format!("Plans.{heading}<p>Meet at the pier.</p>"),
+                format!("<blockquote>{heading}<p>Meet at the pier.</p></blockquote>"),
+                format!("<pre>{heading}</pre><p>Meet at the pier.</p>"),
+            ] {
+                assert!(
+                    (error(&source) - reference).abs() <= 1.,
+                    "{tag} {source}: {} vs {reference}",
+                    error(&source)
+                );
+            }
+            // In a zero-size wrapper the heading still paints at the reader's
+            // size, and the estimate reserves it. A sender's size the
+            // estimate can't read is never shrunk to the reader's.
+            let base = heights("<p>Meet at the pier.</p>");
+            let plain = heights(&format!("{heading}<p>Meet at the pier.</p>"));
+            let zero = heights(&format!(
+                "<div style='font-size:0'>{heading}</div><p>Meet at the pier.</p>"
+            ));
+            assert!(
+                zero.0 > base.0 + 1. && ((zero.0 - base.0) - (zero.1 - base.1)).abs() <= 1.,
+                "{tag} in a zero-size wrapper: {zero:?} vs {base:?}"
+            );
+            for sized in ["font-size:2rem", "font-size:inherit"] {
+                let source = format!(
+                    "<div style='font-size:30px'><{tag} style='{sized}'>Harbour walk</{tag}></div>\
+                     <p>Meet at the pier.</p>"
+                );
+                let authored = heights(&source);
+                assert!(
+                    authored.1 - plain.1 >= authored.0 - plain.0 - 1.,
+                    "{tag} {sized}: {authored:?} vs {plain:?}"
+                );
+            }
+            // Above folded history, the heading ends what shows and keeps
+            // nothing under it, in the snapshot and the estimate.
+            let quote = "<div class='gmail_quote'><div>On Monday, Jo wrote:</div>\
+                         <blockquote><p>Could you share the pier map?</p></blockquote></div>";
+            let [spaced, flush] = [
+                format!("<p>Plans.</p>{heading}{quote}"),
+                format!("<style>{tag} {{ margin-bottom: 0 }}</style><p>Plans.</p>{heading}{quote}"),
+            ]
+            .map(|source| {
+                let body = crate::mail_body::prepare_html(
+                    &source,
+                    &[("Subject".into(), "Re: Pier map".into())],
+                );
+                assert!(body.web.mapped_history(), "{source}");
+                let shot = colorless_snapshot(
+                    body.web.page_with_style("light", Some(&style), |_| None),
+                    360,
+                );
+                let estimate = body
+                    .web
+                    .estimated_height_with_style(360., Some(&style))
+                    .unwrap();
+                (shot.display_height(360.), estimate)
+            });
+            assert!(
+                (spaced.0 - flush.0).abs() <= 1. && (spaced.1 - flush.1).abs() <= 1.,
+                "{tag} above history: {spaced:?} vs {flush:?}"
+            );
         }
     }
 

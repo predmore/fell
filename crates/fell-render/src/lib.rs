@@ -56,8 +56,9 @@ pub use quote_table::{
 };
 pub use typed_list::plain_list_runs;
 pub use webview_html::{
-    READER_HEADING_GAP_BELOW, READER_LIST_INDENT, READER_MARKER_GAP, ReaderText,
-    WEB_SNAPSHOT_WIDTH_LIMIT, WebHeightLimit, WebMail, WebTextStyle, address_is_blocked,
-    reader_decimal_indent, reader_list_gap, reader_paragraph_gap, remote_image_key,
-    remote_image_url, sanitize_html, strip_remote_css_urls, targets_private_network,
+    READER_HEADING_GAP_BELOW, READER_HEADING_SIZES, READER_LIST_INDENT, READER_MARKER_GAP,
+    ReaderText, WEB_SNAPSHOT_WIDTH_LIMIT, WebHeightLimit, WebMail, WebTextStyle,
+    address_is_blocked, reader_decimal_indent, reader_list_gap, reader_paragraph_gap,
+    remote_image_key, remote_image_url, sanitize_html, strip_remote_css_urls,
+    targets_private_network,
 };

@@ -1890,6 +1890,13 @@ fn headings_and_list_items_use_their_own_spacing() {
             "{gap:?}, expected {expected}"
         );
     }
+    // The heading's line is its size, which the web view shares, at 1.25.
+    let pitch = fell_render::ReaderText::Heading.line_height(fell_render::READER_HEADING_SIZES[1]);
+    assert!(
+        (leaves[1].size.height - px(pitch)).abs() < px(0.51),
+        "{:?}, expected {pitch}",
+        leaves[1].size.height
+    );
 }
 
 #[test]
