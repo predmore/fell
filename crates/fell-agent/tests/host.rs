@@ -309,8 +309,9 @@ fn on_start_runs_after_launch_and_its_error_stops_the_prompt() {
                         launch: launch.clone(),
                         supervisor: None,
                         context_mcp: None,
-                        on_start: Some(Box::new(move || {
+                        on_start: Some(Box::new(move |live| {
                             started.fetch_add(1, Ordering::SeqCst);
+                            live.check()?;
                             outcome
                         })),
                     })

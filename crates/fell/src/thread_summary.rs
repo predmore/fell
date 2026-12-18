@@ -182,10 +182,13 @@ fn run_acp(
                 uses_panel_harness: work.uses_panel_harness(),
             }),
             // The harness is running, so the thread text goes out next.
-            on_start: Some(Box::new(move || {
-                block_on(note.record())
+            on_start: Some(Box::new(move |live| {
+                block_on(note.record(live))
                     .map_err(|_| AiError::RunnerFailed)?
-                    .map_err(|_| AiError::RunnerFailed)
+                    .map_err(|error| match error {
+                        SummaryError::Runner(error) => error,
+                        _ => AiError::RunnerFailed,
+                    })
             })),
         })
     });

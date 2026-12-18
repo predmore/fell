@@ -473,7 +473,11 @@ pub(crate) struct LaunchNote {
 }
 
 impl LaunchNote {
-    pub fn record(self) -> oneshot::Receiver<Result<(), SummaryError>> {
+    /// Writes the row unless the task was cancelled or timed out while it waited.
+    pub fn record(
+        self,
+        live: fell_agent::ai::TaskLiveness,
+    ) -> oneshot::Receiver<Result<(), SummaryError>> {
         let Self {
             lane,
             account,
@@ -482,6 +486,7 @@ impl LaunchNote {
         send(
             &lane,
             move |store| {
+                live.check().map_err(SummaryError::Runner)?;
                 entry.sent_unix = crate::present::now_unix();
                 store
                     .record_ai_task(&account, &entry)
@@ -1240,8 +1245,27 @@ pub(crate) mod tests {
         assert_eq!(block_on(store.authorize(&work, config())).unwrap(), Ok(()));
         // Authorizing alone records nothing: the harness may still fail to resolve.
         assert!(ledger(&store).is_empty());
+        // A task cancelled while its row waited for the lane writes nothing.
+        let live = |cancel: &AiCancel| {
+            fell_agent::ai::TaskLiveness::new(
+                cancel.clone(),
+                Instant::now() + Duration::from_secs(60),
+            )
+        };
+        let cancelled = AiCancel::default();
+        cancelled.cancel();
         assert_eq!(
-            block_on(store.launch_note(&work, &config()).record()).unwrap(),
+            block_on(store.launch_note(&work, &config()).record(live(&cancelled))).unwrap(),
+            Err(SummaryError::Runner(fell_agent::ai::AiError::Cancelled))
+        );
+        assert!(ledger(&store).is_empty());
+        assert_eq!(
+            block_on(
+                store
+                    .launch_note(&work, &config())
+                    .record(live(&AiCancel::default()))
+            )
+            .unwrap(),
             Ok(())
         );
         let ledger = ledger(&store);
