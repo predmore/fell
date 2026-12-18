@@ -14274,7 +14274,7 @@ fn collapsed_message(
     cx: &mut Context<Inbox>,
 ) -> gpui::AnyElement {
     let now = now_unix();
-    let mut date = present::relative_date(now, message.date_unix);
+    let mut date = present::reader_date(now, message.date_unix);
     let dimmed = theme.dimmed;
     let (body, outgoing) = frame.body_labels(message);
     let missing = (message.body_state == fell_core::BodyState::TooLarge)
@@ -14298,7 +14298,7 @@ fn collapsed_message(
     let mut date_w = measure(&date);
     let date_limit = (rows.room - rows.sender_ellipsis - attachment_room).max(0.);
     if !rows.full_date || date_w > date_limit {
-        let compact = present::compact_relative_date(now, message.date_unix);
+        let compact = present::compact_reader_date(now, message.date_unix);
         let width = measure(&compact);
         if width < date_w {
             date = compact;
@@ -14677,7 +14677,7 @@ fn expanded_message_header(
     // search preview is built inside it, so both need the same themed height.
     let line_height = sender_style.line_height_in_pixels(window.rem_size());
     let now = now_unix();
-    let date = present::relative_date(now, message.date_unix);
+    let date = present::reader_date(now, message.date_unix);
     let date_width = line_px_with_style(window, &style, &date, FontWeight::NORMAL).ceil();
     let web_alpha = web_action.as_ref().map_or_else(
         || web_frame.and_then(|frame| frame.web_tag).unwrap_or(0.),
