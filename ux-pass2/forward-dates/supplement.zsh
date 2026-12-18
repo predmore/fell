@@ -24,6 +24,7 @@ if [[ $mode == dates ]]; then
   lease; shot 1440-lease-forward-recent-date-supplement
   room; shot 1440-reading-room-unparsed-date-supplement
   proofs; shot 1440-apple-fwd-proofs-zoned-time-supplement
+  offsite; shot 1440-offsite-forward-today-supplement
 else
   proofs; k q; shot 1440-apple-fwd-proofs-opened
   offsite; k q; shot 1440-offsite-forward-opened
