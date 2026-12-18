@@ -27,7 +27,12 @@ pub struct AiLaunch {
     pub launch: LaunchSpec,
     pub supervisor: Option<SupervisorSpec>,
     pub context_mcp: Option<AiContextMcp>,
+    /// Runs once the harness has started and before the prompt goes out.
+    /// An error stops the task before it sends anything.
+    pub on_start: Option<OnStart>,
 }
+
+pub type OnStart = Box<dyn FnOnce() -> Result<(), AiError> + Send>;
 
 /// A read-only Fell MCP server for a captured summary or triage context.
 pub struct AiContextMcp {
@@ -116,6 +121,7 @@ where
             mut launch,
             supervisor,
             context_mcp,
+            on_start,
         } = (self.authorize)(&task)?;
         let schema = compile_schema(&task.output_schema)?;
         let prompt = task_prompt(&task);
@@ -137,6 +143,15 @@ where
             Some(slot.clone()),
         )
         .map_err(host_error)?;
+        if let Some(on_start) = on_start
+            && let Err(error) = check_active(&task, deadline).and_then(|()| on_start())
+        {
+            host.shutdown();
+            if !host.shutdown_and_wait(SHUTDOWN_WAIT) {
+                return Err(AiError::RunnerFailed);
+            }
+            return Err(error);
+        }
         let result = async_io::block_on(run_turn(&mut host, &mut events, prompt, &task, deadline));
         host.shutdown();
         let answer = result.and_then(|raw| {

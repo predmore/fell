@@ -466,6 +466,32 @@ pub(crate) struct SummaryStore {
     lane: mpsc::Sender<Job>,
 }
 
+pub(crate) struct LaunchNote {
+    lane: mpsc::Sender<Job>,
+    account: AccountId,
+    entry: AiLedgerEntry,
+}
+
+impl LaunchNote {
+    pub fn record(self) -> oneshot::Receiver<Result<(), SummaryError>> {
+        let Self {
+            lane,
+            account,
+            mut entry,
+        } = self;
+        send(
+            &lane,
+            move |store| {
+                entry.sent_unix = crate::present::now_unix();
+                store
+                    .record_ai_task(&account, &entry)
+                    .map_err(|_| SummaryError::Storage)
+            },
+            None,
+        )
+    }
+}
+
 pub(crate) enum PreparedSummary {
     Cached(CachedThreadSummary),
     Generate(SummaryWork),
@@ -597,30 +623,20 @@ impl SummaryStore {
         )
     }
 
-    /// Note in the ledger that an authorized task is launching with its thread text.
-    /// Call it only once the harness and its tools resolved.
-    pub fn note_launch(
-        &self,
-        work: &SummaryWork,
-        config: &Config,
-    ) -> oneshot::Receiver<Result<(), SummaryError>> {
-        let account = work.input.account().clone();
-        let entry = AiLedgerEntry {
-            sent_unix: crate::present::now_unix(),
-            feature: AiFeature::Summary,
-            harness_id: work.harness_id().to_owned(),
-            locality: config.locality(work.harness_id()).unwrap_or_default(),
-            message_count: u32::try_from(work.input.context().items.len()).unwrap_or(u32::MAX),
-        };
-        send(
-            &self.lane,
-            move |store| {
-                store
-                    .record_ai_task(&account, &entry)
-                    .map_err(|_| SummaryError::Storage)
+    /// The ledger row for a launch, written by [`LaunchNote::record`] once
+    /// the harness has started and before the prompt goes out.
+    pub fn launch_note(&self, work: &SummaryWork, config: &Config) -> LaunchNote {
+        LaunchNote {
+            lane: self.lane.clone(),
+            account: work.input.account().clone(),
+            entry: AiLedgerEntry {
+                sent_unix: 0,
+                feature: AiFeature::Summary,
+                harness_id: work.harness_id().to_owned(),
+                locality: config.locality(work.harness_id()).unwrap_or_default(),
+                message_count: u32::try_from(work.input.context().items.len()).unwrap_or(u32::MAX),
             },
-            None,
-        )
+        }
     }
 
     pub fn record(
@@ -1225,7 +1241,7 @@ pub(crate) mod tests {
         // Authorizing alone records nothing: the harness may still fail to resolve.
         assert!(ledger(&store).is_empty());
         assert_eq!(
-            block_on(store.note_launch(&work, &config())).unwrap(),
+            block_on(store.launch_note(&work, &config()).record()).unwrap(),
             Ok(())
         );
         let ledger = ledger(&store);
