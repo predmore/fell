@@ -90,19 +90,34 @@ impl ScrollAnchor {
 
     /// As `capture`, using the offset a pending scroll will settle at.
     pub fn capture_at(scroll: &ScrollHandle, first_message: usize, offset: Pixels) -> Option<Self> {
-        Self::capture_where(scroll, first_message, offset, |_| true)
+        Self::capture_where(scroll, first_message, offset, |_, _| true)
+    }
+
+    /// As `capture_at`, passing over a message the top edge cuts too far to
+    /// read (see [`present::readable_at_top`]): a sliver of a folded row
+    /// under the subject is not what keys act on.
+    pub fn capture_readable_at(
+        scroll: &ScrollHandle,
+        first_message: usize,
+        offset: Pixels,
+    ) -> Option<Self> {
+        Self::capture_where(scroll, first_message, offset, |y, height| {
+            let y = f32::from(y);
+            present::readable_at_top(y, y + f32::from(height), 0.)
+        })
+        .or_else(|| Self::capture_at(scroll, first_message, offset))
     }
 
     /// Capture the first message whose header starts inside the viewport.
     pub fn capture_header(scroll: &ScrollHandle, first_message: usize) -> Option<Self> {
-        Self::capture_where(scroll, first_message, scroll.offset().y, |y| y >= px(0.))
+        Self::capture_where(scroll, first_message, scroll.offset().y, |y, _| y >= px(0.))
     }
 
     fn capture_where(
         scroll: &ScrollHandle,
         first_message: usize,
         raw_offset: Pixels,
-        visible: impl Fn(Pixels) -> bool,
+        visible: impl Fn(Pixels, Pixels) -> bool,
     ) -> Option<Self> {
         let view = scroll.bounds();
         // GPUI clamps wheel deltas during prepaint. Capture the position
@@ -118,7 +133,7 @@ impl ScrollAnchor {
         (start.max(first_message)..scroll.children_count()).find_map(|index| {
             let item = scroll.bounds_for_item(index)?;
             visible_top(view, offset, item)
-                .filter(|y| visible(*y))
+                .filter(|y| visible(*y, item.size.height))
                 .map(|y| Self {
                     index: index - first_message,
                     y,

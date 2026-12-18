@@ -1173,6 +1173,34 @@ pub fn message_at_top(spans: &[(f32, f32)], viewport_top: f32) -> Option<usize> 
     )
 }
 
+/// Of an open card cut by the top of the reader, the part that must show
+/// for keys to act on it: enough for a line of its body and the focus mark,
+/// not only the padding below its last line.
+const READABLE_CARD_PX: f32 = 48.;
+
+/// The message whose box spans `top..bottom` can be the reader's target
+/// with the viewport's top edge at `viewport_top`. A box that starts at or
+/// below the edge always can. One cut by the edge needs three quarters of a
+/// folded row, so its label is not hidden under the subject, or
+/// [`READABLE_CARD_PX`] of a taller card. An empty box, a hidden message,
+/// never can.
+pub fn readable_at_top(top: f32, bottom: f32, viewport_top: f32) -> bool {
+    let height = bottom - top;
+    height > 0.
+        && bottom > viewport_top
+        && (top >= viewport_top - 0.5
+            || bottom - viewport_top >= (height * 0.75).min(READABLE_CARD_PX))
+}
+
+/// The first message readable at the top of the viewport (see
+/// [`readable_at_top`]). Without one, the message under the top edge.
+pub fn readable_message_at_top(spans: &[(f32, f32)], viewport_top: f32) -> Option<usize> {
+    spans
+        .iter()
+        .position(|(top, bottom)| readable_at_top(*top, *bottom, viewport_top))
+        .or_else(|| message_at_top(spans, viewport_top))
+}
+
 /// Message under the viewport after a page, using one frame's measurements.
 ///
 /// `item_bounds` are window positions from the layout that ran while
@@ -1181,6 +1209,7 @@ pub fn message_at_top(spans: &[(f32, f32)], viewport_top: f32) -> Option<usize> 
 /// distance is `measured_offset - new_offset`, and that is added to the
 /// content position of the measured frame (`-measured_offset`). The new
 /// offset is never subtracted from the previous frame's boxes.
+/// The message is the first one readable there (see [`readable_at_top`]).
 pub fn message_after_page(
     item_bounds: &[(f32, f32)],
     scrollport_top: f32,
@@ -1192,7 +1221,7 @@ pub fn message_after_page(
         .iter()
         .map(|(top, bottom)| (top - scrollport_top, bottom - scrollport_top))
         .collect();
-    message_at_top(&spans, content_top)
+    readable_message_at_top(&spans, content_top)
 }
 
 /// Cursor after a conversation scroll.
@@ -2733,6 +2762,31 @@ mod tests {
         ];
         assert_eq!(message_at_top(&shifted, scrollport - next), Some(1));
         assert_eq!(message_after_page(&[], scrollport, measured, next), None);
+    }
+
+    #[test]
+    fn a_row_cut_by_the_top_edge_is_readable_only_when_most_of_it_shows() {
+        // A folded row of 40px needs 30px below the edge.
+        assert!(readable_at_top(100., 140., 100.));
+        assert!(readable_at_top(100., 140., 110.));
+        assert!(!readable_at_top(100., 140., 111.));
+        // A tall card needs 48px, however tall it is.
+        assert!(readable_at_top(0., 2000., 1952.));
+        assert!(!readable_at_top(0., 2000., 1953.));
+        // Below the edge, always; above it or empty, never.
+        assert!(readable_at_top(300., 340., 100.));
+        assert!(!readable_at_top(0., 40., 40.));
+        assert!(!readable_at_top(120., 120., 100.));
+
+        let spans = [(0., 100.), (100., 140.), (140., 140.), (140., 180.)];
+        // 10px of the folded row and an empty hidden row: the next row.
+        assert_eq!(readable_message_at_top(&spans, 130.), Some(3));
+        assert_eq!(readable_message_at_top(&spans, 105.), Some(1));
+        // The open card's body with its header scrolled away.
+        assert_eq!(readable_message_at_top(&spans, 40.), Some(0));
+        // Nothing readable: the message under the edge, as before.
+        assert_eq!(readable_message_at_top(&spans, 175.), Some(3));
+        assert_eq!(readable_message_at_top(&[], 0.), None);
     }
 
     #[test]

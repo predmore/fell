@@ -1133,6 +1133,10 @@ struct State {
     index: std::collections::HashMap<LeafId, usize>,
     /// The last frame drew the reader: its leaves are what is on screen.
     scoped: bool,
+    /// The reader's scroll offset when the leaves were drawn.
+    drawn_offset: Option<Pixels>,
+    /// Rows a page treats like lines of text, such as a folded quote.
+    page_rows: Vec<Bounds<Pixels>>,
     current: Option<Selection>,
     current_span: Option<Span>,
     current_block: Option<Block>,
@@ -1267,6 +1271,126 @@ impl ReaderSelection {
             state.copy.reset();
         }
         state.scoped = false;
+    }
+
+    /// The line of reader text that window Y `y` cuts through, with the
+    /// reader scrolled to `offset` instead of where the last frame drew it:
+    /// its top and bottom there. A row such as a folded quote counts as a
+    /// line. None between lines, or before the reader is drawn.
+    pub(crate) fn line_cut_at(&self, y: Pixels, offset: Pixels) -> Option<(Pixels, Pixels)> {
+        self.boxes_near(y, px(0.), offset)
+            .0
+            .into_iter()
+            .find(|(top, bottom)| *top < y - px(0.5) && *bottom > y + px(0.5))
+    }
+
+    /// The lines of reader text within `reach` of window Y `y`, with the
+    /// reader scrolled to `offset`, as [`Self::line_cut_at`] counts them,
+    /// and each message header whole: their tops and bottoms there.
+    pub(crate) fn lines_near(
+        &self,
+        y: Pixels,
+        reach: Pixels,
+        offset: Pixels,
+    ) -> Vec<(Pixels, Pixels)> {
+        let (mut lines, headers) = self.boxes_near(y, reach, offset);
+        lines.extend(headers);
+        lines
+    }
+
+    /// Each message header within `reach` of window Y `y`, from its sender
+    /// line to its last recipient line, with the reader at `offset`.
+    pub(crate) fn headers_near(
+        &self,
+        y: Pixels,
+        reach: Pixels,
+        offset: Pixels,
+    ) -> Vec<(Pixels, Pixels)> {
+        self.boxes_near(y, reach, offset).1
+    }
+
+    /// Rows such as a folded quote within `reach` of window Y `y`, with the
+    /// reader at `offset`: their tops and bottoms there.
+    pub(crate) fn page_rows_near(
+        &self,
+        y: Pixels,
+        reach: Pixels,
+        offset: Pixels,
+    ) -> Vec<(Pixels, Pixels)> {
+        let state = self.0.borrow();
+        let Some(drawn) = state.drawn_offset else {
+            return Vec::new();
+        };
+        let shift = offset - drawn;
+        state
+            .page_rows
+            .iter()
+            .map(|row| (row.top() + shift, row.bottom() + shift))
+            .filter(|(top, bottom)| *bottom > y - reach && *top < y + reach)
+            .collect()
+    }
+
+    /// Lines and rows near `y`, and message headers near it.
+    #[allow(clippy::type_complexity)]
+    fn boxes_near(
+        &self,
+        y: Pixels,
+        reach: Pixels,
+        offset: Pixels,
+    ) -> (Vec<(Pixels, Pixels)>, Vec<(Pixels, Pixels)>) {
+        let state = self.0.borrow();
+        let Some(drawn) = state.drawn_offset else {
+            return (Vec::new(), Vec::new());
+        };
+        let shift = offset - drawn;
+        let (from, to) = (y - reach - shift, y + reach - shift);
+        let near = |top: Pixels, bottom: Pixels| bottom > from && top < to;
+        let mut lines = Vec::new();
+        // A message's sender and recipient lines, from the first to the last.
+        let mut headers: Vec<(Option<&SharedString>, Pixels, Pixels)> = Vec::new();
+        for leaf in state.leaves.iter().filter(|leaf| !leaf.pinned()) {
+            match leaf.lines {
+                Lines::Mail { .. } | Lines::Pre { .. } => {
+                    if !near(leaf.bounds.top(), leaf.bounds.bottom()) {
+                        continue;
+                    }
+                    for line in leaf.line_at(from.max(leaf.bounds.top()))..=leaf.line_at(to) {
+                        lines.push((leaf.line_top(line) + shift, leaf.line_bottom(line) + shift));
+                    }
+                }
+                Lines::Header { .. } => {
+                    let (top, bottom) = (leaf.bounds.top(), leaf.bounds.bottom());
+                    if near(top, bottom) {
+                        lines.push((top + shift, bottom + shift));
+                    }
+                    match headers
+                        .iter_mut()
+                        .find(|(group, ..)| *group == leaf.group.as_ref())
+                    {
+                        Some((_, first, last)) => {
+                            *first = (*first).min(top);
+                            *last = (*last).max(bottom);
+                        }
+                        None => headers.push((leaf.group.as_ref(), top, bottom)),
+                    }
+                }
+                Lines::Snapshot(_) | Lines::Object(_) => {}
+            }
+        }
+        lines.extend(
+            state
+                .page_rows
+                .iter()
+                .map(|row| (row.top(), row.bottom()))
+                .filter(|(top, bottom)| near(*top, *bottom))
+                .map(|(top, bottom)| (top + shift, bottom + shift)),
+        );
+        let headers = headers
+            .into_iter()
+            .filter(|(_, top, bottom)| near(*top, *bottom))
+            .map(|(_, top, bottom)| (top + shift, bottom + shift))
+            .collect();
+        (lines, headers)
     }
 
     /// The selected text, as it would be copied.
@@ -2296,6 +2420,8 @@ impl State {
         self.index.clear();
         self.copy.begin_frame();
         self.scoped = true;
+        self.drawn_offset = None;
+        self.page_rows.clear();
         self.now = Some(now);
         self.motion = Some(motion);
         self.color = color;
@@ -3082,6 +3208,8 @@ enum RegionKind {
     /// A person or the subject, which a button beside it copies whole:
     /// the row's key, what it copies, and the fill the button covers.
     Copy(SharedString, CopyTarget, u32),
+    /// A one-line control in a body that a page should not cut.
+    PageRow,
 }
 
 struct ImageStop {
@@ -3122,6 +3250,16 @@ pub(crate) fn copy_region(
 pub(crate) fn join_header_text(child: AnyElement) -> AnyElement {
     Region {
         kind: RegionKind::HeaderRow,
+        child,
+    }
+    .into_any_element()
+}
+
+/// A one-line control in the reader, such as a folded quote, that a page
+/// keeps whole like a line of text.
+pub(crate) fn page_row(child: AnyElement) -> AnyElement {
+    Region {
+        kind: RegionKind::PageRow,
         child,
     }
     .into_any_element()
@@ -3243,6 +3381,10 @@ impl Element for Region {
                 });
                 child.prepaint(window, cx);
                 return leaf.map(|at| at..at + 1);
+            }
+            (RegionKind::PageRow, Some(state)) => {
+                child.prepaint(window, cx);
+                state.0.borrow_mut().page_rows.push(bounds);
             }
             (_, None) => {
                 child.prepaint(window, cx);
@@ -3374,6 +3516,8 @@ impl Element for Scope {
             .begin_frame(self.now, self.motion, (self.color, self.head_color));
         let child = &mut self.child;
         with_active(&self.state, None, || child.prepaint(window, cx));
+        self.state.0.borrow_mut().drawn_offset =
+            self.scroll.as_ref().map(|scroll| scroll.offset().y);
         let visible = bounds.intersect(&window.content_mask().bounds);
         let arrows = self
             .state
