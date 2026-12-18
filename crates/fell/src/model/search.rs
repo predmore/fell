@@ -1106,7 +1106,7 @@ mod tests {
             attachments: Vec::new(),
             recipients: None,
             context: None,
-            body_state: fell_core::BodyState::Stored,
+            body_state: Default::default(),
             reader_parts: Default::default(),
         };
         let hit = |word: &str| SearchPreview {
