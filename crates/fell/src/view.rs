@@ -1099,6 +1099,12 @@ struct Inbox {
     split: Option<f32>,
     /// The divider moving from its last drawn share to `split`.
     split_shift: Option<(f32, Transition)>,
+    /// The automatic list's drawn width and whether three panes showed,
+    /// last frame.
+    list_drawn: Option<(bool, f32)>,
+    /// The automatic list sliding from this width as the agent panel opens
+    /// or closes beside it.
+    list_slide: Option<(f32, Transition)>,
     window_width: f32,
     /// Dragged splits sent to settings.toml and not yet read back.
     split_saves: usize,
@@ -1413,6 +1419,8 @@ impl Inbox {
             conversation_revision: 0,
             split: values.pane_split.map(|share| f32::from(share) / 1000.0),
             split_shift: None,
+            list_drawn: None,
+            list_slide: None,
             window_width: window_size().0,
             split_saves: 0,
             dragging: false,
@@ -1530,6 +1538,8 @@ impl Inbox {
         self.reveal = previous.reveal;
         self.split = previous.split;
         self.split_shift = previous.split_shift;
+        self.list_drawn = previous.list_drawn;
+        self.list_slide = previous.list_slide;
         self.window_width = previous.window_width;
         self.rows = previous.rows;
         self.density_shift = previous.density_shift;
@@ -3390,11 +3400,46 @@ impl Inbox {
         {
             self.split_shift = None;
         }
+        if let Some((_, transition)) = self.list_slide
+            && !transition.running(now)
+        {
+            self.list_slide = None;
+        }
     }
 
     fn settle_layout_shifts(&mut self) {
         self.settle_density();
         self.split_shift = None;
+        self.list_slide = None;
+    }
+
+    /// The automatic list's drawn width for a `target` width. Beside the
+    /// agent panel it narrows to give the reader its frame. That change
+    /// slides instead of snapping as three panes come and go; the reader
+    /// is laid out at its new width and travels with the list's edge.
+    fn slide_list(&mut self, three: bool, target: f32, now: Instant) -> f32 {
+        if self.split.is_none()
+            && let Some((was_three, drawn)) = self.list_drawn
+            && was_three != three
+            && drawn != target
+        {
+            self.list_slide = self
+                .motion
+                .motion
+                .start(motion::PANE, now)
+                .map(|transition| (drawn, transition));
+        }
+        let drawn = match self.list_slide {
+            Some((from, transition)) if self.split.is_none() && transition.running(now) => {
+                motion::lerp(from, target, transition.progress(now))
+            }
+            _ => {
+                self.list_slide = None;
+                target
+            }
+        };
+        self.list_drawn = Some((three, drawn));
+        drawn
     }
 
     fn list_width(&self, width: f32) -> f32 {
@@ -3413,7 +3458,7 @@ impl Inbox {
     }
 
     fn layout_shifting(&self) -> bool {
-        self.density_shift.is_some() || self.split_shift.is_some()
+        self.density_shift.is_some() || self.split_shift.is_some() || self.list_slide.is_some()
     }
 
     /// Draw the rows at `next` from now on. The selected row keeps its
@@ -7398,14 +7443,22 @@ impl Render for Inbox {
         self.session.attachment_retry_notice = self.focused_attachment_retry_notice();
         // Beside the panel, a saved list keeps the width it has without it.
         // The automatic list sizes the reader for the mail panes' room.
-        let list_width = if self.split.is_some()
-            && matches!(agent_arrangement, agent_layout::Arrangement::Three { .. })
-        {
+        let three = matches!(agent_arrangement, agent_layout::Arrangement::Three { .. });
+        let target_list = if self.split.is_some() && three {
             window_list_width.min((width - 400.0).max(280.0))
         } else {
             self.list_width(width)
         };
-        let split_width = if panes.1 && width >= present::NARROW_WIDTH {
+        let list_width = self.slide_list(three, target_list, now);
+        let split_view = panes.1 && width >= present::NARROW_WIDTH;
+        // The reader lays out for where the list is going; the panes are
+        // drawn where it is.
+        let layout_split = if split_view {
+            target_list + SPLITTER_PX
+        } else {
+            0.0
+        };
+        let split_width = if split_view {
             list_width + SPLITTER_PX
         } else {
             0.0
@@ -7414,14 +7467,14 @@ impl Render for Inbox {
         (
             self.motion.reading_entry_limit,
             self.motion.reading_fit_limit,
-        ) = ReaderColumns::reading_slide_limits(width, split_width, scale, self.theme.ui_px);
+        ) = ReaderColumns::reading_slide_limits(width, layout_split, scale, self.theme.ui_px);
         self.motion.observe_layout(&self.session, panes, now);
         let reflow = self.motion.reading_reflow(now);
         let reading = self.motion.reading_progress(now);
         let reader = ReaderLayout {
             columns: ReaderColumns::new(
                 width,
-                split_width,
+                layout_split,
                 self.motion.reading_target(),
                 reading,
                 scale,
@@ -26611,7 +26664,10 @@ mod tests {
                 + MESSAGE_PAD_PX
                 + columns.card.inset
                 - 32.;
-            let right = 3000. - 1000. - 32. - (left + 32. + columns.card.width);
+            // The pane's content runs from the splitter's grab area plus
+            // the 32 px inset to 32 px short of the window's edge.
+            let available = 3000. - (1000. - super::SPLITTER_GRAB_PX) - 2. * 32.;
+            let right = available - left - columns.card.width;
             assert!(left > 0.);
             assert!((left - right).abs() <= 0.5, "{left} and {right}");
             let dates = columns.date_column();
