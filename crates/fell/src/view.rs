@@ -3442,6 +3442,15 @@ impl Inbox {
         drawn
     }
 
+    /// How far right of its place the agent panel is drawn while the list
+    /// slides beside it: it travels with the reader, so the reader keeps
+    /// its width and never lies under the panel.
+    fn list_slide_panel_dx(&self, three: bool, target: f32, drawn: f32) -> f32 {
+        self.list_slide.map_or(0.0, |(from, _)| {
+            (drawn - if three { target } else { from }).max(0.0)
+        })
+    }
+
     fn list_width(&self, width: f32) -> f32 {
         let ui_px = self.theme.ui_px;
         let target = list_width(width, self.split, ui_px);
@@ -7450,6 +7459,7 @@ impl Render for Inbox {
             self.list_width(width)
         };
         let list_width = self.slide_list(three, target_list, now);
+        let list_panel_dx = self.list_slide_panel_dx(three, target_list, list_width);
         let split_view = panes.1 && width >= present::NARROW_WIDTH;
         // The reader lays out for where the list is going; the panes are
         // drawn where it is.
@@ -8488,7 +8498,7 @@ impl Render for Inbox {
             (
                 agent_panel.map(|(_, element)| (!agent_beside, element)),
                 agent_mark,
-                (mail_shift, panel_dx),
+                (mail_shift, panel_dx + list_panel_dx, list_panel_dx),
             ),
             window,
             cx,
@@ -8920,10 +8930,10 @@ fn shell(
     focus: FocusHandle,
     // The agent panel, and whether it lies over the mail panes (alone, or
     // fading out) instead of beside them.
-    (agent_panel, agent_mark, (mail_shift, panel_dx)): (
+    (agent_panel, agent_mark, (mail_shift, panel_dx, list_panel_dx)): (
         Option<(bool, gpui::AnyElement)>,
         gpui::AnyElement,
-        (f32, f32),
+        (f32, f32, f32),
     ),
     window: &Window,
     cx: &mut Context<Inbox>,
@@ -9334,6 +9344,12 @@ fn shell(
                 // The mail panes slide as the panel's pair changes; the
                 // panel itself stays where it is.
                 .when(mail_shift != 0.0, |row| row.left(px(mail_shift)))
+                // As the list slides beside the panel, the row runs past
+                // the window's edge so the reader keeps the width it is
+                // laid out at and pushes the panel along.
+                .when(beside_panel.is_some() && list_panel_dx > 0.0, |row| {
+                    row.mr(px(-list_panel_dx))
+                })
                 .when_some(beside_panel, |row, panel| {
                     row.child(div().relative().h_full().flex_none().flex().child(panel))
                 });
@@ -11864,8 +11880,8 @@ fn thread_line_two(
         theme.on_selection,
         ink_focus,
     );
-    // Cap long subjects to keep room for the preview in a narrow split.
-    let max_subject = row_widths::SUBJECT_MAX.min((text_width * 0.5).floor());
+    // Cap long subjects at half the line to keep room for the preview.
+    let max_subject = (text_width * 0.5).floor();
     let (box_w, room) = if matches!(matched, Some(search::RowMatchText::Subject { .. })) {
         // Leave room to shape the indexed highlight runs at their actual width.
         (max_subject, max_subject)
