@@ -189,6 +189,11 @@ pub(super) fn row_view(
                 locality_word(chosen.locality)
             ))
         });
+        let detail = detail.or_else(|| {
+            harnesses
+                .is_some_and(|harnesses| harnesses.config.is_ok())
+                .then(|| "no harness".to_owned())
+        });
         return RowView {
             state: RowState::Off,
             description: blurb(feature).into(),
@@ -232,7 +237,7 @@ pub(super) fn row_view(
     if !state.readers.contains(id) {
         return view(
             RowState::Blocked,
-            format!("{name} can't read this mailbox. Press a for Agents."),
+            "Can't read this mailbox · Enter allows Read".to_owned(),
             name,
             Some(match locality {
                 Locality::Remote => "remote · needs Read",
@@ -264,8 +269,8 @@ pub(super) fn option_detail(option: &HarnessOption) -> &'static str {
 
 fn locality_detail(panel: bool, locality: Locality) -> &'static str {
     match (panel, locality) {
-        (true, Locality::Remote) => "panel · remote",
-        (true, Locality::Local) => "panel · local",
+        (true, Locality::Remote) => "panel harness · remote",
+        (true, Locality::Local) => "panel harness · local",
         (false, Locality::Remote) => "remote",
         (false, Locality::Local) => "local",
     }

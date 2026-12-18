@@ -2820,7 +2820,7 @@ pub(super) fn card(
                         option.locality == fell_api::ai::Locality::Remote,
                         |line| {
                             line.font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme.star))
+                                .text_color(rgb(remote_tint(theme)))
                         },
                     ))
                     .children(view.ai.read_note(option).map(|note| line(note, false)))
@@ -3270,6 +3270,11 @@ fn value_column_width(
 /// Room under a two-line harness value.
 const DETAIL_PAD_PX: f32 = space::XS;
 
+/// Mail leaving the computer: warmer than the star colour, short of an error.
+fn remote_tint(theme: &theme::Theme) -> u32 {
+    theme::mix(theme.star, theme.error, 0.35)
+}
+
 /// An AI feature's value: Off is quiet, On is the harness in the accent colour,
 /// and a harness that can't run yet is marked as such.
 fn ai_value(theme: &theme::Theme, view: &ai::RowView, selected: bool) -> gpui::Div {
@@ -3302,7 +3307,8 @@ fn ai_value(theme: &theme::Theme, view: &ai::RowView, selected: bool) -> gpui::D
                 .child(view.value.clone()),
         )
         .children(view.detail.clone().map(|detail| {
-            let remote = detail.contains("remote");
+            // Only a feature that is on and sending is tinted and bold.
+            let remote = detail.contains("remote") && view.state == RowState::On;
             div()
                 .h(px(NOTE_LINE_HEIGHT))
                 .line_height(px(NOTE_LINE_HEIGHT))
@@ -3310,7 +3316,7 @@ fn ai_value(theme: &theme::Theme, view: &ai::RowView, selected: bool) -> gpui::D
                 // Leaving the computer gets a quiet warm tint; local stays plain.
                 .text_color(rgb(match view.state {
                     RowState::Blocked => theme.error,
-                    _ if remote => theme.star,
+                    _ if remote => remote_tint(theme),
                     _ => dim,
                 }))
                 .when(remote, |line| line.font_weight(FontWeight::SEMIBOLD))
