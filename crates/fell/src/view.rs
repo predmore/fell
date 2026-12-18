@@ -17,6 +17,7 @@ pub use help::key_reference_markdown;
 #[cfg(test)]
 mod native_growth_tests;
 mod notification_actions;
+mod pane_slide;
 pub(crate) mod reader_links;
 mod reader_selection;
 mod reply_bar;
@@ -1099,12 +1100,9 @@ struct Inbox {
     split: Option<f32>,
     /// The divider moving from its last drawn share to `split`.
     split_shift: Option<(f32, Transition)>,
-    /// Last frame: whether the agent panel was open, whether three panes
-    /// showed, and the automatic list's drawn width.
-    list_drawn: Option<(bool, bool, f32)>,
-    /// The automatic list sliding from this width as the agent panel opens
-    /// or closes beside it.
-    list_slide: Option<(f32, Transition)>,
+    /// The list and the conversation frame easing to their places as the
+    /// agent panel opens or closes beside them.
+    pane_slide: pane_slide::PaneSlide,
     window_width: f32,
     /// Dragged splits sent to settings.toml and not yet read back.
     split_saves: usize,
@@ -1419,8 +1417,7 @@ impl Inbox {
             conversation_revision: 0,
             split: values.pane_split.map(|share| f32::from(share) / 1000.0),
             split_shift: None,
-            list_drawn: None,
-            list_slide: None,
+            pane_slide: pane_slide::PaneSlide::default(),
             window_width: window_size().0,
             split_saves: 0,
             dragging: false,
@@ -1538,8 +1535,7 @@ impl Inbox {
         self.reveal = previous.reveal;
         self.split = previous.split;
         self.split_shift = previous.split_shift;
-        self.list_drawn = previous.list_drawn;
-        self.list_slide = previous.list_slide;
+        self.pane_slide = previous.pane_slide;
         self.window_width = previous.window_width;
         self.rows = previous.rows;
         self.density_shift = previous.density_shift;
@@ -3400,68 +3396,23 @@ impl Inbox {
         {
             self.split_shift = None;
         }
-        if let Some((_, transition)) = self.list_slide
-            && !transition.running(now)
-        {
-            self.list_slide = None;
-        }
+        self.pane_slide.settle_if_done(now);
     }
 
     fn settle_layout_shifts(&mut self) {
         self.settle_density();
         self.split_shift = None;
-        self.list_slide = None;
-    }
-
-    /// The automatic list's drawn width for a `target` width. Beside the
-    /// agent panel it narrows to give the reader its frame. That change
-    /// slides instead of snapping as three panes come and go; the reader
-    /// is laid out at its new width and travels with the list's edge.
-    fn slide_list(&mut self, three: bool, target: f32, now: Instant) -> f32 {
-        // Only opening or closing the panel slides; a resize across the
-        // three-pane width shows the new layout at once, as other resizes do.
-        let open = self.session.agent_panel.open;
-        if self.split.is_none()
-            && let Some((was_open, was_three, drawn)) = self.list_drawn
-            && was_open != open
-            && was_three != three
-            && drawn != target
-        {
-            self.list_slide = self
-                .motion
-                .motion
-                .start(motion::PANE, now)
-                .map(|transition| (drawn, transition));
-        }
-        let drawn = match self.list_slide {
-            Some((from, transition)) if self.split.is_none() && transition.running(now) => {
-                motion::lerp(from, target, transition.progress(now))
-            }
-            _ => {
-                self.list_slide = None;
-                target
-            }
-        };
-        self.list_drawn = Some((open, three, drawn));
-        drawn
-    }
-
-    /// How far right of its place the agent panel is drawn while the list
-    /// slides beside it: it travels with the reader, so the reader keeps
-    /// its width and never lies under the panel.
-    fn list_slide_panel_dx(&self, three: bool, target: f32, drawn: f32) -> f32 {
-        self.list_slide.map_or(0.0, |(from, _)| {
-            (drawn - if three { target } else { from }).max(0.0)
-        })
+        self.pane_slide.settle();
     }
 
     fn list_width(&self, width: f32) -> f32 {
-        let ui_px = self.theme.ui_px;
-        let target = list_width(width, self.split, ui_px);
-        self.split_shift.map_or(target, |(from, transition)| {
-            let from = list_width(width, Some(from), ui_px);
-            motion::lerp(from, target, transition.progress(self.frame_now))
-        })
+        shifting_list_width(
+            (self.window_width, width),
+            self.split,
+            self.split_shift
+                .map(|(from, transition)| (from, transition.progress(self.frame_now))),
+            self.theme.ui_px,
+        )
     }
 
     fn settle_density(&mut self) {
@@ -3471,7 +3422,7 @@ impl Inbox {
     }
 
     fn layout_shifting(&self) -> bool {
-        self.density_shift.is_some() || self.split_shift.is_some() || self.list_slide.is_some()
+        self.density_shift.is_some() || self.split_shift.is_some() || self.pane_slide.running()
     }
 
     /// Draw the rows at `next` from now on. The selected row keeps its
@@ -5924,7 +5875,7 @@ impl Inbox {
         self.recipient_click = None;
         // A key shows the panes where the list slide is going, whichever
         // pane takes the key.
-        self.list_slide = None;
+        self.pane_slide.settle();
         let started = Instant::now();
         self.web_mail.key_started(started);
         let key = key_from(&event.keystroke);
@@ -7465,18 +7416,11 @@ impl Render for Inbox {
         } else {
             self.list_width(width)
         };
-        let list_width = self.slide_list(three, target_list, now);
-        let list_panel_dx = self.list_slide_panel_dx(three, target_list, list_width);
         let split_view = panes.1 && width >= present::NARROW_WIDTH;
-        // The reader lays out for where the list is going; the panes are
-        // drawn where it is.
+        // The reader lays out for where the panes are going; they are drawn
+        // where they are.
         let layout_split = if split_view {
             target_list + SPLITTER_PX
-        } else {
-            0.0
-        };
-        let split_width = if split_view {
-            list_width + SPLITTER_PX
         } else {
             0.0
         };
@@ -7488,17 +7432,38 @@ impl Render for Inbox {
         self.motion.observe_layout(&self.session, panes, now);
         let reflow = self.motion.reading_reflow(now);
         let reading = self.motion.reading_progress(now);
+        let columns = ReaderColumns::new(
+            width,
+            layout_split,
+            self.motion.reading_target(),
+            reading,
+            scale,
+            self.theme.ui_px,
+            reflow,
+        );
+        let frame_left =
+            ReaderColumns::pane_left(layout_split, reading, scale) + columns.card.inset;
+        let shown = self.pane_slide.frame(
+            (self.session.agent_panel.open, three),
+            pane_slide::Panes {
+                list: target_list,
+                left: frame_left,
+                right: frame_left + columns.card.width,
+            },
+            &self.motion.motion,
+            now,
+        );
+        let list_width = shown.list;
+        let list_panel_dx = shown.panel_dx;
+        let split_width = if split_view {
+            list_width + SPLITTER_PX
+        } else {
+            0.0
+        };
+        let pane_left = ReaderColumns::pane_left(split_width, reading, scale);
         let reader = ReaderLayout {
-            columns: ReaderColumns::new(
-                width,
-                layout_split,
-                self.motion.reading_target(),
-                reading,
-                scale,
-                self.theme.ui_px,
-                reflow,
-            ),
-            left: ReaderColumns::pane_left(split_width, reading, scale),
+            columns: columns.shifted(shown.left - pane_left - columns.card.inset),
+            left: pane_left,
             focus: self
                 .motion
                 .pane_focus(agent_layout::Focus::Conversation, now),
@@ -10848,6 +10813,23 @@ fn list_width(width: f32, split: Option<f32>, ui_px: f32) -> f32 {
         .clamp(280.0, (width - 400.0).max(280.0))
 }
 
+/// The list's width in a mail area `width` wide while the divider eases
+/// from `shift`'s share, a share of the window, by its progress.
+fn shifting_list_width(
+    (window, width): (f32, f32),
+    split: Option<f32>,
+    shift: Option<(f32, f32)>,
+    ui_px: f32,
+) -> f32 {
+    let target = list_width(width, split, ui_px);
+    shift.map_or(target, |(from, progress)| {
+        // Start from the divider on screen, which a saved share places
+        // against the whole window.
+        let from = list_width(window.max(width), Some(from), ui_px).min((width - 400.0).max(280.0));
+        motion::lerp(from, target, progress)
+    })
+}
+
 /// The automatic list's narrowest width.
 const AUTOMATIC_LIST_MIN_PX: f32 = 340.;
 /// The automatic list's widest, in UI font sizes. Past it, the reader pane
@@ -12670,6 +12652,22 @@ impl ReaderColumns {
 
     fn card_right(self) -> f32 {
         self.card.inset + self.card.width
+    }
+
+    /// Drawn `dx` right of where the pane lays it out.
+    fn shifted(mut self, dx: f32) -> Self {
+        if dx != 0.0 {
+            for column in [
+                &mut self.header,
+                &mut self.prose,
+                &mut self.card,
+                &mut self.wide,
+            ] {
+                column.inset += dx;
+            }
+            self.pane_right += dx;
+        }
+        self
     }
 
     fn flow(
@@ -19990,6 +19988,41 @@ mod tests {
             cx.simulate_click(point(px(20.), px(10.)), Modifiers::default());
             assert_eq!(clicked.get(), opacity > 0.0);
         }
+    }
+
+    #[test]
+    fn a_split_eases_from_the_divider_on_screen_beside_the_agent_panel() {
+        // 1920 px with the panel open: the mail area is 1353 px. A saved
+        // 30 % share draws a 576 px list; switching to Automatic eases it
+        // to the 508 px automatic list for the mail area.
+        let at = |progress| {
+            super::shifting_list_width((1920.0, 1353.0), None, Some((0.3, progress)), 15.0)
+        };
+        assert_eq!(at(0.0), 576.0);
+        assert_eq!(at(1.0), 508.0);
+        assert!(at(0.5) < 576.0 && at(0.5) > 508.0);
+        // Without the panel the window is the mail area.
+        assert_eq!(
+            super::shifting_list_width((1920.0, 1920.0), None, Some((0.3, 0.0)), 15.0),
+            576.0
+        );
+    }
+
+    #[test]
+    fn a_shifted_frame_moves_every_column_and_its_clip_together() {
+        let columns = ReaderColumns::new(1920., 600., false, 0., 1., 15., None);
+        let moved = columns.shifted(40.);
+        for (before, after) in [
+            (columns.header, moved.header),
+            (columns.prose, moved.prose),
+            (columns.card, moved.card),
+            (columns.wide, moved.wide),
+        ] {
+            assert_eq!(after.inset, before.inset + 40.);
+            assert_eq!(after.width, before.width);
+        }
+        assert_eq!(moved.pane_right, columns.pane_right + 40.);
+        assert_eq!(moved.date_column().inset, columns.date_column().inset + 40.);
     }
 
     #[test]
