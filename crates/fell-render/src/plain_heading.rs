@@ -217,8 +217,9 @@ fn clause(lower: &str) -> bool {
 }
 
 /// A sign-off: the closing phrase itself, or that phrase with a comma
-/// and up to two more words, or followed by a name: "Thanks", "Best,",
-/// "Love, Ivo", "Cheers Sam". "Love the new layout" is a sentence.
+/// and up to two more words, or followed by a name or a group: "Thanks",
+/// "Best,", "Love, Ivo", "Cheers Sam", "Thanks all". "Love the new layout"
+/// is a sentence.
 fn closing_line(line: &str) -> bool {
     const CLOSINGS: &[&str] = &[
         "thanks",
@@ -267,9 +268,12 @@ fn closing_line(line: &str) -> bool {
         }
         let rest = &raw[phrase..];
         let comma = raw[phrase - 1].ends_with(',');
-        let named = rest
-            .iter()
-            .all(|word| word.chars().next().is_some_and(char::is_uppercase));
+        // A name, or the group it's addressed to: "Cheers Sam", "Thanks all".
+        const GROUP: &[&str] = &["all", "everyone", "everybody", "both", "team", "folks"];
+        let named = rest.iter().all(|word| {
+            word.chars().next().is_some_and(char::is_uppercase)
+                || GROUP.contains(&word.trim_end_matches([',', '!']).to_lowercase().as_str())
+        });
         rest.is_empty() || rest.len() <= 2 && (comma || named)
     })
 }
@@ -371,6 +375,10 @@ mod tests {
             "Kind regards",
             "Sent from my iPhone",
             "Get Outlook for Android",
+            "Thanks everyone",
+            "Cheers all",
+            "Thanks team",
+            "Thanks again everyone",
             "I can do Tuesday",
             "Let me know",
             "Please confirm the date",
