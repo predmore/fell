@@ -7,6 +7,8 @@ pub const REMOVE_ACCOUNT_KEY: KeyId = KeyId::Char('d');
 pub const EDIT_CONNECTION_KEY: KeyId = KeyId::Char('e');
 pub const RESEND_CHANGES_KEY: KeyId = KeyId::Char('r');
 pub const DISCARD_CHANGES_KEY: KeyId = KeyId::Char('x');
+/// Opens Agents from an AI feature row or its confirmation, to grant Read.
+pub const OPEN_AGENTS_KEY: char = 'a';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -279,6 +281,8 @@ pub struct Nav {
     pub page: Page,
     pub selected: usize,
     pub identity_candidates: usize,
+    /// The AI confirmation shows a line about missing Read access.
+    pub ai_confirm_note: bool,
     pub availability: Availability,
     bindings_g_pending: bool,
 }

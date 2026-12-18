@@ -20,10 +20,13 @@ pub(in crate::view) struct AiState {
     features: HashMap<AiFeature, AiFeatureSettings>,
     /// Harnesses with Read access to this account; tasks need it to read the mail.
     readers: HashSet<String>,
-    generation: u64,
+    /// The newest read; an older one that answers late is dropped.
+    load_generation: u64,
     /// The harness override chosen on the confirmation: `None` follows the panel.
     choice: Option<String>,
-    saving: bool,
+    /// Writes still on their way. Store calls run in order, so a read that
+    /// starts after a write sees it, and a write's own answer updates its row.
+    saving: usize,
 }
 
 /// A harness a feature can be turned on with.
@@ -130,52 +133,113 @@ pub(super) fn statement(feature: AiFeature, option: &HarnessOption) -> String {
 }
 
 pub(super) const INTRO: &str = "Each feature stays off until you turn it on here.";
-pub(super) const SEARCH: &str = "Runs on this computer and never sends mail. Set it up in Search.";
+pub(super) const SEARCH: &str = "Uses the local model, so mail never leaves this computer.";
 pub(super) const NEVER_SENT: &str = "Never sent: attachment files, passwords or other credentials.";
 pub(super) const KEPT_LOCALLY: &str = "Fell keeps the results in this mailbox on this computer.";
-pub(super) const NO_HARNESS: &str = "No harness is installed. Set one up in Settings › Agents.";
+pub(super) const NO_HARNESS: &str = "No harness is installed to run this. Press a to open Agents.";
+pub(super) const HARNESS_NOTE: &str = "The panel harness, or one just for this feature.";
+
+/// How a feature row reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RowState {
+    Loading,
+    Off,
+    On,
+    /// On, but the harness can't run it yet, so nothing is sent.
+    Blocked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RowView {
+    pub state: RowState,
+    pub description: String,
+    /// The harness name, or Off.
+    pub value: String,
+    /// Remote, Local, or what blocks it.
+    pub detail: Option<&'static str>,
+}
 
 /// The row's description and value for the current settings.
-pub(super) fn row_text(
+pub(super) fn row_view(
     state: &AiState,
     harnesses: Option<&HarnessSettings>,
     feature: AiFeature,
-) -> (String, &'static str) {
+) -> RowView {
+    let view = |state, description: String, value: &str, detail| RowView {
+        state,
+        description,
+        value: value.to_owned(),
+        detail,
+    };
     if state.account.is_none() {
-        return (blurb(feature).into(), "…");
+        return view(RowState::Loading, blurb(feature).into(), "…", None);
     }
     let settings = state.features.get(&feature).cloned().unwrap_or_default();
     if !settings.enabled {
-        return (blurb(feature).into(), "Off");
+        return view(RowState::Off, blurb(feature).into(), "Off", None);
     }
     let Some(HarnessSettings {
         config: Ok(config),
         choices,
     }) = harnesses
     else {
-        return ("Checking the harness…".into(), "On");
+        return view(
+            RowState::Loading,
+            "Checking the harness…".into(),
+            "On",
+            None,
+        );
     };
     let Some(id) = settings.harness_override.as_deref().or(config.selected()) else {
-        return ("No harness selected, so nothing is sent.".into(), "On");
+        return view(
+            RowState::Blocked,
+            "No panel harness is chosen. a opens Agents.".into(),
+            "No harness",
+            None,
+        );
     };
-    let name = choices
-        .iter()
-        .find(|choice| choice.id == id)
-        .map_or(id, |choice| choice.label.as_str());
-    if config.locality(id).is_some() && !state.readers.contains(id) {
-        return (
-            format!("{name} needs Read access in Agents, so nothing is sent yet."),
-            "On",
+    let choice = choices.iter().find(|choice| choice.id == id);
+    let name = choice.map_or(id, |choice| choice.label.as_str());
+    let Some(locality) = config
+        .locality(id)
+        .filter(|_| choice.is_some_and(|c| c.installed))
+    else {
+        return view(
+            RowState::Blocked,
+            format!("{name} isn't installed. a opens Agents."),
+            name,
+            Some("not installed"),
+        );
+    };
+    if !state.readers.contains(id) {
+        return view(
+            RowState::Blocked,
+            format!("{name} can't read this mailbox yet. a opens Agents."),
+            name,
+            Some("needs Read"),
         );
     }
-    let description = match config.locality(id) {
-        Some(Locality::Remote) => {
-            format!("Sends conversation text to {name} · leaves this computer")
-        }
-        Some(Locality::Local) => format!("Sends conversation text to {name} · on this computer"),
-        None => format!("{name} isn't set up, so nothing is sent."),
+    let (description, detail) = match locality {
+        Locality::Remote => (
+            format!("Sends conversation text to {name}. It leaves this computer."),
+            "remote",
+        ),
+        Locality::Local => (
+            format!("Sends conversation text to {name} on this computer."),
+            "local",
+        ),
     };
-    (description, "On")
+    view(RowState::On, description, name, Some(detail))
+}
+
+/// The confirmation pill's second line.
+pub(super) fn option_detail(option: &HarnessOption) -> &'static str {
+    match (option.id.is_none(), option.locality) {
+        (true, Locality::Remote) => "panel · remote",
+        (true, Locality::Local) => "panel · local",
+        (false, Locality::Remote) => "remote",
+        (false, Locality::Local) => "local",
+    }
 }
 
 impl AiState {
@@ -184,7 +248,7 @@ impl AiState {
         let id = option.harness_id.as_str();
         (!self.readers.contains(id)).then(|| {
             format!(
-                "{} can't read this mailbox yet. Grant Read in Settings › Agents.",
+                "{} can't read this mailbox yet. Press a to grant Read in Agents.",
                 option.name
             )
         })
@@ -225,14 +289,14 @@ impl Inbox {
                         cx,
                     );
                 } else {
-                    self.open_ai_confirm(feature, current.harness_override, None);
+                    self.open_ai_confirm(feature, current.harness_override, None, cx);
                 }
             }
             Request::AiHarness { feature, backwards } => {
                 let Some(current) = self.ai_settings(feature) else {
                     return;
                 };
-                self.open_ai_confirm(feature, current.harness_override, Some(backwards));
+                self.open_ai_confirm(feature, current.harness_override, Some(backwards), cx);
             }
             Request::CycleAiHarness { backwards } => {
                 let options = options(self.settings_view.harnesses.as_ref());
@@ -259,13 +323,23 @@ impl Inbox {
             }
             _ => {}
         }
+        self.sync_ai_confirm_note();
         cx.notify();
+    }
+
+    /// The confirmation grows by a line when its harness can't read the mailbox.
+    pub(super) fn sync_ai_confirm_note(&mut self) {
+        let options = options(self.settings_view.harnesses.as_ref());
+        let ai = &self.settings_view.ai;
+        self.session.settings_nav.ai_confirm_note = ai
+            .chosen(&options)
+            .is_some_and(|option| ai.read_note(option).is_some());
     }
 
     /// The feature's settings, once read for the inbox's account.
     fn ai_settings(&self, feature: AiFeature) -> Option<AiFeatureSettings> {
         let state = &self.settings_view.ai;
-        (state.account.as_ref() == Some(&self.account_id) && !state.saving)
+        (state.account.as_ref() == Some(&self.account_id) && state.saving == 0)
             .then(|| state.features.get(&feature).cloned().unwrap_or_default())
     }
 
@@ -274,8 +348,14 @@ impl Inbox {
         feature: AiFeature,
         current: Option<String>,
         step_by: Option<bool>,
+        cx: &mut Context<Self>,
     ) {
         let options = options(self.settings_view.harnesses.as_ref());
+        if options.is_empty() {
+            // Nothing could run it, so there is nothing to confirm.
+            self.settings_notice(NO_HARNESS, false, cx);
+            return;
+        }
         let start = options
             .iter()
             .any(|option| option.id == current)
@@ -294,8 +374,8 @@ impl Inbox {
         if account.as_str().is_empty() {
             return;
         }
-        self.settings_view.ai.generation += 1;
-        let generation = self.settings_view.ai.generation;
+        self.settings_view.ai.load_generation += 1;
+        let generation = self.settings_view.ai.load_generation;
         let read = account.clone();
         let reply = self.store.call(move |store| {
             let features = AiFeature::ALL
@@ -313,7 +393,7 @@ impl Inbox {
         cx.spawn(async move |this, cx| {
             let reply = reply.await;
             let _ = this.update(cx, |inbox, cx| {
-                if inbox.settings_view.ai.generation != generation {
+                if inbox.settings_view.ai.load_generation != generation {
                     return;
                 }
                 match reply {
@@ -321,6 +401,7 @@ impl Inbox {
                         inbox.settings_view.ai.account = Some(account);
                         inbox.settings_view.ai.features = features;
                         inbox.settings_view.ai.readers = readers;
+                        inbox.sync_ai_confirm_note();
                     }
                     _ => inbox.settings_notice("Could not read AI settings", true, cx),
                 }
@@ -332,9 +413,7 @@ impl Inbox {
 
     fn save_ai(&mut self, feature: AiFeature, settings: AiFeatureSettings, cx: &mut Context<Self>) {
         let account = self.account_id.clone();
-        self.settings_view.ai.saving = true;
-        self.settings_view.ai.generation += 1;
-        let generation = self.settings_view.ai.generation;
+        self.settings_view.ai.saving += 1;
         let saved = settings.clone();
         let write = account.clone();
         let reply = self
@@ -344,9 +423,7 @@ impl Inbox {
             let reply = reply.await;
             let _ = this.update(cx, |inbox, cx| {
                 let state = &mut inbox.settings_view.ai;
-                if state.generation == generation {
-                    state.saving = false;
-                }
+                state.saving = state.saving.saturating_sub(1);
                 let confirming = inbox.session.settings_nav.page == Page::ConfirmAi { feature };
                 match reply {
                     Ok(Ok(())) => {
@@ -533,7 +610,7 @@ mod tests {
         assert_eq!(
             notes,
             [
-                Some("Goose can't read this mailbox yet. Grant Read in Settings › Agents.".into()),
+                Some("Goose can't read this mailbox yet. Press a to grant Read in Agents.".into()),
                 None
             ]
         );
@@ -545,6 +622,9 @@ mod tests {
         // Claude Code isn't installed, so cycling skips it and wraps to the panel's.
         key(&mut app, window, KeyId::Char('l'));
         key(&mut app, window, KeyId::Char('l'));
+        // Enter never confirms, so a stray press can't send mail anywhere.
+        key(&mut app, window, KeyId::Enter);
+        assert_eq!(saved(&mut app, window), AiFeatureSettings::default());
         key(&mut app, window, KeyId::Char('y'));
         wait_until(&mut app, window, |inbox| {
             inbox.session.settings_nav.page == Page::Section(Section::Ai)
@@ -556,26 +636,39 @@ mod tests {
                 harness_override: Some("codex".into()),
             }
         );
-        let row = window
+        let row = |app: &mut TestAppContext| {
+            window
+                .update(app, |inbox, _, _| {
+                    row_view(
+                        &inbox.settings_view.ai,
+                        inbox.settings_view.harnesses.as_ref(),
+                        AiFeature::Summary,
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            row(&mut app),
+            RowView {
+                state: RowState::On,
+                description: "Sends conversation text to Codex. It leaves this computer.".into(),
+                value: "Codex".into(),
+                detail: Some("remote"),
+            }
+        );
+        // A harness without Read access is on but sends nothing, and says so.
+        window
             .update(&mut app, |inbox, _, _| {
-                row_text(
-                    &inbox.settings_view.ai,
-                    inbox.settings_view.harnesses.as_ref(),
-                    AiFeature::Summary,
-                )
+                inbox.settings_view.ai.readers.clear()
             })
             .unwrap();
-        assert_eq!(
-            row,
-            (
-                "Sends conversation text to Codex · leaves this computer".into(),
-                "On"
-            )
-        );
+        let blocked = row(&mut app);
+        assert_eq!(blocked.state, RowState::Blocked);
+        assert_eq!(blocked.detail, Some("needs Read"));
 
         // Turning it off needs no confirmation and keeps the chosen harness.
         key(&mut app, window, KeyId::Enter);
-        wait_until(&mut app, window, |inbox| !inbox.settings_view.ai.saving);
+        wait_until(&mut app, window, |inbox| inbox.settings_view.ai.saving == 0);
         assert_eq!(page(&mut app, window), Page::Section(Section::Ai));
         assert_eq!(
             saved(&mut app, window),
@@ -587,7 +680,44 @@ mod tests {
     }
 
     #[test]
-    fn without_a_harness_the_confirmation_cannot_turn_a_feature_on() {
+    fn reopening_the_page_while_a_save_runs_leaves_the_rows_working() {
+        let (mut app, window) = ai_page();
+        key(&mut app, window, KeyId::Enter);
+        // Confirm and reopen the page before the write answers.
+        window
+            .update(&mut app, |inbox, _, cx| {
+                let before = inbox.before_step();
+                let step = inbox.session.on_key(KeyId::Char('y'), 10);
+                inbox.apply_step(step, before, cx);
+                let before = inbox.before_step();
+                let step = inbox
+                    .session
+                    .perform(Action::Setting(Row::Ai(AiFeature::Summary)), 10);
+                inbox.apply_step(step, before, cx);
+            })
+            .unwrap();
+        wait_until(&mut app, window, |inbox| {
+            inbox.settings_view.ai.saving == 0 && inbox.settings_view.ai.account.is_some()
+        });
+        assert!(saved(&mut app, window).enabled);
+        assert_eq!(
+            window
+                .update(&mut app, |inbox, _, _| row_view(
+                    &inbox.settings_view.ai,
+                    inbox.settings_view.harnesses.as_ref(),
+                    AiFeature::Summary
+                )
+                .state)
+                .unwrap(),
+            RowState::Blocked
+        );
+        key(&mut app, window, KeyId::Enter);
+        wait_until(&mut app, window, |inbox| inbox.settings_view.ai.saving == 0);
+        assert!(!saved(&mut app, window).enabled);
+    }
+
+    #[test]
+    fn without_a_harness_a_feature_cannot_be_turned_on() {
         let (mut app, window) = ai_page();
         window
             .update(&mut app, |inbox, _, _| {
@@ -597,16 +727,19 @@ mod tests {
                 });
             })
             .unwrap();
-        key(&mut app, window, KeyId::Enter);
+        for opening in [KeyId::Enter, KeyId::Char('l')] {
+            key(&mut app, window, opening);
+            assert_eq!(page(&mut app, window), Page::Section(Section::Ai));
+        }
         key(&mut app, window, KeyId::Char('y'));
-        assert_eq!(
-            page(&mut app, window),
-            Page::ConfirmAi {
-                feature: AiFeature::Summary
-            }
-        );
         assert_eq!(saved(&mut app, window), AiFeatureSettings::default());
-        key(&mut app, window, KeyId::Escape);
-        assert_eq!(page(&mut app, window), Page::Section(Section::Ai));
+        // a opens Agents to set one up.
+        key(&mut app, window, KeyId::Char('a'));
+        assert_eq!(
+            window
+                .update(&mut app, |inbox, _, _| inbox.session.overlay.clone())
+                .unwrap(),
+            crate::model::Overlay::Agents
+        );
     }
 }

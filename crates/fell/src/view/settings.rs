@@ -860,6 +860,7 @@ impl Inbox {
             self.session.clear_toast_if(generation);
         }
         self.settings_view.harnesses = Some(next);
+        self.sync_ai_confirm_note();
         cx.notify();
     }
 
@@ -1844,7 +1845,7 @@ const MAX_BINDING_ROWS: f32 = 9.;
 const IDENTITY_ROW_HEIGHT: f32 = 48.;
 const INDEX_FOOTER_HEIGHT: f32 = 21.;
 const SEARCH_SUMMARY_HEIGHT: f32 = 70.;
-const AI_CONFIRM_HEIGHT: f32 = 284.;
+const AI_CONFIRM_HEIGHT: f32 = 252.;
 const VALUE_TEXT_SIZE: f32 = 13.;
 const VALUE_ROW_PADDING: f32 = 10.;
 const NOTE_LINE_HEIGHT: f32 = 15.;
@@ -1912,8 +1913,11 @@ pub(super) fn card_height(nav: &nav::Nav, room: f32, narrow: bool, font_size: f3
         Page::ConfirmAccountRemoval { .. } => 98.,
         Page::ConfirmModel { install: true } if narrow => 445.,
         Page::ConfirmModel { .. } => 370.,
-        Page::ConfirmAi { .. } if narrow => AI_CONFIRM_HEIGHT + 40.,
-        Page::ConfirmAi { .. } => AI_CONFIRM_HEIGHT,
+        Page::ConfirmAi { .. } => {
+            AI_CONFIRM_HEIGHT
+                + if nav.ai_confirm_note { 24. } else { 0. }
+                + if narrow { 20. } else { 0. }
+        }
         Page::IdentityImport => 54. + (nav.identity_candidates + 1) as f32 * IDENTITY_ROW_HEIGHT,
         Page::Bindings => unreachable!(),
     };
@@ -2290,16 +2294,47 @@ pub(super) fn card(
                             cx,
                         ));
                 } else if let Row::Ai(feature) = setting {
-                    let (description, value) =
-                        ai::row_text(&view.ai, view.harnesses.as_ref(), feature);
+                    let row_view = ai::row_view(&view.ai, view.harnesses.as_ref(), feature);
+                    let opacity = if selected {
+                        motion::progress(view.chevrons.as_ref(), now)
+                    } else {
+                        0.
+                    };
+                    let blocked = row_view.state == ai::RowState::Blocked;
                     control = control
-                        .child(row_label(
-                            theme,
-                            ai::label(feature),
-                            Some(description),
-                            selected,
-                        ))
-                        .child(trailing(theme, value, selected));
+                        .py(px(VALUE_ROW_PADDING))
+                        .child(if blocked {
+                            // The reason nothing is sent reads as a warning.
+                            row_label(theme, ai::label(feature), None::<String>, selected).child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(15.))
+                                    .text_color(rgb(theme.star))
+                                    .child(row_view.description.clone()),
+                            )
+                        } else {
+                            row_label(
+                                theme,
+                                ai::label(feature),
+                                Some(row_view.description.clone()),
+                                selected,
+                            )
+                        })
+                        .child(
+                            value_picker(
+                                theme,
+                                (index, selected, live),
+                                px(142.),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_center()
+                                    .child(ai_value(theme, &row_view, selected)),
+                                opacity,
+                                cx,
+                            )
+                            .max_w(gpui::relative(0.47)),
+                        );
                 } else if setting == Row::AiSearch {
                     control = control
                         .child(row_label(
@@ -2752,24 +2787,19 @@ pub(super) fn card(
                     .child(
                         row(theme, 0, true, false, SECTION_ROW_HEIGHT, cx)
                             .py(px(VALUE_ROW_PADDING))
-                            .child(row_label(
-                                theme,
-                                "Harness",
-                                Some(if option.id.is_none() {
-                                    "Your panel harness."
-                                } else {
-                                    "Used for this feature only."
-                                }),
-                                true,
-                            ))
+                            .child(row_label(theme, "Harness", Some(ai::HARNESS_NOTE), true))
                             .child(value_picker(
                                 theme,
                                 (0, true, live),
                                 px(170.),
-                                div().flex_1().min_w_0().text_center().child(harness_value(
+                                div().flex_1().min_w_0().text_center().child(ai_value(
                                     theme,
-                                    &option.name,
-                                    None,
+                                    &ai::RowView {
+                                        state: ai::RowState::On,
+                                        description: String::new(),
+                                        value: option.name.clone(),
+                                        detail: Some(ai::option_detail(option)),
+                                    },
                                     true,
                                 )),
                                 1.,
@@ -2777,10 +2807,14 @@ pub(super) fn card(
                             )),
                     )
                     .child(line(ai::statement(feature, option), false).pt(px(space::MD)))
-                    .children(view.ai.read_note(option).map(|note| line(note, false)))
+                    .children(
+                        view.ai
+                            .read_note(option)
+                            .map(|note| line(note, false).text_color(rgb(theme.star))),
+                    )
                     .child(line(ai::NEVER_SENT.into(), true))
                     .child(line(ai::KEPT_LOCALLY.into(), true)),
-                None => body.child(line(ai::NO_HARNESS.into(), false)),
+                None => body.child(line(ai::NO_HARNESS.into(), false).text_color(rgb(theme.star))),
             };
             footer = Some(
                 div()
@@ -3213,6 +3247,52 @@ fn value_column_width(
 
 /// Room under a two-line harness value.
 const DETAIL_PAD_PX: f32 = space::XS;
+
+/// An AI feature's value: Off is quiet, On is the harness in the accent colour,
+/// and a harness that can't run yet is marked as such.
+fn ai_value(theme: &theme::Theme, view: &ai::RowView, selected: bool) -> gpui::Div {
+    use ai::RowState;
+    let dim = if selected {
+        theme.on_selection_dim
+    } else {
+        theme.dimmed
+    };
+    let (color, weight) = match view.state {
+        RowState::On if selected => (theme.on_selection_accent, FontWeight::SEMIBOLD),
+        RowState::On => (theme.accent, FontWeight::SEMIBOLD),
+        RowState::Blocked => (theme.star, FontWeight::MEDIUM),
+        RowState::Off | RowState::Loading => (dim, FontWeight::NORMAL),
+    };
+    div()
+        .h(px((VALUE_TEXT_SIZE * 1.35).ceil()
+            + NOTE_LINE_HEIGHT
+            + DETAIL_PAD_PX))
+        .when(view.detail.is_some(), |value| value.pb(px(DETAIL_PAD_PX)))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .child(
+            div()
+                .text_size(px(VALUE_TEXT_SIZE))
+                .font_weight(weight)
+                .text_color(rgb(color))
+                .truncate()
+                .child(view.value.clone()),
+        )
+        .children(view.detail.map(|detail| {
+            div()
+                .h(px(NOTE_LINE_HEIGHT))
+                .line_height(px(NOTE_LINE_HEIGHT))
+                .text_size(px(11.))
+                .text_color(rgb(if view.state == RowState::Blocked {
+                    theme.star
+                } else {
+                    dim
+                }))
+                .truncate()
+                .child(detail)
+        }))
+}
 
 fn harness_value(
     theme: &theme::Theme,

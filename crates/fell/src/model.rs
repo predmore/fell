@@ -2694,9 +2694,16 @@ impl Session {
                 ..Step::default()
             };
         }
+        let ai_row = matches!(self.settings_nav.row(), Some(Row::Ai(_)));
+        if key == KeyId::Char(settings::OPEN_AGENTS_KEY)
+            && (ai_row || matches!(self.settings_nav.page, Page::ConfirmAi { .. }))
+        {
+            return self.run(Action::Agents, page_rows);
+        }
         if let Page::ConfirmAi { .. } = self.settings_nav.page {
+            // Only y turns a feature on, so a stray Enter never sends mail anywhere.
             let request = match key {
-                KeyId::Char('y') | KeyId::Enter => Some(Request::ConfirmAi),
+                KeyId::Char('y') => Some(Request::ConfirmAi),
                 KeyId::Char('n') | KeyId::Escape => {
                     self.settings_nav.back();
                     None
