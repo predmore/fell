@@ -2327,7 +2327,7 @@ pub(super) fn card(
                             value_picker(
                                 theme,
                                 (index, selected, live),
-                                px(142.),
+                                px(176.),
                                 div()
                                     .flex_1()
                                     .min_w_0()
@@ -2800,7 +2800,7 @@ pub(super) fn card(
                             .child(value_picker(
                                 theme,
                                 (0, true, live),
-                                px(170.),
+                                px(176.),
                                 div().flex_1().min_w_0().text_center().child(ai_value(
                                     theme,
                                     &ai::RowView {
