@@ -100,7 +100,7 @@ pub(super) fn confirm_title(feature: AiFeature) -> &'static str {
 fn blurb(feature: AiFeature) -> &'static str {
     match feature {
         AiFeature::Summary => "Summarize the open conversation in the reader.",
-        AiFeature::Ask => "Ask the agent panel about the open conversation.",
+        AiFeature::Ask => "Ask the agent panel about this thread.",
         AiFeature::Triage => "Suggest a category, priority and next step.",
         AiFeature::PlainEnglishSearch => "Turn a plain question into a search.",
         AiFeature::DraftAssist => "Draft a reply or rewrite text in Compose.",
@@ -130,6 +130,9 @@ pub(super) fn destination(locality: Locality) -> &'static str {
     }
 }
 
+/// A blocked row's reason; the key that fixes it shows only on the selected row.
+pub(super) const BLOCKED_READ: &str = "Can't read this mailbox · Enter allows Read";
+pub(super) const BLOCKED_READ_SHORT: &str = "Can't read this mailbox";
 pub(super) const INTRO: &str = "Each feature stays off until you turn it on here.";
 pub(super) const INTRO_NO_HARNESS: &str = "No harness is installed yet. Press a for Agents.";
 pub(super) const SEARCH: &str = "Uses the local model, so mail never leaves this computer.";
@@ -227,32 +230,38 @@ pub(super) fn row_view(
         .locality(id)
         .filter(|_| choice.is_some_and(|c| c.installed))
     else {
-        return view(
-            RowState::Blocked,
-            format!("{name} isn't installed. Press a for Agents."),
-            name,
-            Some("not installed"),
-        );
+        return RowView {
+            state: RowState::Blocked,
+            description: format!("{name} isn't installed. Press a for Agents."),
+            value: "On".into(),
+            detail: Some(format!("{name} · not installed")),
+        };
     };
     if !state.readers.contains(id) {
-        return view(
-            RowState::Blocked,
-            "Can't read this mailbox · Enter allows Read".to_owned(),
-            name,
-            Some(match locality {
-                Locality::Remote => "remote · needs Read",
-                Locality::Local => "local · needs Read",
-            }),
-        );
+        return RowView {
+            state: RowState::Blocked,
+            description: BLOCKED_READ.to_owned(),
+            value: "On".into(),
+            detail: Some(format!("{name} · needs Read")),
+        };
     }
     // One line, so turning a feature on never moves the rows below.
     let description = match locality {
-        Locality::Remote => format!("Sends to {name} · leaves this computer"),
-        Locality::Local => format!("Sends to {name} · stays on this computer"),
+        Locality::Remote => "Sends conversation text off this computer".to_owned(),
+        Locality::Local => "Conversation text stays on this computer".to_owned(),
     };
     // A feature that follows the panel says so: changing the panel moves it too.
-    let detail = locality_detail(settings.harness_override.is_none(), locality);
-    view(RowState::On, description, name, Some(detail))
+    let panel = if settings.harness_override.is_none() {
+        " · panel"
+    } else {
+        ""
+    };
+    RowView {
+        state: RowState::On,
+        description,
+        value: "On".into(),
+        detail: Some(format!("{name}{panel} · {}", locality_word(locality))),
+    }
 }
 
 fn locality_word(locality: Locality) -> &'static str {
@@ -724,9 +733,9 @@ mod tests {
             row(&mut app),
             RowView {
                 state: RowState::On,
-                description: "Sends to Codex · leaves this computer".into(),
-                value: "Codex".into(),
-                detail: Some("remote".into()),
+                description: "Sends conversation text off this computer".into(),
+                value: "On".into(),
+                detail: Some("Codex · remote".into()),
             }
         );
         // A harness without Read access is on but sends nothing, and says so.
@@ -737,7 +746,7 @@ mod tests {
             .unwrap();
         let blocked = row(&mut app);
         assert_eq!(blocked.state, RowState::Blocked);
-        assert_eq!(blocked.detail.as_deref(), Some("remote · needs Read"));
+        assert_eq!(blocked.detail.as_deref(), Some("Codex · needs Read"));
         // Enter on a blocked row reopens its confirmation, which can allow Read.
         key(&mut app, window, KeyId::Enter);
         assert_eq!(

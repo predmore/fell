@@ -1845,7 +1845,7 @@ const MAX_BINDING_ROWS: f32 = 9.;
 const IDENTITY_ROW_HEIGHT: f32 = 48.;
 const INDEX_FOOTER_HEIGHT: f32 = 21.;
 const SEARCH_SUMMARY_HEIGHT: f32 = 70.;
-const AI_CONFIRM_HEIGHT: f32 = 250.;
+const AI_CONFIRM_HEIGHT: f32 = 260.;
 const VALUE_TEXT_SIZE: f32 = 13.;
 const VALUE_ROW_PADDING: f32 = 10.;
 const NOTE_LINE_HEIGHT: f32 = 15.;
@@ -2315,19 +2315,29 @@ pub(super) fn card(
                                     .truncate()
                                     .text_color(rgb(if blocked {
                                         theme.error
+                                    } else if row_view.state == ai::RowState::On
+                                        && row_view.description.contains("off this computer")
+                                    {
+                                        remote_tint(theme)
                                     } else if selected {
                                         theme.on_selection_dim
                                     } else {
                                         theme.dimmed
                                     }))
-                                    .child(row_view.description.clone()),
+                                    .child(
+                                        if row_view.description == ai::BLOCKED_READ && !selected {
+                                            ai::BLOCKED_READ_SHORT.to_owned()
+                                        } else {
+                                            row_view.description.clone()
+                                        },
+                                    ),
                             ),
                         )
                         .child(
                             value_picker(
                                 theme,
                                 (index, selected, live),
-                                px(176.),
+                                px(200.),
                                 div()
                                     .flex_1()
                                     .min_w_0()
@@ -2786,8 +2796,8 @@ pub(super) fn card(
                 div()
                     .px(px(10.))
                     .py(px(3.))
-                    .text_size(px(if dim { 12. } else { 13. }))
-                    .line_height(px(if dim { 17. } else { 19. }))
+                    .text_size(px(13.))
+                    .line_height(px(19.))
                     .when(dim, |line| line.text_color(rgb(theme.dimmed)))
                     .child(text)
             };
@@ -2800,7 +2810,7 @@ pub(super) fn card(
                             .child(value_picker(
                                 theme,
                                 (0, true, live),
-                                px(176.),
+                                px(200.),
                                 div().flex_1().min_w_0().text_center().child(ai_value(
                                     theme,
                                     &ai::RowView {
