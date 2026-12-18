@@ -25,5 +25,10 @@ Tokyo Night at 1440 × 900, 1920 × 1080 and 760 × 900, plus one Catppuccin Lat
 | Open the agent panel | [frames](before/1920-motion-panel-open-frames.png) | [frames](after/1920-motion-panel-open-frames.png) |
 | Close the agent panel | [frames](before/1920-motion-panel-close-frames.png) | [frames](after/1920-motion-panel-close-frames.png) |
 | Recording | [MP4](before/1920-motion.mp4) | [MP4](after/1920-motion.mp4) |
+| Open the agent panel, saved 30 % split | | [frames](after/1920-split-panel-open-frames.png) |
+| Close the agent panel, saved 30 % split | | [frames](after/1920-split-panel-close-frames.png) |
+| Recording, saved 30 % split | | [MP4](after/1920-split-motion.mp4) |
+
+The saved-split strips answer the review finding on #954: the list keeps its width, and the frame glides from its centred place to beside the panel and back instead of jumping by half the panel's width. [`record.sh`](record.sh) `after 0.3` reproduces them.
 
 The VM renders on the CPU; an occasional repeated frame is the VM, not the app. [SHA-256 manifest](SHA256SUMS).
