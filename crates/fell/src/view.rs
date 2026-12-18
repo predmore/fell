@@ -12771,6 +12771,11 @@ impl ReaderColumns {
 
 struct CollapsedRows {
     style: TextStyle,
+    /// Dates draw at the 90 % size an open message's header uses.
+    date_style: TextStyle,
+    /// The row's line height, which the smaller date shares so its
+    /// baseline stays with the sender's.
+    line_height: Pixels,
     gap: f32,
     sender_cap: f32,
     full_date: bool,
@@ -12783,11 +12788,13 @@ struct CollapsedRows {
 impl CollapsedRows {
     fn new(window: &Window, theme: &Theme, content_width: f32) -> Self {
         let style = conversation_line_style(window, theme, px(theme.ui_px));
+        let date_style = conversation_line_style(window, theme, px(theme.ui_px * 0.9));
         let measure = |text, weight| line_px_with_style(window, &style, text, weight).ceil();
         let snippet_preview = measure("mmm…", FontWeight::NORMAL);
         // Use a full date as the width reference for the pane, so a shorter
         // date or an empty preview cannot switch one row's layout.
-        let date_width = measure("May 28, 2000", FontWeight::NORMAL);
+        let date_width =
+            line_px_with_style(window, &date_style, "May 28, 2000", FontWeight::NORMAL).ceil();
         let sender_cap = COLLAPSED_SENDER_EM * theme.ui_px;
         let full_date =
             content_width >= sender_cap + snippet_preview + date_width + 2. * COLLAPSED_GAP_PX;
@@ -12804,7 +12811,9 @@ impl CollapsedRows {
             sender_ellipsis: measure("…", FontWeight::SEMIBOLD),
             snippet_ellipsis: measure("…", FontWeight::NORMAL),
             snippet_preview,
+            line_height: style.line_height_in_pixels(window.rem_size()),
             style,
+            date_style,
         }
     }
 }
@@ -14432,8 +14441,6 @@ fn collapsed_message(
         .then(|| present::missing_body_line(message.body_state, frame.syncing))
         .flatten();
     let snippet = missing.as_deref().unwrap_or(&message.snippet);
-    let measure =
-        |text: &str| line_px_with_style(window, &rows.style, text, FontWeight::NORMAL).ceil();
     let snippet_preview = if snippet.is_empty() {
         0.
     } else {
@@ -14446,11 +14453,13 @@ fn collapsed_message(
     } else {
         0.
     };
-    let mut date_w = measure(&date);
+    let measure_date =
+        |text: &str| line_px_with_style(window, &rows.date_style, text, FontWeight::NORMAL).ceil();
+    let mut date_w = measure_date(&date);
     let date_limit = (rows.room - rows.sender_ellipsis - attachment_room).max(0.);
     if !rows.full_date || date_w > date_limit {
         let compact = present::compact_reader_date(now, message.date_unix);
-        let width = measure(&compact);
+        let width = measure_date(&compact);
         if width < date_w {
             date = compact;
             date_w = width;
@@ -14568,8 +14577,21 @@ fn collapsed_message(
                         .flex_none()
                         .whitespace_nowrap()
                         .text_right()
+                        .text_size(px(theme.ui_px * 0.9))
+                        .line_height(rows.line_height)
                         .text_color(rgb(dimmed))
-                        .children(clip(&date, date_w, FontWeight::NORMAL).map(|line| line.text)),
+                        .children(
+                            clip_shaped(
+                                window,
+                                &rows.date_style,
+                                &date,
+                                date_w,
+                                FontWeight::NORMAL,
+                                None,
+                            )
+                            .filter(|line| line.width <= px(date_w))
+                            .map(|line| line.text),
+                        ),
                 ),
         ),
     )
