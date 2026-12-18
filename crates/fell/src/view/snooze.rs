@@ -282,7 +282,7 @@ pub(super) fn card(
                                             return;
                                         }
                                         cx.stop_propagation();
-                                        window.focus(&inbox.focus);
+                                        window.focus(&inbox.focus, cx);
                                         let before = inbox.before_step();
                                         inbox.session.snooze.query.clear();
                                         inbox.session.snooze.index = index;

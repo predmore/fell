@@ -426,20 +426,18 @@ fn card(
         .when(live, |card| {
             let row = layout.row;
             card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(cx.listener(
-                    move |inbox, event: &gpui::ScrollWheelEvent, _, cx| {
-                        if inbox.session.overlay == Overlay::Help {
-                            let rows = -f32::from(event.delta.pixel_delta(px(row)).y) / row;
-                            inbox.help_scroll.wheel(
-                                rows,
-                                &inbox.motion.motion,
-                                inbox.motion.clock.now(),
-                            );
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                    },
-                ))
+                .on_scroll(cx.listener(move |inbox, event: &gpui::ScrollEvent, _, cx| {
+                    if inbox.session.overlay == Overlay::Help {
+                        let rows = -f32::from(event.delta.pixel_delta(px(row)).y) / row;
+                        inbox.help_scroll.wheel(
+                            rows,
+                            &inbox.motion.motion,
+                            inbox.motion.clock.now(),
+                        );
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
         })
         .child(
             div()

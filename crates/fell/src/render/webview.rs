@@ -1893,6 +1893,15 @@ mod tests {
         );
     }
 
+    /// GPUI 0.3 no longer rounds layout to whole logical pixels, so the
+    /// native reader can land half a pixel from WebKit's snapshot.
+    fn assert_same_geometry(native: (f32, f32), web: (f32, f32), context: &str) {
+        assert!(
+            (native.0 - web.0).abs() <= 0.5 && (native.1 - web.1).abs() <= 0.5,
+            "{context}: native {native:?} vs web {web:?}"
+        );
+    }
+
     fn run_webkit_test(test: &str, check: fn()) {
         use fell_core::test_support::skip_unless_available;
 
@@ -3066,7 +3075,7 @@ mod tests {
                 432,
             );
             let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, 432.);
-            assert_eq!(native, web);
+            assert_same_geometry(native, web, "");
             shot.height
         };
         assert_eq!(snapshot(html), snapshot(&spaced));
@@ -3114,7 +3123,7 @@ mod tests {
             assert_eq!(item_x - intro_x, 24.);
             assert_eq!(route.rects.len(), wrapped_lines, "{width}px");
             let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, available);
-            assert_eq!(native, web, "{width}px");
+            assert_same_geometry(native, web, &format!("{width}px"));
         }
 
         let ordered = html.replace("<ul>", "<ol>").replace("</ul>", "</ol>");
@@ -3161,7 +3170,7 @@ mod tests {
                 assert!((42. ..=43.).contains(&(item_x - intro_x)));
                 assert_eq!(item_y - intro_y, intro_to_list);
                 let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, width as f32);
-                assert_eq!(native, web, "{width}px");
+                assert_same_geometry(native, web, &format!("{width}px"));
             }
         }
         let nested = concat!(
@@ -3217,10 +3226,10 @@ mod tests {
                 assert!((after_y - last_y - item_pitch).abs() <= 0.5);
             }
             let [native, web] = crate::view::gmail_reply_geometry(&body, &shot, 600.);
-            assert_eq!(native, web);
+            assert_same_geometry(native, web, "");
             assert_eq!(
                 body.web.estimated_height_with_style(600., Some(&style)),
-                Some(native.0)
+                Some(web.0)
             );
         }
         let big = fell_render::WebTextStyle { size: 22., ..style };

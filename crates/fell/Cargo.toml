@@ -24,6 +24,7 @@ fell-core = { workspace = true, features = ["ui-confirm"] }
 fell-render.workspace = true
 fell-version.workspace = true
 gpui.workspace = true
+gpui_platform_linux.workspace = true
 async-io = "2"
 base64 = "0.22"
 futures = "0.3"

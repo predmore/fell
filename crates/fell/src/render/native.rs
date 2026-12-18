@@ -1783,14 +1783,6 @@ struct TableElement {
     capture: Option<table_cache::RowCapture>,
 }
 
-impl IntoElement for TableElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for TableElement {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -3349,14 +3341,6 @@ struct MailPrepaint {
     band: Option<gpui::Hitbox>,
 }
 
-impl IntoElement for MailText {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for MailText {
     type RequestLayoutState = ();
     type PrepaintState = MailPrepaint;
@@ -4114,14 +4098,6 @@ pub(crate) fn code_font(
 /// sender's 24 to 32 px.
 const LARGE_CODE_GROW_PX: f32 = 4.;
 
-impl IntoElement for PreText {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for PreText {
     type RequestLayoutState = ();
     /// The leaf, and the I-beam's reach.
@@ -4290,7 +4266,7 @@ impl Element for PreText {
             let shaped =
                 select::pre_row(window, &text[range.clone()], &font, font_size, Some(color));
             let Some(highlight) = &highlight else {
-                let _ = shaped.paint(origin, line_height, window, cx);
+                let _ = shaped.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
                 continue;
             };
             highlight.paint_line(
@@ -4318,7 +4294,7 @@ impl Element for PreText {
                     (Some(selected), true) => selected,
                     _ => &shaped,
                 };
-                let _ = row.paint(origin, line_height, window, cx);
+                let _ = row.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
             });
             highlight.paint_head(
                 &text,
@@ -4658,7 +4634,10 @@ fn remote_image_el(
     if layout.in_table_cell {
         // Use the width allocated by the table. A very short figure keeps
         // its declared rectangle and omits a caption that would be cut off.
-        let tile = tile.w(px(drawn_width)).max_w_full();
+        // The width resolves before the aspect ratio gives the height:
+        // with a fixed width and a max width, taffy sizes the height from
+        // the unclamped width.
+        let tile = tile.w_full().max_w(px(drawn_width));
         let cell = if caption_height > 0. {
             div()
                 .relative()

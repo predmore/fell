@@ -2,7 +2,7 @@
 #[ignore = "requires real font shaping in an isolated nested Wayland session"]
 fn measure_fitted_line_cpu() {
     use gpui::{
-        App, AppContext, Application, Context, FontWeight, IntoElement, Render, TextStyle, Window,
+        App, AppContext, Context, FontWeight, IntoElement, Render, TextStyle, Window,
         WindowOptions, div,
     };
     use std::hint::black_box;
@@ -27,8 +27,8 @@ fn measure_fitted_line_cpu() {
         stamp.tv_sec as u64 * 1_000_000_000 + stamp.tv_nsec as u64
     }
 
-    Application::new().run(|cx: &mut App| {
-        cx.open_window(
+    crate::platform::application().run(|cx: &mut App| {
+        let opening = cx.open_window(
             WindowOptions {
                 show: false,
                 ..WindowOptions::default()
@@ -112,14 +112,14 @@ fn measure_fitted_line_cpu() {
                 }
                 cx.new(|_| Empty)
             },
-        )
-        .unwrap();
+        );
         // Wait until the Wayland event loop starts before stopping it.
         cx.spawn(async move |cx| {
+            opening.await.unwrap();
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(1))
                 .await;
-            cx.update(|cx| cx.quit()).unwrap();
+            cx.update(|cx| cx.quit());
         })
         .detach();
     });

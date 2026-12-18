@@ -248,8 +248,8 @@ impl NoteView {
 
     pub(super) fn scroll(&self, direction: i8) {
         let offset = self.scroll.offset();
-        let y = (offset.y - px(f32::from(direction) * 30.))
-            .clamp(-self.scroll.max_offset().height, px(0.));
+        let y =
+            (offset.y - px(f32::from(direction) * 30.)).clamp(-self.scroll.max_offset().y, px(0.));
         self.scroll.set_offset(point(offset.x, y));
     }
 }
@@ -637,23 +637,21 @@ pub(super) fn pinned_header(
         .h(paint.height)
         .overflow_hidden()
         .when(live.0, |band| {
-            band.on_scroll_wheel(cx.listener(
-                |inbox, event: &gpui::ScrollWheelEvent, window, cx| {
-                    if inbox.session.overlay != super::Overlay::None {
-                        return;
-                    }
-                    let scroll = &inbox.conv_scroll;
-                    let old = clamped_offset(scroll);
-                    let delta = event.delta.pixel_delta(window.line_height());
-                    let y = (old + delta.y).clamp(-scroll.max_offset().height, px(0.));
-                    if y != old {
-                        scroll.set_offset(point(scroll.offset().x, y));
-                        inbox.reader_took_over(false);
-                        inbox.motion.cancel_glides();
-                        cx.notify();
-                    }
-                },
-            ))
+            band.on_scroll(cx.listener(|inbox, event: &gpui::ScrollEvent, window, cx| {
+                if inbox.session.overlay != super::Overlay::None {
+                    return;
+                }
+                let scroll = &inbox.conv_scroll;
+                let old = clamped_offset(scroll);
+                let delta = event.delta.pixel_delta(window.line_height());
+                let y = (old + delta.y).clamp(-scroll.max_offset().y, px(0.));
+                if y != old {
+                    scroll.set_offset(point(scroll.offset().x, y));
+                    inbox.reader_took_over(false);
+                    inbox.motion.cancel_glides();
+                    cx.notify();
+                }
+            }))
         })
         .child(
             div()

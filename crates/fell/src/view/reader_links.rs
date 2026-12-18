@@ -374,16 +374,16 @@ impl Inbox {
         item: usize,
         backward: bool,
         window: &mut Window,
-        cx: &App,
+        cx: &mut App,
     ) -> bool {
         self.reader_links.clear_hover();
         let original = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let mut first = None;
         loop {
             if backward {
-                window.focus_prev();
+                window.focus_prev(cx);
             } else {
-                window.focus_next();
+                window.focus_next(cx);
             }
             let Some(handle) = window.focused(cx) else {
                 break;
@@ -406,7 +406,7 @@ impl Inbox {
             }
             first.get_or_insert(handle);
         }
-        window.focus(&original);
+        window.focus(&original, cx);
         false
     }
 
@@ -453,13 +453,13 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) -> bool {
         self.reader_links.clear_hover();
-        let advance = |window: &mut Window, backward| {
+        let advance = |window: &mut Window, cx: &mut Context<Self>, backward| {
             let mut first_agent = None;
             loop {
                 if backward {
-                    window.focus_prev();
+                    window.focus_prev(cx);
                 } else {
-                    window.focus_next();
+                    window.focus_next(cx);
                 }
                 let focus = window.focused(cx)?;
                 if self.agent_link_item(&focus).is_none() {
@@ -469,15 +469,15 @@ impl Inbox {
                         .map(|place| (focus, place));
                 }
                 if first_agent.as_ref() == Some(&focus) {
-                    window.focus(&self.focus);
+                    window.focus(&self.focus, cx);
                     return None;
                 }
                 first_agent.get_or_insert(focus);
             }
         };
-        let Some((mut focus, mut place)) = advance(window, backward) else {
+        let Some((mut focus, mut place)) = advance(window, cx, backward) else {
             if preferred.is_some() {
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
             }
             return false;
         };
@@ -493,17 +493,17 @@ impl Inbox {
                     (focus, place) = next;
                     break;
                 }
-                let Some(candidate) = advance(window, false).filter(|(next, _)| *next != first)
+                let Some(candidate) = advance(window, cx, false).filter(|(next, _)| *next != first)
                 else {
                     if preferred.is_some() {
-                        window.focus(&self.focus);
+                        window.focus(&self.focus, cx);
                         return false;
                     }
                     break;
                 };
                 next = candidate;
             }
-            window.focus(&focus);
+            window.focus(&focus, cx);
         }
         let (top, bottom) = place.line.get();
         if let Some(wide) = place.wide.borrow().as_ref() {
@@ -511,7 +511,7 @@ impl Inbox {
         }
         let view = self.conv_scroll.bounds();
         let offset = f32::from(self.conv_scroll.offset().y);
-        let max = f32::from(self.conv_scroll.max_offset().height);
+        let max = f32::from(self.conv_scroll.max_offset().y);
         let margin = 48.0_f32.min((f32::from(view.size.height) - (bottom - top)).max(0.0) / 2.0);
         let safe_top = f32::from(view.top()) + margin;
         let safe_bottom = f32::from(view.bottom()) - margin;
@@ -650,7 +650,7 @@ impl Inbox {
                     && !inbox.focus.contains(&handle, window)
                 {
                     inbox.reader_links.pending = None;
-                    window.focus(&inbox.focus);
+                    window.focus(&inbox.focus, cx);
                     inbox.focus_link(false, false, Some(&target), window, cx);
                 } else if let Some(backward) = inbox.pending_link_direction()
                     && inbox.focus_or_notice(backward, window, cx)
@@ -671,13 +671,13 @@ mod tests {
         let window_handle: gpui::AnyWindowHandle = inbox.into();
         let draw = |app: &mut gpui::TestAppContext| {
             window_handle
-                .update(app, |_, window, cx| window.draw(cx).clear())
+                .update(app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         };
         inbox
             .update(&mut app, |inbox, window, cx| {
-                cx.on_focus_lost(window, |inbox, window, _| {
-                    window.focus(&inbox.focus);
+                cx.on_focus_lost(window, |inbox, window, cx| {
+                    window.focus(&inbox.focus, cx);
                 })
                 .detach();
                 let message = inbox.session.messages.last_mut().unwrap();
@@ -694,7 +694,7 @@ mod tests {
                     .reader_bodies
                     .fallback_since
                     .insert(message.id.clone(), Instant::now());
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 let step = inbox.session.on_key(crate::keymap::KeyId::Tab, 10);
                 assert_eq!(step.action, Some(crate::keymap::Action::FocusLinks));
                 inbox.queue_link_focus(false);
@@ -795,7 +795,7 @@ mod tests {
         let window_handle: gpui::AnyWindowHandle = inbox.into();
         let draw = |app: &mut gpui::TestAppContext| {
             window_handle
-                .update(app, |_, window, cx| window.draw(cx).clear())
+                .update(app, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         };
         inbox
@@ -810,7 +810,7 @@ mod tests {
                 departing.body = crate::text_render::render_stored_body(Some(DEPARTING), "", "");
                 retained.body = crate::text_render::render_stored_body(Some(RETAINED), "", "");
                 inbox.session.set_messages(vec![departing, retained]);
-                window.focus(&inbox.focus);
+                window.focus(&inbox.focus, cx);
                 inbox.session.on_key(crate::keymap::KeyId::Tab, 10);
                 cx.notify();
             })

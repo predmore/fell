@@ -231,6 +231,15 @@ impl StoreClient {
         send(&self.interactive, job, None)
     }
 
+    /// Answers once both lanes have run every job queued before it.
+    #[cfg(test)]
+    pub(crate) fn drained(&self) -> [oneshot::Receiver<()>; 2] {
+        [
+            send(&self.interactive, |_| (), None),
+            send(self.background_lane(), |_| (), None),
+        ]
+    }
+
     /// Run `job` on the background lane: work nobody is waiting on, such as
     /// rereading a folder because sync wrote to it.
     pub fn call_background<R: Send + 'static>(

@@ -159,7 +159,7 @@ pub(super) fn clamped_offset(scroll: &ScrollHandle) -> Pixels {
 }
 
 fn clamp_offset(scroll: &ScrollHandle, offset: Pixels) -> Pixels {
-    offset.clamp(-scroll.max_offset().height, px(0.))
+    offset.clamp(-scroll.max_offset().y, px(0.))
 }
 
 /// A short, untouched conversation may reveal its newest message after a
@@ -221,7 +221,7 @@ impl Reveal {
             {
                 return Some(anchor);
             }
-        } else if present::conversation_fits(f32::from(scroll.max_offset().height)) {
+        } else if present::conversation_fits(f32::from(scroll.max_offset().y)) {
             return None;
         }
         ScrollAnchor::capture(scroll, first_message)
@@ -1620,14 +1620,6 @@ impl LandingHold {
     }
 }
 
-impl IntoElement for LandingHold {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl gpui::Element for LandingHold {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -1798,14 +1790,6 @@ pub(super) struct LayoutProbe {
     pub slot: LayoutSlot,
 }
 
-impl IntoElement for LayoutProbe {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl gpui::Element for LayoutProbe {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -1883,7 +1867,7 @@ mod tests {
         let mut app = gpui::TestAppContext::single();
         let window: gpui::AnyWindowHandle = app.add_window(|_, _| Cards(scroll.clone())).into();
         window
-            .update(&mut app, |_, window, cx| window.draw(cx).clear())
+            .update(&mut app, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         let destination = scroll.bounds().top() - scroll.bounds_for_item(2).unwrap().top() - px(4.);
         assert_eq!(ScrollAnchor::capture(&scroll, 1).unwrap().index, 0);

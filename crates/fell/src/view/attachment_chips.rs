@@ -217,7 +217,7 @@ pub(super) fn row(
                                             {
                                                 return;
                                             }
-                                            window.focus(&inbox.focus);
+                                            window.focus(&inbox.focus, cx);
                                             inbox.cancel_pending_keys(cx);
                                             inbox.session.clear_toast();
                                             inbox.session.focus_attachment(index, part.clone());

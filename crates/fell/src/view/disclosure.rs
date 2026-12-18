@@ -12,7 +12,7 @@ use gpui::{
 use crate::motion;
 
 pub(super) fn follow_scroll_end(scroll: &ScrollHandle) {
-    let end = scroll.max_offset().height;
+    let end = scroll.max_offset().y;
     if end > px(0.) && crate::scroll_anchor::clamped_offset(scroll) <= -end + px(0.5) {
         scroll.scroll_to_bottom();
     }
@@ -26,14 +26,6 @@ pub(super) struct GrowingMessage {
     pub from: f32,
     pub progress: f32,
     pub gap: Pixels,
-}
-
-impl IntoElement for GrowingMessage {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for GrowingMessage {
@@ -314,14 +306,6 @@ struct Layered {
     edge_fade: Option<[TableEdgeFade; 2]>,
     offsets: Option<Rc<Cell<[Pixels; 2]>>>,
     handoff: Option<crate::render::ImageHandoff>,
-}
-
-impl IntoElement for Layered {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for Layered {

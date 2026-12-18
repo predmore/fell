@@ -380,15 +380,19 @@ struct CaretSeek {
     align_bottom: bool,
 }
 
+impl BodyList {
+    /// Replace every row. Unmeasured rows reserve an estimated height, so
+    /// wheel scrolling after a distant caret jump does not skip them.
+    fn reset_rows(&self, count: usize) {
+        self.list
+            .reset_with_uniform_height(count, ESTIMATED_ROW_HEIGHT);
+    }
+}
+
 impl Default for BodyList {
     fn default() -> Self {
         Self {
-            list: gpui::ListState::new_with_estimated_item_height(
-                0,
-                gpui::ListAlignment::Top,
-                OVERSCAN,
-                ESTIMATED_ROW_HEIGHT,
-            ),
+            list: gpui::ListState::new(0, gpui::ListAlignment::Top, OVERSCAN),
             state: RefCell::new(State {
                 draft: "".into(),
                 raw: false,
@@ -435,7 +439,7 @@ impl BodyList {
                 glide: None,
                 clock: motion::Clock::default(),
             };
-            self.list.reset(0);
+            self.reset_rows(0);
             self.seek.set(None);
         }
 
@@ -566,6 +570,14 @@ impl BodyList {
             || draft_changed
             || state.viewport != viewport;
         state.revision = snapshot.revision;
+        // GPUI drops every row's height estimate when the list's width
+        // changes, including its first layout. Restore it on the next frame,
+        // which the viewport probe requests.
+        if state.viewport.width != viewport.width {
+            self.list
+                .clone()
+                .with_uniform_item_height(ESTIMATED_ROW_HEIGHT);
+        }
         state.viewport = viewport;
         if follow {
             state.glide = None;
@@ -611,7 +623,7 @@ impl BodyList {
         .filter(|_| state.raw == compose.raw);
         state.caret = caret_position;
         if state.raw != compose.raw {
-            self.list.reset(rows.len());
+            self.reset_rows(rows.len());
         } else if state.rows.as_ref() != rows {
             let prefix = state
                 .rows
@@ -626,10 +638,17 @@ impl BodyList {
                 .take_while(|(a, b)| a == b)
                 .count();
             let top = self.list.logical_scroll_top();
-            self.list.splice(
-                prefix..state.rows.len() - suffix,
-                rows.len() - prefix - suffix,
-            );
+            let inserted = rows.len() - prefix - suffix;
+            self.list
+                .splice(prefix..state.rows.len() - suffix, inserted);
+            if inserted > 0 {
+                // Rows the list has not measured count as zero height, so
+                // wheel scrolling would skip new rows away from the caret,
+                // such as an agent's edit. Give them GPUI's estimate.
+                self.list
+                    .clone()
+                    .with_uniform_item_height(ESTIMATED_ROW_HEIGHT);
+            }
             if let Some(item_ix) = top_row.and_then(|row| row_slot(&rows, row, signature)) {
                 self.list.scroll_to(gpui::ListOffset { item_ix, ..top });
             }
@@ -735,7 +754,15 @@ impl BodyList {
                 signature_swap: compose.identity_display.footer(),
                 line_styles: Some(&compose.body_list.styles),
                 interactive: true,
-                follow_caret: follow || retry.is_some(),
+                follow_caret: (follow || retry.is_some()).then(|| {
+                    if align_bottom {
+                        // The list's py_2 padding is not part of its content.
+                        let padding = gpui::rems(0.5).to_pixels(window.rem_size()) * 2.;
+                        super::CaretFollow::Bottom(viewport.height - padding)
+                    } else {
+                        super::CaretFollow::Reveal
+                    }
+                }),
                 selection,
             };
             let row = match rows[index] {
@@ -928,12 +955,7 @@ impl BodyList {
                 .absolute()
                 .inset_0(),
             )
-            .child(
-                list.with_bottom_aligned_autoscroll(align_bottom)
-                    .flex_1()
-                    .min_h_0()
-                    .py_2(),
-            )
+            .child(list.flex_1().min_h_0().py_2())
             .children(missing.map(|index| {
                 gpui::canvas(
                     move |bounds, window, _| {
@@ -1377,7 +1399,7 @@ mod tests {
     #[test]
     fn scrolling_across_unmeasured_rows_keeps_the_source_anchor() {
         let body = BodyList::default();
-        body.list.reset(5_000);
+        body.reset_rows(5_000);
         body.list.scroll_to(gpui::ListOffset {
             item_ix: 4_900,
             offset_in_item: px(0.),
@@ -1386,6 +1408,25 @@ mod tests {
         body.list.scroll_by(-ESTIMATED_ROW_HEIGHT * 16.);
 
         assert_eq!(body.list.logical_scroll_top().item_ix, 4_884);
+    }
+
+    #[test]
+    fn rows_spliced_in_later_get_the_estimate() {
+        let body = BodyList::default();
+        body.reset_rows(100);
+        // An edit away from the caret inserts rows GPUI has not measured.
+        body.list.splice(40..40, 4);
+        body.list
+            .clone()
+            .with_uniform_item_height(ESTIMATED_ROW_HEIGHT);
+        body.list.scroll_to(gpui::ListOffset {
+            item_ix: 60,
+            offset_in_item: px(0.),
+        });
+
+        body.list.scroll_by(-ESTIMATED_ROW_HEIGHT * 18.);
+
+        assert_eq!(body.list.logical_scroll_top().item_ix, 42);
     }
 
     #[test]

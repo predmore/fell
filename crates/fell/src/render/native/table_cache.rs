@@ -283,14 +283,6 @@ struct ColdLayout {
     state: CacheState,
 }
 
-impl IntoElement for LargeTable {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for LargeTable {
     type RequestLayoutState = LargeTableFrame;
     type PrepaintState = ();
@@ -468,14 +460,6 @@ struct VisibleRows {
     cached: Rc<CachedLayout>,
 }
 
-impl IntoElement for VisibleRows {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for VisibleRows {
     type RequestLayoutState = ();
     type PrepaintState = Vec<(usize, AnyElement)>;
@@ -533,6 +517,22 @@ impl Element for VisibleRows {
         };
         let mut visible = Vec::with_capacity(end - first);
         let mut skipped = 0;
+        // Tab still stops at the links of unbuilt rows, in document order.
+        // A run of unbuilt rows shares one element of stops.
+        let mut stops: Vec<&links::CachedLink> = Vec::new();
+        let flush_stops = |stops: &mut Vec<&links::CachedLink>,
+                           visible: &mut Vec<_>,
+                           window: &mut Window,
+                           cx: &mut App| {
+            if stops.is_empty() {
+                return;
+            }
+            let mut element = links::tab_stops(stops.iter().copied());
+            let none = gpui::AvailableSpace::Definite(px(0.));
+            element.prepaint_as_root(bounds.origin, size(none, none), window, cx);
+            visible.push((usize::MAX, element));
+            stops.clear();
+        };
         for (index, row) in rows.iter().enumerate() {
             let origin = bounds.origin + row.bounds.origin;
             let locate_links = || {
@@ -544,8 +544,12 @@ impl Element for VisibleRows {
                 || interactive && row.links.iter().any(|link| link.focused(window)))
             {
                 locate_links();
+                if interactive {
+                    stops.extend(row.links.iter());
+                }
                 continue;
             }
+            flush_stops(&mut stops, &mut visible, window, cx);
             replay(&rows[skipped..index]);
             skipped = index + 1;
             let mut row_element = {
@@ -586,6 +590,7 @@ impl Element for VisibleRows {
             }
             visible.push((index, row_element));
         }
+        flush_stops(&mut stops, &mut visible, window, cx);
         replay(&rows[skipped..]);
         visible
     }
@@ -600,23 +605,10 @@ impl Element for VisibleRows {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if !self.table.layout.links {
-            for (_, row) in rows {
-                row.paint(window, cx);
-            }
-            return;
-        }
-        // Div registers focus handles during paint. Interleave the stops for
-        // unbuilt rows with the painted rows to preserve document order.
-        let mut rendered = rows.iter_mut().peekable();
-        for (index, cached) in self.cached.rows.iter().enumerate() {
-            if let Some((_, row)) = rendered.next_if(|(shown, _)| *shown == index) {
-                row.paint(window, cx);
-            } else {
-                for link in cached.links.iter() {
-                    link.register(window);
-                }
-            }
+        // Div registers focus handles during paint, so rows and the tab
+        // stops of unbuilt rows paint in document order.
+        for (_, row) in rows {
+            row.paint(window, cx);
         }
     }
 }

@@ -209,13 +209,13 @@ impl Inbox {
         if let Some(mut step) = self.session.open_thread_from_agent(thread.as_str()) {
             step.reload_messages = self.open_thread.as_deref() != Some(thread.as_str());
             self.agent.citation_landing = message.map(|id| (thread, id));
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             self.apply_step(step, before, cx);
             self.reveal_or_refresh_agent_citation(cx);
         } else if let Some((folder, key)) = location {
             self.agent.citation_landing = None;
             let switch = self.session.enter_citation_folder(&folder);
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             self.apply_step(crate::model::Step::default(), before, cx);
             self.request_threads(
                 ReadIntent {

@@ -767,7 +767,7 @@ pub(super) fn value_view(
                     Bounds::new(origin, size(marker.width, pitch)),
                     rgb(colors.panel),
                 ));
-                let _ = marker.paint(origin, pitch, window, cx);
+                let _ = marker.paint(origin, pitch, gpui::TextAlign::Left, None, window, cx);
             }
             if let Some(caret) = caret {
                 window.paint_quad(fill(

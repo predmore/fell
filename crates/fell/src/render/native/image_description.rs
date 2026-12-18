@@ -110,9 +110,9 @@ pub(super) fn with_description(
                             move |state: &mut DescriptionFocus, window, cx| {
                                 if state.handle.is_focused(window) {
                                     if let Some(focus) = reader_focus(window, cx) {
-                                        window.focus(&focus);
+                                        window.focus(&focus, cx);
                                     } else {
-                                        window.blur();
+                                        window.blur(cx);
                                     }
                                 }
                             },
@@ -203,11 +203,11 @@ pub(super) fn with_description(
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, window, cx| {
                             reader_links::clicked(window, cx, &handle);
-                            window.focus(&handle);
+                            window.focus(&handle, cx);
                             cx.stop_propagation();
                         })
                         .on_key_down(move |event, window, cx| {
-                            let max = scroll.max_offset().height;
+                            let max = scroll.max_offset().y;
                             if max <= px(0.)
                                 || event.keystroke.modifiers != gpui::Modifiers::default()
                             {
@@ -300,15 +300,15 @@ mod tests {
             .unwrap();
         let mut window = gpui::VisualTestContext::from_window(preview.into(), &app);
         window.update(|window, cx| {
-            window.draw(cx).clear();
-            window.focus_next();
+            window.draw(cx).clear(cx);
+            window.focus_next(cx);
             let description = window.focused(cx).unwrap();
             assert!(description != after);
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             // The second tile starts at 40px. Its caption ends at 70px,
             // with a 4px gutter and GPUI's 1px tooltip offset.
             assert_eq!(DESCRIPTION_BOUNDS.take().unwrap().top(), px(75.));
-            window.focus_next();
+            window.focus_next(cx);
             assert!(after.is_focused(window));
         });
         preview
@@ -402,10 +402,10 @@ mod tests {
             let mut window = gpui::VisualTestContext::from_window(preview.into(), &app);
             window.simulate_resize(gpui::size(px(320.), px(240.)));
             window.update(|window, cx| {
-                window.focus(&root);
-                window.draw(cx).clear();
-                window.focus_next();
-                window.draw(cx).clear();
+                window.focus(&root, cx);
+                window.draw(cx).clear(cx);
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
             });
             let description = window.update(|window, cx| window.focused(cx).unwrap());
             assert!(description != root, "{change}");
@@ -426,7 +426,7 @@ mod tests {
             }
             window.update(|window, cx| {
                 window.refresh();
-                window.draw(cx).clear();
+                window.draw(cx).clear(cx);
             });
             assert!(
                 window.update(|window, _| root.is_focused(window)),

@@ -667,13 +667,13 @@ pub(crate) fn host_agent_drafts(cx: &mut App, hub: Arc<DraftHub>) {
             if reveals > seen {
                 seen = reveals;
                 if let Some(id) = host.focused_id() {
-                    reveal(cx, &host, &id, &windows);
+                    reveal(cx, &host, &id, &windows).await;
                 }
             }
             let context = host.shown_context();
             if context != shown_context {
                 shown_context = context;
-                let _ = cx.update(crate::view::agent_draft_context_changed);
+                cx.update(crate::view::agent_draft_context_changed);
             }
             if futures::StreamExt::next(&mut events).await.is_none() {
                 break;
@@ -686,7 +686,7 @@ pub(crate) fn host_agent_drafts(cx: &mut App, hub: Arc<DraftHub>) {
 
 /// Bring the compose window to the front on draft `id`, opening one if
 /// there is none. An open window follows the hub's focus by itself.
-fn reveal(
+async fn reveal(
     cx: &mut AsyncApp,
     hub: &Arc<DraftHub>,
     id: &str,
@@ -699,11 +699,11 @@ fn reveal(
             .is_ok()
     });
     if !raised {
-        let opened = open_compose_window(cx, hub.clone(), id);
+        let opened = open_compose_window(cx, hub.clone(), id).await;
         if opened.is_none() {
             // No window shows it, so it is not open for editing.
             hub.with_session(id, |session| session.close_editor());
-            let _ = cx.update(|cx| crate::view::compose_draft_window_failed(id, cx));
+            cx.update(|cx| crate::view::compose_draft_window_failed(id, cx));
         }
         *window.borrow_mut() = opened;
     }
@@ -717,7 +717,7 @@ fn follow_theme(cx: &mut App, window: Rc<RefCell<Option<WindowHandle<ComposeView
     let settings_path = crate::settings::path();
     let defaults = crate::settings::Values::default();
     let mut previous = crate::settings::Snapshot::read(settings_path.as_deref(), defaults);
-    gpui::set_kinetic_scrolling(previous.values.touchpad_momentum);
+    gpui_platform_linux::set_kinetic_scrolling(previous.values.touchpad_momentum);
     cx.spawn(async move |cx| {
         loop {
             if watching {
@@ -742,7 +742,7 @@ fn follow_theme(cx: &mut App, window: Rc<RefCell<Option<WindowHandle<ComposeView
                 .await;
             previous = snapshot;
             // Here rather than in the reload, so it lands in order on this thread.
-            gpui::set_kinetic_scrolling(previous.values.touchpad_momentum);
+            gpui_platform_linux::set_kinetic_scrolling(previous.values.touchpad_momentum);
             let Some(handle) = *window.borrow() else {
                 continue;
             };
@@ -763,7 +763,7 @@ fn follow_theme(cx: &mut App, window: Rc<RefCell<Option<WindowHandle<ComposeView
 
 /// A compose window on draft `id`, focused. `None` when the draft is not in
 /// the hub or the window could not open.
-fn open_compose_window(
+async fn open_compose_window(
     cx: &mut AsyncApp,
     hub: Arc<DraftHub>,
     id: &str,
@@ -773,10 +773,10 @@ fn open_compose_window(
         session.folder().to_path_buf()
     })?;
     let id = id.to_string();
-    cx.update(|cx| {
+    let opening = cx.update(|cx| {
         let (width, height) = compose_window_size();
         let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
-        let handle = cx.open_window(
+        cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -802,12 +802,11 @@ fn open_compose_window(
                     compose
                 })
             },
-        );
-        cx.activate(true);
-        handle.ok()
-    })
-    .ok()
-    .flatten()
+        )
+    });
+    let handle = opening.await.ok();
+    cx.update(|cx| cx.activate(true));
+    handle
 }
 
 /// The compose window's first size. `FELL_COMPOSE_WINDOW=WxH` overrides it,

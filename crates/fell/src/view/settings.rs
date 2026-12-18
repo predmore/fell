@@ -111,6 +111,8 @@ pub(super) struct View {
     identity_candidates: Option<Result<Vec<IdentityCandidate>, String>>,
     importing_identities: bool,
     setup: Option<gpui::AnyWindowHandle>,
+    /// A setup window is opening; GPUI 0.3 opens windows asynchronously.
+    setup_opening: bool,
     model_root: Option<PathBuf>,
     model: ModelStatus,
     model_generation: u64,
@@ -296,6 +298,7 @@ impl View {
             identity_candidates: None,
             importing_identities: false,
             setup: None,
+            setup_opening: false,
             model_root,
             model,
             model_generation: 0,
@@ -590,7 +593,7 @@ impl View {
 
     fn glide_scroll(&mut self, target: f32, motion: Motion, now: Instant) {
         let measured = f32::from(self.scroll.offset().y);
-        let max = f32::from(self.scroll.max_offset().height);
+        let max = f32::from(self.scroll.max_offset().y);
         let target = target.clamp(-max, 0.);
         self.scroll_glide = Glide::start(&motion, measured, target, max, motion::SLIDE, now);
         if self.scroll_glide.is_none() {
@@ -863,7 +866,7 @@ impl Inbox {
         next_motion: Motion,
         cx: &mut Context<Self>,
     ) {
-        gpui::set_kinetic_scrolling(snapshot.values.touchpad_momentum);
+        gpui_platform_linux::set_kinetic_scrolling(snapshot.values.touchpad_momentum);
         let availability_changed = self.refresh_settings_availability();
         let prior = &self.settings_view.snapshot;
         if *prior == snapshot && self.theme == theme && self.motion.motion == next_motion {
@@ -1251,7 +1254,7 @@ impl Inbox {
             }
             Request::ScrollToEdge { bottom } => {
                 let target = if bottom {
-                    -f32::from(self.settings_view.scroll.max_offset().height)
+                    -f32::from(self.settings_view.scroll.max_offset().y)
                 } else {
                     0.
                 };
@@ -1295,6 +1298,9 @@ impl Inbox {
         {
             return;
         }
+        if self.settings_view.setup_opening {
+            return;
+        }
         let (width, height) = super::window_size();
         let options = WindowOptions {
             window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::centered(
@@ -1319,12 +1325,21 @@ impl Inbox {
         let Some(previous) = cx.try_global::<super::InboxWindow>().copied() else {
             return;
         };
-        match cx.open_window(options, |window, cx| {
+        let opening = cx.open_window(options, move |window, cx| {
             cx.new(|cx| crate::onboarding::Onboarding::from_inbox(previous.0, target, window, cx))
-        }) {
-            Ok(handle) => self.settings_view.setup = Some(handle.into()),
-            Err(_) => self.settings_notice("Could not open account setup", true, cx),
-        }
+        });
+        self.settings_view.setup_opening = true;
+        cx.spawn(async move |this, cx| {
+            let opened = opening.await;
+            let _ = this.update(cx, |inbox, cx| {
+                inbox.settings_view.setup_opening = false;
+                match opened {
+                    Ok(handle) => inbox.settings_view.setup = Some(handle.into()),
+                    Err(_) => inbox.settings_notice("Could not open account setup", true, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_reconnect(&mut self, id: String, cx: &mut Context<Self>) {

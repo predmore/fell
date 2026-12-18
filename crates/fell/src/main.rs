@@ -13,9 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Instant;
 
-use gpui::{
-    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
-};
+use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
 const USAGE: &str = "\
 Usage:
@@ -303,7 +301,7 @@ fn compose_preview(preview: ComposePreview) {
     let draft_id_for_window = draft_id.clone();
     let folder_for_window = folder.clone();
     fell::apply_touchpad_momentum();
-    Application::new().run(move |cx: &mut App| {
+    fell::application().run(move |cx: &mut App| {
         // Saves run on writer threads. Quitting waits for the queued ones.
         let quitting = hub.clone();
         cx.on_app_quit(move |_| {
@@ -316,7 +314,7 @@ fn compose_preview(preview: ComposePreview) {
         let draft_id = draft_id_for_window.clone();
         let folder = folder_for_window.clone();
         let theme = theme;
-        cx.open_window(
+        let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -340,9 +338,12 @@ fn compose_preview(preview: ComposePreview) {
                     compose
                 })
             },
-        )
-        .expect("open Fell window");
-        cx.activate(true);
+        );
+        cx.spawn(async move |cx| {
+            opening.await.expect("open Fell window");
+            cx.update(|cx| cx.activate(true));
+        })
+        .detach();
     });
 }
 
@@ -353,9 +354,9 @@ fn preview(fixture: String, light: bool) {
         render::ThemeKind::Dark
     };
     let opened = render::open_fixture(&fixture, theme);
-    Application::new().run(move |cx: &mut App| {
+    fell::application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(960.), px(720.)), cx);
-        cx.open_window(
+        let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -368,9 +369,12 @@ fn preview(fixture: String, light: bool) {
                 ..Default::default()
             },
             move |_window, cx| cx.new(|cx| Reader::new(opened, cx)),
-        )
-        .expect("open Fell window");
-        cx.activate(true);
+        );
+        cx.spawn(async move |cx| {
+            opening.await.expect("open Fell window");
+            cx.update(|cx| cx.activate(true));
+        })
+        .detach();
     });
 }
 

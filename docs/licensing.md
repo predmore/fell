@@ -6,13 +6,11 @@ CI runs `cargo deny check`. The allow list is permissive licenses only (MIT, Apa
 
 `Apache-2.0 WITH LLVM-exception` is the usual SPDX form for compiler-rt / wasi-related crates. It is permissive and not copyleft. `Unicode-DFS-2016` is the older Unicode data license (the request's "Unicode"); `unicode-ident` uses `Unicode-3.0`.
 
-Two extra permissive licenses appear only as gpui 0.2.2 transitives, so they are crate exceptions rather than a blanket allow:
+One extra permissive license is a crate exception rather than a blanket allow:
 
-- `CC0-1.0` on `hexf-parse` (via naga / blade-graphics)
 - `CC0-1.0` on `notify` (inotify watcher for the compose draft folder; the spec names this crate)
-- `NCSA` on `libfuzzer-sys` (via rav1e / image)
 
-Both are OSI/FSF-free, not copyleft. Drop the exceptions if a newer `gpui` removes those crates.
+It is OSI/FSF-free, not copyleft. The CC0 and NCSA exceptions that gpui 0.2.2 needed (`hexf-parse`, `tiny-keccak`, `libfuzzer-sys`) went away with gpui 0.3.
 
 The local search date parser uses Jiff under MIT for calendar arithmetic and the system time zone.
 
@@ -53,11 +51,9 @@ Fine to depend on or study, as verified 2026-11-15:
 
 ## GPUI / Zed
 
-Use the Apache-2.0 `gpui` crate and its published dependencies only. Do not take Zed editor crates that are GPL or AGPL (the editor application, some feature crates, etc.). If `cargo deny` flags a GPUI transitive crate, drop or replace it rather than allowing copyleft.
+Use the Apache-2.0 `gpui` crates from [zed-industries/gpui](https://github.com/zed-industries/gpui) and their published dependencies only. Do not take Zed editor crates that are GPL or AGPL (the editor application, some feature crates, etc.). If `cargo deny` flags a GPUI transitive crate, drop or replace it rather than allowing copyleft.
 
-`gpui` 0.2.2 depends on `zed-async-tar`, which pins `xattr` 0.2. That crate does not compile on Linux with current `libc` (`ENOATTR` is not a Linux constant). Fell vendors `vendor/xattr` (still MIT/Apache-2.0, version 0.2.3) and maps `ENOATTR` to `ENODATA` on Linux. Prefer dropping the patch if a newer `gpui` crates.io release fixes the graph.
-
-Fell also vendors `vendor/gpui` (gpui 0.2.2, Apache-2.0, source only) with one change: Wayland clipboard and primary selections carry the latest key or pointer-button serial, so a Copy made with the mouse reaches other apps (#483). `vendor/gpui/FELL-PATCH.md` describes it. Drop it once a gpui release fixes this.
+Fell uses `gpui` 0.3.0 from crates.io unchanged. It vendors one crate from the same release, `vendor/gpui_platform_linux` (Apache-2.0, source and license file only), with Fell's Wayland changes: touchpad momentum, reading `text/html` for rich paste, and clipboard checkpoints. `vendor/gpui_platform_linux/FELL-PATCH.md` describes them and what upstream change would let Fell drop each. Path dependencies stay inside the crates.io graph, so `cargo deny`'s source rules are unchanged.
 
 ## MCP and sending
 

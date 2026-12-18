@@ -952,9 +952,7 @@ fn row(
         .line_clamp(1)
         .text_ellipsis()
         .child(compact_relative_date(now, entry.action.created_unix));
-    date.text_style()
-        .get_or_insert_with(Default::default)
-        .font_features = Some(super::tabular_figures());
+    date.text_style().font_features = Some(super::tabular_figures());
     let status_alpha = frame
         .and_then(|(motion, time)| {
             let (id, fade) = motion.undone?;
