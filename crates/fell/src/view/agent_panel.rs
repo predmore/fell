@@ -421,11 +421,23 @@ impl Inbox {
     }
 
     fn agent_input(&self, width: f32, list_width: f32) -> Input {
+        let ui_px = self.theme.ui_px;
+        // The automatic split gives way to keep the reader's frame; a saved
+        // split keeps its list and lets the reader narrow to its measure.
+        let (list_floor, measure) = if self.split.is_none() {
+            (
+                list_width.min(super::AUTOMATIC_LIST_MIN_PX),
+                super::reader_frame(ui_px),
+            )
+        } else {
+            (list_width, crate::render::reading_measure(ui_px))
+        };
         Input {
             width,
             list_width,
+            list_floor,
             list_splitter: SPLITTER_PX,
-            measure: crate::render::reading_measure(self.theme.ui_px),
+            measure,
             panel_width: self.agent.width,
             open: self.session.agent_panel.open,
             focus: self.session.pane_focus(),
