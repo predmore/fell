@@ -1411,6 +1411,25 @@ mod tests {
     }
 
     #[test]
+    fn rows_spliced_in_later_get_the_estimate() {
+        let body = BodyList::default();
+        body.reset_rows(100);
+        // An edit away from the caret inserts rows GPUI has not measured.
+        body.list.splice(40..40, 4);
+        body.list
+            .clone()
+            .with_uniform_item_height(ESTIMATED_ROW_HEIGHT);
+        body.list.scroll_to(gpui::ListOffset {
+            item_ix: 60,
+            offset_in_item: px(0.),
+        });
+
+        body.list.scroll_by(-ESTIMATED_ROW_HEIGHT * 18.);
+
+        assert_eq!(body.list.logical_scroll_top().item_ix, 42);
+    }
+
+    #[test]
     fn an_unclosed_fence_accounts_for_every_source_row() {
         let document = Document::new("```\ncode\n\nmore code\n".into());
         let (start, end) = document.doc.blocks[0].source.unwrap();
