@@ -44,7 +44,7 @@ pub struct Passage<'a> {
 
 /// Errors that can be displayed or logged without recording mail, secrets,
 /// endpoint URLs, or response bodies.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EmbedError {
     /// A transient failure such as a timeout, connection error, or rate limit.
     #[error("embedding provider could not complete the request")]
