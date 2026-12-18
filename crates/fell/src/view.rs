@@ -7246,12 +7246,9 @@ impl Inbox {
                 .map(|(line_top, _)| line_top + shift)
                 .filter(|line_top| *line_top >= top - 0.5)
                 .min_by(f32::total_cmp);
-            folds.iter().any(|(fold_top, fold_bottom)| {
-                let (fold_top, fold_bottom) = (fold_top + shift, fold_bottom + shift);
-                // First under the subject, or just above it where a landing
-                // in reach could show it with the line before it.
-                first.is_some_and(|first| (fold_top - first).abs() < 0.5)
-                    || (fold_bottom <= top + 0.5 && fold_top >= top - reach)
+            // A fold first under the subject, with its message above it.
+            folds.iter().any(|(fold_top, _)| {
+                first.is_some_and(|first| (fold_top + shift - first).abs() < 0.5)
             })
         };
         let cuts = |candidate: f32| {
