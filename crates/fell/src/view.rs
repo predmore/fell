@@ -7432,23 +7432,27 @@ impl Render for Inbox {
         self.motion.observe_layout(&self.session, panes, now);
         let reflow = self.motion.reading_reflow(now);
         let reading = self.motion.reading_progress(now);
-        let columns = ReaderColumns::new(
-            width,
-            layout_split,
-            self.motion.reading_target(),
-            reading,
-            scale,
-            self.theme.ui_px,
-            reflow,
-        );
-        let frame_left =
-            ReaderColumns::pane_left(layout_split, reading, scale) + columns.card.inset;
+        let (reading_target, ui_px) = (self.motion.reading_target(), self.theme.ui_px);
+        let lay_out = |width, split| {
+            ReaderColumns::new(width, split, reading_target, reading, scale, ui_px, reflow)
+        };
+        let columns = lay_out(width, layout_split);
         let shown = self.pane_slide.frame(
             (self.session.agent_panel.open, three),
-            pane_slide::Panes {
+            pane_slide::Layout {
+                width,
+                split: layout_split,
                 list: target_list,
-                left: frame_left,
-                right: frame_left + columns.card.width,
+            },
+            |layout| {
+                let columns = lay_out(layout.width, layout.split);
+                let left =
+                    ReaderColumns::pane_left(layout.split, reading, scale) + columns.card.inset;
+                pane_slide::Panes {
+                    list: layout.list,
+                    left,
+                    right: left + columns.card.width,
+                }
             },
             &self.motion.motion,
             now,
@@ -9064,12 +9068,20 @@ fn shell(
             }
             let width = f32::from(window.viewport_size().width).max(1.0);
             let x = f32::from(event.position.x);
-            let Some(split) =
-                dragged_list_split(width, x, inbox.split.is_none(), inbox.theme.ui_px)
-            else {
+            // The automatic divider is where it is drawn: beside the agent
+            // panel that is narrower than the window alone would make it.
+            let automatic = inbox.split.is_none().then(|| {
+                inbox
+                    .pane_slide
+                    .drawn_list()
+                    .unwrap_or_else(|| crate::view::list_width(width, None, inbox.theme.ui_px))
+            });
+            let Some(split) = dragged_list_split(width, x, automatic) else {
                 return;
             };
             inbox.split_shift = None;
+            // The divider follows the pointer, not a panel slide.
+            inbox.pane_slide.settle();
             inbox.dragged = true;
             inbox.split = Some(split);
             cx.notify();
@@ -10846,19 +10858,23 @@ fn automatic_list_width(width: f32, ui_px: f32) -> f32 {
     )
 }
 
-fn dragged_list_split(width: f32, x: f32, automatic: bool, ui_px: f32) -> Option<f32> {
+/// The share a divider drag to `x` saves, in a window `width` wide.
+/// `automatic` is the automatic list's width on screen, if the split is
+/// automatic.
+fn dragged_list_split(width: f32, x: f32, automatic: Option<f32>) -> Option<f32> {
     use crate::settings::{MAX_SPLIT, MIN_SPLIT};
 
     let share = x / width;
     // The automatic divider can start outside the manual range: below it
-    // on ultrawide windows, above it on wide ones. Leave it there until
-    // the pointer reaches that range.
-    let automatic_share = list_width(width, None, ui_px) / width;
-    if automatic
-        && ((share < MIN_SPLIT && automatic_share < MIN_SPLIT)
-            || (share > MAX_SPLIT && automatic_share > MAX_SPLIT))
-    {
-        return None;
+    // on ultrawide windows or beside the agent panel, above it on wide
+    // ones. Leave it there until the pointer reaches that range.
+    if let Some(list) = automatic {
+        let automatic_share = list / width;
+        if (share < MIN_SPLIT && automatic_share < MIN_SPLIT)
+            || (share > MAX_SPLIT && automatic_share > MAX_SPLIT)
+        {
+            return None;
+        }
     }
     Some(share.clamp(MIN_SPLIT, MAX_SPLIT))
 }
@@ -20065,25 +20081,35 @@ mod tests {
 
     #[test]
     fn an_automatic_split_outside_the_range_waits_for_a_valid_drag() {
+        let automatic = |width| Some(super::list_width(width, None, 15.0));
         // Ultrawide: the automatic list is below the range.
-        assert_eq!(super::dragged_list_split(5120.0, 1081.0, true, 15.0), None);
         assert_eq!(
-            super::dragged_list_split(5120.0, 1081.0, false, 15.0),
-            Some(0.22)
+            super::dragged_list_split(5120.0, 1081.0, automatic(5120.0)),
+            None
         );
+        assert_eq!(super::dragged_list_split(5120.0, 1081.0, None), Some(0.22));
         assert_eq!(
-            super::dragged_list_split(5120.0, 1200.0, true, 15.0),
+            super::dragged_list_split(5120.0, 1200.0, automatic(5120.0)),
             Some(1200.0 / 5120.0)
         );
         // Wide: the automatic list is above it.
-        assert_eq!(super::dragged_list_split(1920.0, 1070.0, true, 15.0), None);
         assert_eq!(
-            super::dragged_list_split(1920.0, 1070.0, false, 15.0),
-            Some(0.52)
+            super::dragged_list_split(1920.0, 1070.0, automatic(1920.0)),
+            None
         );
+        assert_eq!(super::dragged_list_split(1920.0, 1070.0, None), Some(0.52));
         assert_eq!(
-            super::dragged_list_split(1920.0, 960.0, true, 15.0),
+            super::dragged_list_split(1920.0, 960.0, automatic(1920.0)),
             Some(0.5)
+        );
+        // Beside the agent panel at 1700 px the list is held at 340 px,
+        // under the range, though the window alone would give it 47 %.
+        // Grabbing it where it is drawn leaves it there.
+        assert!(super::list_width(1700.0, None, 15.0) / 1700.0 > 0.22);
+        assert_eq!(super::dragged_list_split(1700.0, 345.0, Some(340.0)), None);
+        assert_eq!(
+            super::dragged_list_split(1700.0, 500.0, Some(340.0)),
+            Some(500.0 / 1700.0)
         );
     }
 
