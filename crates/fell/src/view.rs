@@ -3398,9 +3398,10 @@ impl Inbox {
     }
 
     fn list_width(&self, width: f32) -> f32 {
-        let target = list_width(width, self.split);
+        let ui_px = self.theme.ui_px;
+        let target = list_width(width, self.split, ui_px);
         self.split_shift.map_or(target, |(from, transition)| {
-            let from = list_width(width, Some(from));
+            let from = list_width(width, Some(from), ui_px);
             motion::lerp(from, target, transition.progress(self.frame_now))
         })
     }
@@ -7395,8 +7396,11 @@ impl Render for Inbox {
             });
         }
         self.session.attachment_retry_notice = self.focused_attachment_retry_notice();
-        // Beside the panel, the list keeps the width it has without it.
-        let list_width = if matches!(agent_arrangement, agent_layout::Arrangement::Three { .. }) {
+        // Beside the panel, a saved list keeps the width it has without it.
+        // The automatic list sizes the reader for the mail panes' room.
+        let list_width = if self.split.is_some()
+            && matches!(agent_arrangement, agent_layout::Arrangement::Three { .. })
+        {
             window_list_width.min((width - 400.0).max(280.0))
         } else {
             self.list_width(width)
@@ -9025,7 +9029,9 @@ fn shell(
             }
             let width = f32::from(window.viewport_size().width).max(1.0);
             let x = f32::from(event.position.x);
-            let Some(split) = dragged_list_split(width, x, inbox.split.is_none()) else {
+            let Some(split) =
+                dragged_list_split(width, x, inbox.split.is_none(), inbox.theme.ui_px)
+            else {
                 return;
             };
             inbox.split_shift = None;
@@ -10756,22 +10762,40 @@ fn leaving_list_rows(
 }
 
 /// The list's width beside the conversation in a window `width` wide.
-fn list_width(width: f32, split: Option<f32>) -> f32 {
+fn list_width(width: f32, split: Option<f32>, ui_px: f32) -> f32 {
     split
-        .map_or_else(
-            || crate::settings::automatic_list_width(width),
-            |split| width * split,
-        )
+        .map_or_else(|| automatic_list_width(width, ui_px), |split| width * split)
         .clamp(280.0, (width - 400.0).max(280.0))
 }
 
-fn dragged_list_split(width: f32, x: f32, automatic: bool) -> Option<f32> {
+/// The automatic list's narrowest width.
+const AUTOMATIC_LIST_MIN_PX: f32 = 340.;
+/// The automatic list's widest, in UI font sizes. Past it, the reader pane
+/// grows around its frame instead.
+const AUTOMATIC_LIST_MAX_EM: f32 = 72.;
+
+/// The automatic split sizes the reader pane for its frame and gives the
+/// list the rest of the window, between its bounds.
+fn automatic_list_width(width: f32, ui_px: f32) -> f32 {
+    let pane = reader_frame(ui_px) + 2. * reader_inset(width) - SPLITTER_GRAB_PX;
+    (width - SPLITTER_PX - pane).clamp(
+        AUTOMATIC_LIST_MIN_PX,
+        (AUTOMATIC_LIST_MAX_EM * ui_px).max(AUTOMATIC_LIST_MIN_PX),
+    )
+}
+
+fn dragged_list_split(width: f32, x: f32, automatic: bool, ui_px: f32) -> Option<f32> {
     use crate::settings::{MAX_SPLIT, MIN_SPLIT};
 
     let share = x / width;
-    // On ultrawide windows the automatic divider can start below the
-    // manual range. Leave it there until the pointer reaches that range.
-    if automatic && share < MIN_SPLIT && list_width(width, None) < width * MIN_SPLIT {
+    // The automatic divider can start outside the manual range: below it
+    // on ultrawide windows, above it on wide ones. Leave it there until
+    // the pointer reaches that range.
+    let automatic_share = list_width(width, None, ui_px) / width;
+    if automatic
+        && ((share < MIN_SPLIT && automatic_share < MIN_SPLIT)
+            || (share > MAX_SPLIT && automatic_share > MAX_SPLIT))
+    {
         return None;
     }
     Some(share.clamp(MIN_SPLIT, MAX_SPLIT))
@@ -12441,7 +12465,13 @@ fn message_content_width(pane: f32, inset: f32) -> f32 {
     (pane - 2. * inset).max(0.)
 }
 
-const STRUCTURAL_MEASURE_EM: f32 = 72.;
+/// The conversation frame: the reading measure plus room for the dates and
+/// trailing metadata a clear gap to its right. Wider panes centre it.
+const READER_FRAME_EM: f32 = 52.;
+
+fn reader_frame(ui_px: f32) -> f32 {
+    (READER_FRAME_EM * ui_px).floor()
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct ReaderColumn {
@@ -12455,8 +12485,9 @@ impl ReaderColumn {
     }
 }
 
-/// Columns share a fixed origin inside the pane. Reading mode reflows
-/// between the split and full-pane measures as the pane slides.
+/// Columns share a fixed origin inside the pane, centred when the pane is
+/// wider than the frame. Reading mode reflows between the split and
+/// full-pane measures as the pane slides.
 #[derive(Clone, Copy, PartialEq)]
 struct ReaderColumns {
     header: ReaderColumn,
@@ -12489,7 +12520,7 @@ impl ReaderColumns {
             (1.0 - snapped / split_left).max(0.0)
         };
         let full = message_content_width(window, reader_inset(window));
-        let spare = (full - STRUCTURAL_MEASURE_EM * ui_px).max(0.0);
+        let spare = (full - reader_frame(ui_px)).max(0.0);
         // Entry aligns the frame at the window inset. During exit the wide
         // layer can travel into the spare space while its full width fits.
         (
@@ -12513,7 +12544,7 @@ impl ReaderColumns {
         // The visible rule is at the start of the splitter's hit area.
         let grab = pane_left.min(SPLITTER_GRAB_PX);
         let available = message_content_width(window - pane_left + grab, edge);
-        let cap = STRUCTURAL_MEASURE_EM * ui_px;
+        let cap = reader_frame(ui_px);
         let split_width =
             message_content_width(window - split_edge + split_edge.min(SPLITTER_GRAB_PX), edge)
                 .min(cap);
@@ -12522,7 +12553,10 @@ impl ReaderColumns {
         let card_progress = reflow.map_or(progress, |frame| frame.card);
         let width = motion::lerp(split_width, reading_width, card_progress).min(available);
         // The scrollport and message content already contribute their padding.
-        let inset = edge - grab - CONVERSATION_PAD_PX - MESSAGE_PAD_PX;
+        let start = edge - grab - CONVERSATION_PAD_PX - MESSAGE_PAD_PX;
+        // A pane wider than the frame centres it. The gutters follow the
+        // pane's width alone, so a reflowing card keeps its origin.
+        let inset = start + motion::snap(((available - cap) / 2.).max(0.), scale);
         let card = ReaderColumn { width, inset };
         Self {
             header: card,
@@ -12532,7 +12566,7 @@ impl ReaderColumns {
             split_width,
             measure,
             reading_width,
-            pane_right: available + inset,
+            pane_right: available + start,
             progress: card_progress,
             reflow,
         }
@@ -19726,32 +19760,64 @@ mod tests {
     }
 
     #[test]
-    fn the_automatic_list_width_is_bounded() {
+    fn the_automatic_list_takes_what_the_reader_frame_leaves() {
+        // The reader pane is the 780 px frame and its insets: 838 px with
+        // the splitter's grab area. The list has the rest, 340 px at least
+        // and 72 em at most.
         for (width, expected) in [
             (800.0, 340.0),
-            (1280.0, 537.6),
-            (1440.0, 600.0),
-            (1920.0, 600.0),
-            (2560.0, 600.0),
+            (1180.0, 340.0),
+            (1280.0, 435.0),
+            (1440.0, 595.0),
+            (1920.0, 1075.0),
+            (2560.0, 1080.0),
         ] {
-            assert!((super::list_width(width, None) - expected).abs() < 0.001);
+            assert!((super::list_width(width, None, 15.0) - expected).abs() < 0.001);
+        }
+        // Larger UI fonts widen the frame and the list's ceiling with them.
+        assert_eq!(super::list_width(1920.0, None, 20.0), 1920.0 - 7.0 - 1098.0);
+        for width in [1440.0, 1920.0] {
+            let split = super::list_width(width, None, 15.0) + super::SPLITTER_PX;
+            let columns = ReaderColumns::new(width, split, false, 0., 1., 15., None);
+            assert_eq!(columns.card.width, 780.0);
+            assert_eq!(
+                columns.card.inset,
+                super::reader_inset(width)
+                    - super::SPLITTER_GRAB_PX
+                    - super::CONVERSATION_PAD_PX
+                    - MESSAGE_PAD_PX
+            );
         }
     }
 
     #[test]
     fn saved_list_widths_only_use_the_existing_pane_limits() {
-        assert_eq!(super::list_width(1920.0, Some(0.42)), 1920.0 * 0.42);
-        assert_eq!(super::list_width(1280.0, Some(0.22)), 1280.0 * 0.22);
-        assert_eq!(super::list_width(880.0, Some(0.22)), 280.0);
+        assert_eq!(super::list_width(1920.0, Some(0.42), 15.0), 1920.0 * 0.42);
+        assert_eq!(super::list_width(1280.0, Some(0.22), 15.0), 1280.0 * 0.22);
+        assert_eq!(super::list_width(880.0, Some(0.22), 15.0), 280.0);
     }
 
     #[test]
-    fn an_ultrawide_automatic_split_waits_for_a_valid_drag() {
-        assert_eq!(super::dragged_list_split(3440.0, 601.0, true), None);
-        assert_eq!(super::dragged_list_split(3440.0, 601.0, false), Some(0.22));
+    fn an_automatic_split_outside_the_range_waits_for_a_valid_drag() {
+        // Ultrawide: the automatic list is below the range.
+        assert_eq!(super::dragged_list_split(5120.0, 1081.0, true, 15.0), None);
         assert_eq!(
-            super::dragged_list_split(3440.0, 800.0, true),
-            Some(800.0 / 3440.0)
+            super::dragged_list_split(5120.0, 1081.0, false, 15.0),
+            Some(0.22)
+        );
+        assert_eq!(
+            super::dragged_list_split(5120.0, 1200.0, true, 15.0),
+            Some(1200.0 / 5120.0)
+        );
+        // Wide: the automatic list is above it.
+        assert_eq!(super::dragged_list_split(1920.0, 1070.0, true, 15.0), None);
+        assert_eq!(
+            super::dragged_list_split(1920.0, 1070.0, false, 15.0),
+            Some(0.52)
+        );
+        assert_eq!(
+            super::dragged_list_split(1920.0, 960.0, true, 15.0),
+            Some(0.5)
         );
     }
 
@@ -26187,7 +26253,7 @@ mod tests {
     }
 
     #[test]
-    fn reading_slide_reaches_the_window_inset_before_the_reading_layer_appears() {
+    fn reading_slide_reaches_the_resting_frame_before_the_reading_layer_appears() {
         let mut session = crate::model::Session::new(
             "Demo",
             "demo@example.test",
@@ -26198,7 +26264,7 @@ mod tests {
         let now = Instant::now();
         let ui_px = 15.;
         for (width, scale) in [(1440., 1.), (1920., 1.), (1920., 1.25)] {
-            let split = super::list_width(width, None) + super::SPLITTER_PX;
+            let split = super::list_width(width, None, 15.) + super::SPLITTER_PX;
             let mut inbox_motion = super::InboxMotion::new(motion::Motion::new(true));
             (
                 inbox_motion.reading_entry_limit,
@@ -26227,13 +26293,18 @@ mod tests {
                         ui_px,
                         Some(reflow),
                     );
-                    let inset = pane_left
-                        + columns.card.inset
-                        + super::CONVERSATION_PAD_PX
-                        + MESSAGE_PAD_PX;
+                    let inset = pane_left + columns.card.inset;
+                    let rest = ReaderColumns::new(width, split, true, 1., scale, ui_px, None);
                     assert!(
-                        (inset - super::reader_inset(width)).abs() < 0.001,
+                        (inset - rest.card.inset).abs() < 0.001,
                         "{width}px at {ms}ms: reader inset {inset}px",
+                    );
+                    // The frame is centred in the window.
+                    let gutter = rest.card.inset + super::CONVERSATION_PAD_PX + MESSAGE_PAD_PX;
+                    let right = width - gutter - rest.card.width;
+                    assert!(
+                        (gutter - right).abs() <= 1.0,
+                        "{width}px: {gutter} and {right}"
                     );
                 }
             }
@@ -26256,7 +26327,7 @@ mod tests {
         session.pane = Pane::Conversation;
         let now = Instant::now();
         for width in [1440., 1920.] {
-            let split = super::list_width(width, None) + super::SPLITTER_PX;
+            let split = super::list_width(width, None, 15.) + super::SPLITTER_PX;
             let mut inbox_motion = super::InboxMotion::new(motion::Motion::new(true));
             (
                 inbox_motion.reading_entry_limit,
@@ -26308,7 +26379,7 @@ mod tests {
                 let split = if width < crate::present::NARROW_WIDTH {
                     0.0
                 } else {
-                    super::list_width(width, Some(ratio)) + super::SPLITTER_PX
+                    super::list_width(width, Some(ratio), ui_px) + super::SPLITTER_PX
                 };
                 let (entry_limit, fit_limit) =
                     ReaderColumns::reading_slide_limits(width, split, scale, ui_px);
@@ -26386,11 +26457,20 @@ mod tests {
                             pane_left + columns.card.inset,
                             pane_left + columns.card_right(),
                         ];
+                        let grab = pane_left.min(super::SPLITTER_GRAB_PX);
                         let inset = super::reader_inset(width)
-                            - pane_left.min(super::SPLITTER_GRAB_PX)
+                            - grab
                             - super::CONVERSATION_PAD_PX
                             - MESSAGE_PAD_PX;
-                        assert_eq!(left, pane_left + inset);
+                        let available = message_content_width(
+                            width - pane_left + grab,
+                            super::reader_inset(width),
+                        );
+                        let gutter = motion::snap(
+                            ((available - super::reader_frame(ui_px)) / 2.).max(0.),
+                            scale,
+                        );
+                        assert!((left - (pane_left + inset + gutter)).abs() < 0.001);
                         let from = card_edges[0][1] - card_edges[0][0];
                         let to = card_edges[1][1] - card_edges[1][0];
                         let expected =
@@ -26493,12 +26573,12 @@ mod tests {
     fn reader_anchors_the_frame_and_prose_at_each_pane_inset() {
         let base = super::CONVERSATION_PAD_PX + MESSAGE_PAD_PX;
         for (window, inset, frame_width) in
-            [(1440., 32., 775.), (1920., 32., 1080.), (760., 24., 712.)]
+            [(1440., 32., 780.), (1920., 32., 780.), (760., 24., 712.)]
         {
             let split = if window < crate::present::NARROW_WIDTH {
                 0.
             } else {
-                super::list_width(window, None) + super::SPLITTER_PX
+                super::list_width(window, None, 15.) + super::SPLITTER_PX
             };
             let columns = ReaderColumns::new(window, split, false, 0., 1., 15., None);
             let grab = split.min(super::SPLITTER_GRAB_PX);
@@ -26517,20 +26597,27 @@ mod tests {
     }
 
     #[test]
-    fn the_structural_cap_leaves_extra_room_to_the_right() {
+    fn a_pane_wider_than_the_frame_centres_it() {
         for ui_px in [15.0, 18.0, 20.0] {
             let columns = ReaderColumns::new(3000., 1000., false, 0., 1., ui_px, None);
-            assert_eq!(columns.card.width, ui_px * 72.);
+            assert_eq!(columns.card.width, ui_px * 52.);
             assert_eq!(columns.header.width, columns.card.width);
             assert_eq!(columns.wide.width, columns.card.width);
             assert_eq!(columns.prose.width, ui_px * 40.);
             assert_eq!(columns.prose.inset, columns.card.inset);
+            // Equal gutters between the pane's insets and the frame.
+            let left = super::SPLITTER_GRAB_PX
+                + super::CONVERSATION_PAD_PX
+                + MESSAGE_PAD_PX
+                + columns.card.inset
+                - 32.;
+            let right = 3000. - 1000. - 32. - (left + 32. + columns.card.width);
+            assert!(left > 0.);
+            assert!((left - right).abs() <= 0.5, "{left} and {right}");
+            let dates = columns.date_column();
             assert_eq!(
-                super::SPLITTER_GRAB_PX
-                    + super::CONVERSATION_PAD_PX
-                    + MESSAGE_PAD_PX
-                    + columns.card.inset,
-                32.
+                dates.inset + dates.width,
+                columns.card_right() + MESSAGE_PAD_PX
             );
         }
     }

@@ -2586,8 +2586,8 @@ mod tests {
             inbox.session.search.insert(Search::default()).editing = true;
             let web = HashMap::new();
             let mut revision = None;
-            let split = list_width(1920., None) + SPLITTER_PX;
-            for (mail_width, frame_width) in [(1920., 1080.), (1440., 775.), (1920., 1080.)] {
+            let split = 600. + SPLITTER_PX;
+            for (mail_width, frame_width) in [(1920., 780.), (1440., 775.), (1920., 780.)] {
                 let columns = ReaderColumns::new(mail_width, split, false, 0., 1., 15., None);
                 let preview = |inbox: &mut Inbox| {
                     inbox

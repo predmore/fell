@@ -1029,7 +1029,7 @@ impl Inbox {
                         // Below the split-view threshold there is no divider
                         // to step from. Start at the first split width.
                         let width = self.window_width.max(crate::present::NARROW_WIDTH);
-                        let share = super::list_width(width, None) / width;
+                        let share = super::list_width(width, None, self.theme.ui_px) / width;
                         Edit::CyclePaneSplit(
                             settings::automatic_split_step(share, backwards),
                             backwards,
