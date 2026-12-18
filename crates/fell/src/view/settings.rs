@@ -1845,7 +1845,7 @@ const MAX_BINDING_ROWS: f32 = 9.;
 const IDENTITY_ROW_HEIGHT: f32 = 48.;
 const INDEX_FOOTER_HEIGHT: f32 = 21.;
 const SEARCH_SUMMARY_HEIGHT: f32 = 70.;
-const AI_CONFIRM_HEIGHT: f32 = 252.;
+const AI_CONFIRM_HEIGHT: f32 = 226.;
 const VALUE_TEXT_SIZE: f32 = 13.;
 const VALUE_ROW_PADDING: f32 = 10.;
 const NOTE_LINE_HEIGHT: f32 = 15.;
@@ -1913,11 +1913,7 @@ pub(super) fn card_height(nav: &nav::Nav, room: f32, narrow: bool, font_size: f3
         Page::ConfirmAccountRemoval { .. } => 98.,
         Page::ConfirmModel { install: true } if narrow => 445.,
         Page::ConfirmModel { .. } => 370.,
-        Page::ConfirmAi { .. } => {
-            AI_CONFIRM_HEIGHT
-                + if nav.ai_confirm_note { 24. } else { 0. }
-                + if narrow { 20. } else { 0. }
-        }
+        Page::ConfirmAi { .. } => AI_CONFIRM_HEIGHT + if nav.ai_confirm_note { 24. } else { 0. },
         Page::IdentityImport => 54. + (nav.identity_candidates + 1) as f32 * IDENTITY_ROW_HEIGHT,
         Page::Bindings => unreachable!(),
     };
@@ -1952,13 +1948,15 @@ pub(super) fn card(
     } else {
         1.
     };
+    // The confirmation names the account it changes.
+    let ai_crumb = format!("AI · {}", session.account_email);
     let back = match page {
         Page::Index => None,
         Page::Section(_) => Some("Settings"),
         Page::Bindings => Some("Keymap"),
         Page::IdentityImport | Page::ConfirmAccountRemoval { .. } => Some("Accounts"),
         Page::ConfirmModel { .. } => Some("Search"),
-        Page::ConfirmAi { .. } => Some("AI"),
+        Page::ConfirmAi { .. } => Some(ai_crumb.as_str()),
     };
     let account_name = view
         .removal
@@ -2309,7 +2307,7 @@ pub(super) fn card(
                                 div()
                                     .text_size(px(12.))
                                     .line_height(px(15.))
-                                    .text_color(rgb(theme.star))
+                                    .text_color(rgb(theme.error))
                                     .child(row_view.description.clone()),
                             )
                         } else {
@@ -2532,7 +2530,13 @@ pub(super) fn card(
                 Section::Ai => Some(detail(
                     theme,
                     format!("For {}", session.account_email),
-                    ai::INTRO,
+                    if view.harnesses.as_ref().is_some_and(|harnesses| {
+                        harnesses.config.is_ok() && ai::options(Some(harnesses)).is_empty()
+                    }) {
+                        ai::INTRO_NO_HARNESS
+                    } else {
+                        ai::INTRO
+                    },
                     false,
                     true,
                 )),
@@ -2807,14 +2811,10 @@ pub(super) fn card(
                             )),
                     )
                     .child(line(ai::statement(feature, option), false).pt(px(space::MD)))
-                    .children(
-                        view.ai
-                            .read_note(option)
-                            .map(|note| line(note, false).text_color(rgb(theme.star))),
-                    )
+                    .children(view.ai.read_note(option).map(|note| line(note, false)))
                     .child(line(ai::NEVER_SENT.into(), true))
                     .child(line(ai::KEPT_LOCALLY.into(), true)),
-                None => body.child(line(ai::NO_HARNESS.into(), false).text_color(rgb(theme.star))),
+                None => body.child(line(ai::NO_HARNESS.into(), false).text_color(rgb(theme.error))),
             };
             footer = Some(
                 div()
@@ -2826,8 +2826,18 @@ pub(super) fn card(
                     .border_t_1()
                     .border_color(rgb(theme.border))
                     .child(confirm_button(theme, "Cancel", false, live, cx))
-                    .when(chosen.is_some(), |footer| {
-                        footer.child(confirm_button(theme, "Turn on  ·  y", true, live, cx))
+                    .when_some(chosen, |footer, option| {
+                        footer.child(confirm_button(
+                            theme,
+                            if view.ai.read_note(option).is_some() {
+                                "Turn on and allow Read  ·  y"
+                            } else {
+                                "Turn on  ·  y"
+                            },
+                            true,
+                            live,
+                            cx,
+                        ))
                     }),
             );
         }
@@ -3260,7 +3270,7 @@ fn ai_value(theme: &theme::Theme, view: &ai::RowView, selected: bool) -> gpui::D
     let (color, weight) = match view.state {
         RowState::On if selected => (theme.on_selection_accent, FontWeight::SEMIBOLD),
         RowState::On => (theme.accent, FontWeight::SEMIBOLD),
-        RowState::Blocked => (theme.star, FontWeight::MEDIUM),
+        RowState::Blocked => (theme.error, FontWeight::MEDIUM),
         RowState::Off | RowState::Loading => (dim, FontWeight::NORMAL),
     };
     div()
@@ -3285,7 +3295,7 @@ fn ai_value(theme: &theme::Theme, view: &ai::RowView, selected: bool) -> gpui::D
                 .line_height(px(NOTE_LINE_HEIGHT))
                 .text_size(px(11.))
                 .text_color(rgb(if view.state == RowState::Blocked {
-                    theme.star
+                    theme.error
                 } else {
                     dim
                 }))

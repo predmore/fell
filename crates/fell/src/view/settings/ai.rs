@@ -133,6 +133,8 @@ pub(super) fn statement(feature: AiFeature, option: &HarnessOption) -> String {
 }
 
 pub(super) const INTRO: &str = "Each feature stays off until you turn it on here.";
+pub(super) const INTRO_NO_HARNESS: &str =
+    "No harness is installed, so nothing can be turned on yet. a opens Agents.";
 pub(super) const SEARCH: &str = "Uses the local model, so mail never leaves this computer.";
 pub(super) const NEVER_SENT: &str = "Never sent: attachment files, passwords or other credentials.";
 pub(super) const KEPT_LOCALLY: &str = "Fell keeps the results in this mailbox on this computer.";
@@ -214,9 +216,12 @@ pub(super) fn row_view(
     if !state.readers.contains(id) {
         return view(
             RowState::Blocked,
-            format!("{name} can't read this mailbox yet. a opens Agents."),
+            format!("{name} can't read this mailbox. a opens Agents."),
             name,
-            Some("needs Read"),
+            Some(match locality {
+                Locality::Remote => "remote · needs Read",
+                Locality::Local => "local · needs Read",
+            }),
         );
     }
     let (description, detail) = match locality {
@@ -248,7 +253,7 @@ impl AiState {
         let id = option.harness_id.as_str();
         (!self.readers.contains(id)).then(|| {
             format!(
-                "{} can't read this mailbox yet. Press a to grant Read in Agents.",
+                "{} also gets Read access to this mailbox, as in Settings › Agents.",
                 option.name
             )
         })
@@ -286,6 +291,7 @@ impl Inbox {
                             enabled: false,
                             ..current
                         },
+                        None,
                         cx,
                     );
                 } else {
@@ -312,12 +318,21 @@ impl Inbox {
                     self.settings_notice(NO_HARNESS, false, cx);
                     return;
                 };
+                // The feature only works with Read, so the confirmation grants
+                // it when the harness lacks it, and says so on the page.
+                let allow_read = self
+                    .settings_view
+                    .ai
+                    .read_note(&option)
+                    .is_some()
+                    .then(|| option.harness_id.clone());
                 self.save_ai(
                     feature,
                     AiFeatureSettings {
                         enabled: true,
                         harness_override: option.id,
                     },
+                    allow_read,
                     cx,
                 );
             }
@@ -411,14 +426,27 @@ impl Inbox {
         .detach();
     }
 
-    fn save_ai(&mut self, feature: AiFeature, settings: AiFeatureSettings, cx: &mut Context<Self>) {
+    fn save_ai(
+        &mut self,
+        feature: AiFeature,
+        settings: AiFeatureSettings,
+        allow_read: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let account = self.account_id.clone();
         self.settings_view.ai.saving += 1;
         let saved = settings.clone();
         let write = account.clone();
-        let reply = self
-            .store
-            .call(move |store| store.set_ai_feature_settings(&write, feature, &settings));
+        let reader = allow_read.clone();
+        let reply = self.store.call(move |store| {
+            if let Some(harness) = &reader {
+                let mut grant = store.agent_grant(&write, harness)?;
+                grant.enabled = true;
+                grant.read = true;
+                store.set_agent_grant(&write, harness, grant)?;
+            }
+            store.set_ai_feature_settings(&write, feature, &settings)
+        });
         cx.spawn(async move |this, cx| {
             let reply = reply.await;
             let _ = this.update(cx, |inbox, cx| {
@@ -429,6 +457,7 @@ impl Inbox {
                     Ok(Ok(())) => {
                         if state.account.as_ref() == Some(&account) {
                             state.features.insert(feature, saved);
+                            state.readers.extend(allow_read);
                         }
                         if confirming {
                             inbox.session.settings_nav.back();
@@ -501,8 +530,14 @@ mod tests {
         wait_until(&mut app, window, |inbox| {
             inbox.settings_view.ai.account.is_some()
         });
+        inject_harnesses(&mut app, window);
+        (app, window)
+    }
+
+    /// Goose is the panel harness; Codex is installed; Claude Code isn't.
+    fn inject_harnesses(app: &mut TestAppContext, window: WindowHandle<Inbox>) {
         window
-            .update(&mut app, |inbox, _, _| {
+            .update(app, |inbox, _, _| {
                 let choice = |id: &str, label: &str, installed| Choice {
                     id: id.into(),
                     label: label.into(),
@@ -519,7 +554,6 @@ mod tests {
                 });
             })
             .unwrap();
-        (app, window)
     }
 
     fn wait_until(
@@ -610,7 +644,9 @@ mod tests {
         assert_eq!(
             notes,
             [
-                Some("Goose can't read this mailbox yet. Press a to grant Read in Agents.".into()),
+                Some(
+                    "Goose also gets Read access to this mailbox, as in Settings › Agents.".into()
+                ),
                 None
             ]
         );
@@ -664,7 +700,7 @@ mod tests {
             .unwrap();
         let blocked = row(&mut app);
         assert_eq!(blocked.state, RowState::Blocked);
-        assert_eq!(blocked.detail, Some("needs Read"));
+        assert_eq!(blocked.detail, Some("remote · needs Read"));
 
         // Turning it off needs no confirmation and keeps the chosen harness.
         key(&mut app, window, KeyId::Enter);
@@ -699,6 +735,8 @@ mod tests {
         wait_until(&mut app, window, |inbox| {
             inbox.settings_view.ai.saving == 0 && inbox.settings_view.ai.account.is_some()
         });
+        // Reopening re-read the test's empty agents.toml.
+        inject_harnesses(&mut app, window);
         assert!(saved(&mut app, window).enabled);
         assert_eq!(
             window
@@ -709,8 +747,19 @@ mod tests {
                 )
                 .state)
                 .unwrap(),
-            RowState::Blocked
+            RowState::On
         );
+        // Goose couldn't read the mailbox, so confirming also allowed Read.
+        let grant = window
+            .update(&mut app, |inbox, _, _| {
+                let account = inbox.account_id.clone();
+                inbox
+                    .store
+                    .call(move |store| store.agent_grant(&account, "goose"))
+            })
+            .unwrap();
+        let grant = block_on(grant).unwrap().unwrap();
+        assert!(grant.enabled && grant.read && !grant.triage && !grant.draft);
         key(&mut app, window, KeyId::Enter);
         wait_until(&mut app, window, |inbox| inbox.settings_view.ai.saving == 0);
         assert!(!saved(&mut app, window).enabled);
