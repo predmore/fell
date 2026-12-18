@@ -160,6 +160,15 @@ mod tests {
             url("https://gw.example.test/openai/v1"),
             "https://gw.example.test/openai/v1/embeddings"
         );
+        // Encoded and non-ASCII prefixes are kept, not encoded twice.
+        assert_eq!(
+            url("https://gw.example.test/tenant%20name/v1"),
+            "https://gw.example.test/tenant%20name/v1/embeddings"
+        );
+        assert_eq!(
+            url("https://gw.example.test/t\u{eb}nant/v1"),
+            "https://gw.example.test/t%C3%ABnant/v1/embeddings"
+        );
         assert_eq!(
             url("https://gw.example.test:8443/api"),
             "https://gw.example.test:8443/api/embeddings"
@@ -178,6 +187,8 @@ mod tests {
         let default_port =
             Endpoint::parse("https://gw.example.test:443", PlainHttp::Refuse).unwrap();
         assert_eq!(default_port.host(), "gw.example.test");
+        let ipv6 = Endpoint::parse("http://[::1]:8080", PlainHttp::Confirmed).unwrap();
+        assert_eq!(ipv6.host(), "[::1]:8080");
     }
 
     #[test]
