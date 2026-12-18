@@ -912,6 +912,22 @@ fn realistic_messages(account: &Account, stamp: i64) -> Vec<Message> {
             starred: false,
             attachment: false,
         },
+        // Oldest and read, so the rows and the unread count above stay put.
+        DraftMail {
+            id: "reading-room-lunch-forward@fell.test",
+            name: "Ada",
+            email: "ada@harbor.test",
+            subject: "Re: Lunch for the reading room",
+            body: READING_ROOM_LUNCH,
+            ago: 10 * 86_400,
+            unread: false,
+            folders: &["INBOX"],
+            labels: &[],
+            reply_to: None,
+            proton: None,
+            starred: false,
+            attachment: false,
+        },
     ];
     messages.extend(
         standalone
@@ -1376,6 +1392,28 @@ They are intended solely for the named recipients.
 If you received this message in error, please notify the sender.
 Do not copy or distribute the contents.
 Please delete the message and any copies from your system."#;
+
+/// A Gmail reply that quotes the question, then forwards the answer.
+const READING_ROOM_LUNCH: &str = r#"Here's the caterer's quote you asked for. It fits under the cap, so I'd book it.
+
+On Tue, Dec 1, 2026 at 9:10 AM Tessa <tessa@harbor.test> wrote:
+> Could you send me the caterer's quote for the reading room before Friday?
+> Ruben needs it for the budget.
+>
+> Tessa
+
+---------- Forwarded message ---------
+From: Vela Tarn <orders@juniper-ladle.example>
+Date: Nov 30, 2026, 4:05 PM
+Subject: Lunch for the reading room
+To: Ada <ada@harbor.test>
+
+Hi Ada,
+
+Lunch for 18 is $560 including delivery. We can bring it up the side stairs at 12:15 and collect the trays at 3.
+
+Vela
+Juniper Ladle Kitchen"#;
 
 const SILT_AND_SPINDLE_HTML: &str = r#"<!doctype html>
 <html lang="en">

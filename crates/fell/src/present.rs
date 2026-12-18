@@ -824,6 +824,7 @@ fn draft_reader_body_with_unavailable(
             doc: std::sync::Arc::new(doc),
             agent,
         }],
+        forward: None,
     }
 }
 
