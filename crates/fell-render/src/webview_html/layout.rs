@@ -2432,13 +2432,29 @@ impl Layout {
         } else if heading {
             // A paragraph gap above, as before a paragraph, but none at the
             // top of the mail: `body > :first-child` has no top margin.
-            let opens_body = node
-                .parent()
-                .and_then(|parent| parent.value().as_element())
-                .is_some_and(|parent| parent.name() == "body")
-                && node
-                    .prev_siblings()
-                    .all(|sibling| sibling.value().as_element().is_none());
+            // That covers a heading inside the first wrapper or two, as
+            // Gmail writes `<div dir="ltr">` around the whole message.
+            let first = |node: ego_tree::NodeRef<'_, Node>| {
+                node.prev_siblings()
+                    .all(|sibling| sibling.value().as_element().is_none())
+            };
+            let mut at = node;
+            let mut opens_body = false;
+            for _ in 0..3 {
+                let Some(parent) = at.parent() else { break };
+                if !first(at) {
+                    break;
+                }
+                if parent
+                    .value()
+                    .as_element()
+                    .is_some_and(|parent| parent.name() == "body")
+                {
+                    opens_body = true;
+                    break;
+                }
+                at = parent;
+            }
             Some(if opens_body {
                 ReaderMargin::Fixed(0.)
             } else {

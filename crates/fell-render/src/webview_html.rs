@@ -479,6 +479,7 @@ impl WebMail {
                      hr {{ border: 0; border-top: 1px solid #{:06x}; }}
                      :where(p, ul, ol) {{ margin-block: 0 {paragraph_gap}px; }}
                      :where(h1, h2, h3, h4, h5, h6) {{ margin-block: {paragraph_gap}px {heading_gap}px; }}
+                     :where(body > :first-child > :is(h1, h2, h3, h4, h5, h6):first-child, body > :first-child > :first-child > :is(h1, h2, h3, h4, h5, h6):first-child) {{ margin-block-start: 0; }}
                      :where(:is(p, ul, ol, h1, h2, h3, h4, h5, h6):last-child) {{ margin-block-end: 0; }}
                      :where([data-fell-reader-list-intro], [data-fell-reader-prose]:not(body[data-fell-collapsed] [data-fell-folded]) + :is(ul, ol)) {{ margin-block-start: {paragraph_gap}px; }}
                      :where([data-fell-reader-compact-list]) {{ padding-inline-start: {READER_LIST_INDENT}px; }}
@@ -2898,6 +2899,34 @@ mod tests {
             (estimate("<h2>Harbour walk</h2><p>Plans.</p>")
                 - estimate(&format!("{flat}<p>Plans.</p>"))
                 - 15. * READER_HEADING_GAP_BELOW)
+                .abs()
+                < 0.01
+        );
+        // So does one inside the wrappers Gmail writes around a message.
+        for wrap in [
+            "<div dir='ltr'>{}</div>",
+            "<div><div dir='ltr'>{}</div></div>",
+        ] {
+            let wrapped = |inner: &str| wrap.replace("{}", inner);
+            assert!(
+                (estimate(&wrapped("<h2>Harbour walk</h2><p>Plans.</p>"))
+                    - estimate(&wrapped(&format!("{flat}<p>Plans.</p>")))
+                    - 15. * READER_HEADING_GAP_BELOW)
+                    .abs()
+                    < 0.01,
+                "{wrap}"
+            );
+        }
+        assert!(
+            WebMail::prepare("<h2>Harbour</h2>")
+                .page_with_style("light", Some(&style), |_| None)
+                .contains("body > :first-child > :is(h1, h2, h3, h4, h5, h6):first-child")
+        );
+        // A heading after text in another wrapper keeps its gap.
+        assert!(
+            (estimate("<div>Plans.</div><div><h2>Harbour walk</h2></div>")
+                - estimate(&format!("<div>Plans.</div><div>{flat}</div>"))
+                - 15.)
                 .abs()
                 < 0.01
         );

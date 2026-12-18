@@ -3426,8 +3426,13 @@ mod tests {
                     gap + below,
                 ),
                 (format!("<p>Plans.</p>{heading}"), 0.),
-                // Opening the mail, it starts at the top as native does.
+                // Opening the mail, it starts at the top as native does,
+                // also inside the wrapper Gmail writes around a message.
                 (format!("{heading}<p>Meet at the pier.</p>"), below),
+                (
+                    format!("<div dir='ltr'>{heading}<p>Meet at the pier.</p></div>"),
+                    below,
+                ),
             ] {
                 let spaced = heights(&source);
                 let flush = heights(&format!("<style>{tag} {{ margin: 0 }}</style>{source}"));
