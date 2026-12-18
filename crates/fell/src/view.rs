@@ -21353,6 +21353,61 @@ mod tests {
             .unwrap();
     }
 
+    /// Wait until the store has opened, its first folder read has landed and
+    /// every call queued so far has answered, so a late start-up answer can't
+    /// replace session state a test sets next.
+    pub(super) fn settle_store(
+        app: &mut gpui::TestAppContext,
+        inbox: gpui::WindowHandle<super::Inbox>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // The store opens on its own thread, then reads the folder.
+        let opened = |app: &mut gpui::TestAppContext| {
+            inbox
+                .update(app, |inbox, _, cx| {
+                    let ready = cx
+                        .try_global::<crate::compose_ui::RecipientStore>()
+                        .is_some_and(|stores| stores.0.contains_key(&inbox.account_id));
+                    ready && !inbox.read_in_flight
+                })
+                .unwrap()
+        };
+        while !opened(app) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the store never opened"
+            );
+            app.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Both lanes: folder refreshes answer on the background lane.
+        let done = std::sync::Arc::new(AtomicUsize::new(0));
+        let (interactive, background) = (done.clone(), done.clone());
+        let barrier = inbox
+            .update(app, |inbox, _, _| {
+                (
+                    inbox.store.call(move |_| {
+                        interactive.fetch_add(1, Ordering::SeqCst);
+                    }),
+                    inbox.store.call_background(move |_| {
+                        background.fetch_add(1, Ordering::SeqCst);
+                    }),
+                )
+            })
+            .unwrap();
+        while done.load(Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the store never answered"
+            );
+            app.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        app.run_until_parked();
+        drop(barrier);
+    }
+
     pub(super) fn pending_inbox() -> (gpui::TestAppContext, gpui::WindowHandle<super::Inbox>) {
         pending_inbox_with_store(None)
     }

@@ -5437,6 +5437,9 @@ mod tests {
         app.simulate_keystrokes(handle, "v 3 f");
 
         app.simulate_window_resize(handle, gpui::size(px(1800.), px(900.)));
+        // The fixture store's start-up folder read can otherwise land after
+        // the reader is set up and empty it.
+        crate::view::tests::settle_store(&mut app, inbox);
         inbox
             .update(&mut app, |inbox, window, cx| {
                 inbox.session.agent_focused = false;
