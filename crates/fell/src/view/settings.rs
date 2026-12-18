@@ -17,6 +17,8 @@ use gpui::{
     px, rgb,
 };
 
+mod ai;
+
 use super::{FontOpt, Inbox};
 use crate::agent_config::{self, Choice, Config, Problem};
 use crate::keymap::KeyId;
@@ -117,6 +119,7 @@ pub(super) struct View {
     model: ModelStatus,
     model_generation: u64,
     model_notice: Option<(String, bool)>,
+    ai: ai::AiState,
 }
 
 #[derive(Clone, Copy)]
@@ -303,6 +306,7 @@ impl View {
             model,
             model_generation: 0,
             model_notice: None,
+            ai: ai::AiState::default(),
         }
     }
 
@@ -856,6 +860,7 @@ impl Inbox {
             self.session.clear_toast_if(generation);
         }
         self.settings_view.harnesses = Some(next);
+        self.sync_ai_confirm_note();
         cx.notify();
     }
 
@@ -1279,6 +1284,12 @@ impl Inbox {
                 );
             }
             Request::ChangeModel { install } => self.change_model(install, cx),
+            Request::CheckAi
+            | Request::ToggleAi(_)
+            | Request::AiHarness { .. }
+            | Request::CycleAiHarness { .. }
+            | Request::ConfirmAi
+            | Request::TurnOffAi => self.ai_request(request, cx),
         }
     }
 
@@ -1835,6 +1846,7 @@ const MAX_BINDING_ROWS: f32 = 9.;
 const IDENTITY_ROW_HEIGHT: f32 = 48.;
 const INDEX_FOOTER_HEIGHT: f32 = 21.;
 const SEARCH_SUMMARY_HEIGHT: f32 = 70.;
+const AI_CONFIRM_HEIGHT: f32 = 232.;
 const VALUE_TEXT_SIZE: f32 = 13.;
 const VALUE_ROW_PADDING: f32 = 10.;
 const NOTE_LINE_HEIGHT: f32 = 15.;
@@ -1894,7 +1906,7 @@ pub(super) fn card_height(nav: &nav::Nav, room: f32, narrow: bool, font_size: f3
                     Section::Accounts if nav.availability.identity_count > 0 => {
                         28. + nav.availability.identity_count as f32 * IDENTITY_ROW_HEIGHT
                     }
-                    Section::Search => SEARCH_SUMMARY_HEIGHT,
+                    Section::Search | Section::Ai => SEARCH_SUMMARY_HEIGHT,
                     _ => 0.,
                 }
         }
@@ -1902,6 +1914,12 @@ pub(super) fn card_height(nav: &nav::Nav, room: f32, narrow: bool, font_size: f3
         Page::ConfirmAccountRemoval { .. } => 98.,
         Page::ConfirmModel { install: true } if narrow => 445.,
         Page::ConfirmModel { .. } => 370.,
+        // Under 500 px the card narrows and wraps the statement and Read line.
+        Page::ConfirmAi { .. } => {
+            AI_CONFIRM_HEIGHT
+                + if nav.ai_confirm_note { 24. } else { 0. }
+                + if narrow { 30. } else { 0. }
+        }
         Page::IdentityImport => 54. + (nav.identity_candidates + 1) as f32 * IDENTITY_ROW_HEIGHT,
         Page::Bindings => unreachable!(),
     };
@@ -1936,12 +1954,15 @@ pub(super) fn card(
     } else {
         1.
     };
+    // The confirmation names the account it changes.
+    let ai_crumb = format!("AI · {}", session.account_email);
     let back = match page {
         Page::Index => None,
         Page::Section(_) => Some("Settings"),
         Page::Bindings => Some("Keymap"),
         Page::IdentityImport | Page::ConfirmAccountRemoval { .. } => Some("Accounts"),
         Page::ConfirmModel { .. } => Some("Search"),
+        Page::ConfirmAi { .. } => Some(ai_crumb.as_str()),
     };
     let account_name = view
         .removal
@@ -1968,6 +1989,7 @@ pub(super) fn card(
         Page::ConfirmAccountRemoval { delete: true, .. } => "Delete local mail?".into(),
         Page::ConfirmModel { install: true } => "Install local search model".into(),
         Page::ConfirmModel { install: false } => "Remove local search model".into(),
+        Page::ConfirmAi { feature } => ai::confirm_title(feature).into(),
     };
     let header = div()
         .h(px(HEADER_HEIGHT))
@@ -1990,7 +2012,10 @@ pub(super) fn card(
                         label.cursor_pointer().on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|inbox, _, _, cx| {
-                                if inbox.session.overlay == Overlay::Settings {
+                                // A confirmed AI choice holds the page until it saves.
+                                if inbox.session.overlay == Overlay::Settings
+                                    && !inbox.session.settings_nav.ai_confirm_busy
+                                {
                                     cx.stop_propagation();
                                     inbox.session.settings_nav.back();
                                     inbox.settings_view.reset_scroll();
@@ -2275,6 +2300,74 @@ pub(super) fn card(
                             opacity,
                             cx,
                         ));
+                } else if let Row::Ai(feature) = setting {
+                    let row_view =
+                        ai::row_view(&view.ai, view.harnesses.as_ref(), feature, width < 560.);
+                    // With nothing to run a feature, its value can't change.
+                    let runnable = !view.harnesses.as_ref().is_some_and(|harnesses| {
+                        harnesses.config.is_ok() && ai::options(Some(harnesses)).is_empty()
+                    });
+                    let opacity = if selected && runnable {
+                        motion::progress(view.chevrons.as_ref(), now)
+                    } else {
+                        0.
+                    };
+                    let blocked = row_view.state == ai::RowState::Blocked;
+                    control = control
+                        .py(px(VALUE_ROW_PADDING))
+                        // One line, so a long harness name never moves the rows below;
+                        // the reason nothing is sent reads as a warning.
+                        .child(
+                            row_label(theme, ai::label(feature), None::<String>, selected).child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(15.))
+                                    .truncate()
+                                    .when(blocked, |line| line.font_weight(FontWeight::SEMIBOLD))
+                                    .text_color(rgb(if blocked {
+                                        theme.error
+                                    } else if row_view.state == ai::RowState::On
+                                        && row_view.description.starts_with("Sends text off")
+                                    {
+                                        remote_tint(theme)
+                                    } else if selected {
+                                        theme.on_selection_dim
+                                    } else {
+                                        theme.dimmed
+                                    }))
+                                    .child(
+                                        if row_view.description == ai::BLOCKED_READ && !selected {
+                                            ai::BLOCKED_READ_SHORT.to_owned()
+                                        } else {
+                                            row_view.description.clone()
+                                        },
+                                    ),
+                            ),
+                        )
+                        .child(
+                            value_picker(
+                                theme,
+                                (index, selected, live),
+                                px(200.),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_center()
+                                    .child(ai_value(theme, &row_view, selected)),
+                                opacity,
+                                cx,
+                            )
+                            .max_w(gpui::relative(0.47)),
+                        );
+                } else if setting == Row::AiSearch {
+                    control = control
+                        .child(row_label(
+                            theme,
+                            "Semantic search",
+                            Some(ai::SEARCH),
+                            selected,
+                        ))
+                        .child(trailing(theme, "›", selected));
                 } else if setting == Row::PanelHarness {
                     let (label, detail) = view
                         .harnesses
@@ -2408,7 +2501,9 @@ pub(super) fn card(
                         | Row::EditConnection
                         | Row::ReconnectAccount
                         | Row::ResendChanges
-                        | Row::DiscardChanges => unreachable!(),
+                        | Row::DiscardChanges
+                        | Row::Ai(_)
+                        | Row::AiSearch => unreachable!(),
                     };
                     let suffix = if info {
                         div()
@@ -2458,6 +2553,19 @@ pub(super) fn card(
                         session.settings_nav.rows(section).next().is_some(),
                     ))
                 }
+                Section::Ai => Some(detail(
+                    theme,
+                    format!("For {}", session.account_email),
+                    if view.harnesses.as_ref().is_some_and(|harnesses| {
+                        harnesses.config.is_ok() && ai::options(Some(harnesses)).is_empty()
+                    }) {
+                        ai::INTRO_NO_HARNESS
+                    } else {
+                        ai::INTRO
+                    },
+                    false,
+                    true,
+                )),
                 _ => None,
             };
         }
@@ -2685,6 +2793,103 @@ pub(super) fn card(
                             label,
                             key,
                             false,
+                            true,
+                            live,
+                            cx,
+                        ))
+                    }),
+            );
+        }
+        Page::ConfirmAi { feature } => {
+            let options = ai::options(view.harnesses.as_ref());
+            let chosen = view.ai.chosen(&options);
+            let line = |text: String, dim: bool| {
+                div()
+                    .px(px(10.))
+                    .py(px(3.))
+                    .text_size(px(13.))
+                    .line_height(px(19.))
+                    .when(dim, |line| line.text_color(rgb(theme.dimmed)))
+                    .child(text)
+            };
+            body = match chosen {
+                Some(option) => body
+                    .child(
+                        row(theme, 0, true, false, SECTION_ROW_HEIGHT, cx)
+                            .py(px(VALUE_ROW_PADDING))
+                            .child(row_label(theme, "Harness", Some(ai::HARNESS_NOTE), true))
+                            .child(value_picker(
+                                theme,
+                                (0, true, live),
+                                px(200.),
+                                div().flex_1().min_w_0().text_center().child(ai_value(
+                                    theme,
+                                    &ai::RowView {
+                                        state: ai::RowState::On,
+                                        description: String::new(),
+                                        value: option.name.clone(),
+                                        detail: Some(ai::option_detail(option).into()),
+                                    },
+                                    true,
+                                )),
+                                1.,
+                                cx,
+                            )),
+                    )
+                    .child(line(ai::statement(feature, option), false).pt(px(space::MD)))
+                    .child(line(ai::destination(option.locality).into(), false).when(
+                        option.locality == fell_api::ai::Locality::Remote,
+                        |line| {
+                            line.font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(remote_tint(theme)))
+                        },
+                    ))
+                    // Read covers the whole mailbox; for a remote harness that
+                    // carries the same weight as mail leaving the computer.
+                    .children(view.ai.read_note(option).map(|note| {
+                        line(note, false).when(
+                            option.locality == fell_api::ai::Locality::Remote,
+                            |line| {
+                                line.font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(remote_tint(theme)))
+                            },
+                        )
+                    }))
+                    .child(line(ai::NEVER_SENT.into(), true))
+                    .child(line(ai::KEPT_LOCALLY.into(), true)),
+                None => body.child(line(ai::NO_HARNESS.into(), false).text_color(rgb(theme.error))),
+            };
+            footer = Some(
+                div()
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .gap(px(space::SM))
+                    .p(px(space::MD))
+                    .border_t_1()
+                    .border_color(rgb(theme.border))
+                    .child(confirm_button(theme, "Cancel", false, live, cx))
+                    // A blocked feature that is on can be turned off from here.
+                    .when(session.settings_nav.ai_confirm_on, |footer| {
+                        footer.child(account_button(
+                            theme,
+                            "turn-off-ai",
+                            "Turn off · d",
+                            KeyId::Char(nav::TURN_OFF_AI_KEY),
+                            false,
+                            false,
+                            live,
+                            cx,
+                        ))
+                    })
+                    .when_some(chosen, |footer, option| {
+                        footer.child(confirm_button(
+                            theme,
+                            if view.ai.read_note(option).is_some() {
+                                "Turn on and allow Read  ·  y"
+                            } else {
+                                "Turn on  ·  y"
+                            },
                             true,
                             live,
                             cx,
@@ -3109,6 +3314,61 @@ fn value_column_width(
 /// Room under a two-line harness value.
 const DETAIL_PAD_PX: f32 = space::XS;
 
+/// Mail leaving the computer: warmer than the star colour, short of an error.
+fn remote_tint(theme: &theme::Theme) -> u32 {
+    theme::mix(theme.star, theme.error, 0.35)
+}
+
+/// An AI feature's value: Off is quiet, On is the harness in the accent colour,
+/// and a harness that can't run yet is marked as such.
+fn ai_value(theme: &theme::Theme, view: &ai::RowView, selected: bool) -> gpui::Div {
+    use ai::RowState;
+    let dim = if selected {
+        theme.on_selection_dim
+    } else {
+        theme.dimmed
+    };
+    let (color, weight) = match view.state {
+        RowState::On if selected => (theme.on_selection_accent, FontWeight::SEMIBOLD),
+        RowState::On => (theme.accent, FontWeight::SEMIBOLD),
+        RowState::Blocked => (theme.error, FontWeight::MEDIUM),
+        RowState::Off | RowState::Loading => (dim, FontWeight::NORMAL),
+    };
+    div()
+        .h(px((VALUE_TEXT_SIZE * 1.35).ceil()
+            + NOTE_LINE_HEIGHT
+            + DETAIL_PAD_PX))
+        .when(view.detail.is_some(), |value| value.pb(px(DETAIL_PAD_PX)))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .child(
+            div()
+                .text_size(px(VALUE_TEXT_SIZE))
+                .font_weight(weight)
+                .text_color(rgb(color))
+                .truncate()
+                .child(view.value.clone()),
+        )
+        .children(view.detail.clone().map(|detail| {
+            // Only a feature that is on and sending is tinted and bold.
+            let remote = detail.contains("remote") && view.state == RowState::On;
+            div()
+                .h(px(NOTE_LINE_HEIGHT))
+                .line_height(px(NOTE_LINE_HEIGHT))
+                .text_size(px(11.))
+                // Leaving the computer gets a quiet warm tint; local stays plain.
+                .text_color(rgb(match view.state {
+                    RowState::Blocked => theme.error,
+                    _ if remote => remote_tint(theme),
+                    _ => dim,
+                }))
+                .when(remote, |line| line.font_weight(FontWeight::SEMIBOLD))
+                .truncate()
+                .child(detail)
+        }))
+}
+
 fn harness_value(
     theme: &theme::Theme,
     label: &str,
@@ -3263,6 +3523,7 @@ fn confirm_button(
         .when(confirm, |button| {
             button
                 .bg(rgb(theme.selection))
+                .border_color(rgb(theme.accent))
                 .text_color(rgb(theme.on_selection))
         })
         .when(live, |button| {

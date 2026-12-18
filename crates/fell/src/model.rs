@@ -2694,6 +2694,46 @@ impl Session {
                 ..Step::default()
             };
         }
+        // A confirmed choice is saving: it can't be cancelled half-way.
+        if matches!(self.settings_nav.page, Page::ConfirmAi { .. })
+            && self.settings_nav.ai_confirm_busy
+        {
+            return Step::default();
+        }
+        if key == KeyId::Char(settings::OPEN_AGENTS_KEY)
+            && matches!(
+                self.settings_nav.page,
+                Page::Section(Section::Ai) | Page::ConfirmAi { .. }
+            )
+        {
+            return self.run(Action::Agents, page_rows);
+        }
+        if let Page::ConfirmAi { .. } = self.settings_nav.page {
+            // Only y turns a feature on, so a stray Enter never sends mail anywhere.
+            let request = match key {
+                KeyId::Char('y') => Some(Request::ConfirmAi),
+                KeyId::Char(settings::TURN_OFF_AI_KEY) if self.settings_nav.ai_confirm_on => {
+                    Some(Request::TurnOffAi)
+                }
+                KeyId::Char('n') | KeyId::Escape => {
+                    self.settings_nav.back();
+                    None
+                }
+                KeyId::Char('h' | 'l') | KeyId::Left | KeyId::Right => {
+                    Some(Request::CycleAiHarness {
+                        backwards: matches!(key, KeyId::Char('h') | KeyId::Left),
+                    })
+                }
+                KeyId::Char(':') | KeyId::CtrlShiftP => {
+                    return self.run(Action::Palette, page_rows);
+                }
+                _ => None,
+            };
+            return Step {
+                settings: request,
+                ..Step::default()
+            };
+        }
         if let Page::ConfirmModel { install } = self.settings_nav.page
             && matches!(key, KeyId::Char('y' | 'n') | KeyId::Escape)
         {
@@ -2772,6 +2812,7 @@ impl Session {
                             crate::settings::Edit::Cycle(preference, backwards),
                         )),
                         Some(Row::PanelHarness) => Some(Request::CycleHarness { backwards }),
+                        Some(Row::Ai(feature)) => Some(Request::AiHarness { feature, backwards }),
                         _ => None,
                     },
                     ..Step::default()
@@ -2849,6 +2890,8 @@ impl Session {
                 None
             }
             Row::ManageAgents => return self.run(Action::Agents, page_rows),
+            Row::Ai(feature) => Some(Request::ToggleAi(feature)),
+            Row::AiSearch => self.settings_nav.enter_section(settings::Section::Search),
         };
         Step {
             settings,
@@ -4030,6 +4073,9 @@ impl Session {
                     settings::Row::Value(_) => {}
                     settings::Row::PanelHarness => {
                         step.settings = Some(settings::Request::CheckHarnesses);
+                    }
+                    settings::Row::Ai(_) => {
+                        step.settings = Some(settings::Request::CheckAi);
                     }
                     _ => return self.activate_setting(row, page_rows),
                 }
