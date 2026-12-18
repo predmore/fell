@@ -177,7 +177,7 @@ pub(crate) fn purge_summaries(conn: &Connection, account: &AccountId) -> Result<
     Ok(deleted)
 }
 
-fn purge_revision(conn: &Connection, account: &AccountId) -> Result<Option<[u8; 16]>> {
+pub(crate) fn purge_revision(conn: &Connection, account: &AccountId) -> Result<Option<[u8; 16]>> {
     Ok(conn
         .query_row(
             "SELECT revision FROM ai_summary_purge WHERE account_id = ?1",

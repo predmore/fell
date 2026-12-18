@@ -98,12 +98,21 @@ impl Store {
 
     /// The account's ledger, newest first.
     pub fn ai_task_ledger(&self, account: &AccountId, limit: usize) -> Result<Vec<AiLedgerEntry>> {
+        // Skip rows from a newer Fell before the limit, so they can't hide older ones.
+        let known = AiFeature::ALL.map(AiFeature::as_str).join(",");
         let mut stmt = self.conn.prepare_cached(
             "SELECT sent_unix, feature, harness_id, locality, message_count
-             FROM ai_task_ledger WHERE account_id = ?1 ORDER BY id DESC LIMIT ?2",
+             FROM ai_task_ledger
+             WHERE account_id = ?1
+               AND instr(',' || ?3 || ',', ',' || feature || ',') > 0
+             ORDER BY id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(
-            params![account.as_str(), i64::try_from(limit).unwrap_or(i64::MAX)],
+            params![
+                account.as_str(),
+                i64::try_from(limit).unwrap_or(i64::MAX),
+                known
+            ],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -117,7 +126,6 @@ impl Store {
         let mut entries = Vec::new();
         for row in rows {
             let (sent_unix, feature, harness_id, locality, message_count) = row?;
-            // Rows from a newer Fell with features this build doesn't know are skipped.
             let Some(feature) = parse_feature(&feature) else {
                 continue;
             };
@@ -248,6 +256,67 @@ mod tests {
         assert_eq!(ledger.len() as i64, KEEP_PER_ACCOUNT);
         assert_eq!(ledger[0].sent_unix, KEEP_PER_ACCOUNT + 4);
         assert_eq!(ledger.last().unwrap().sent_unix, 5);
+    }
+
+    #[test]
+    fn rows_from_a_newer_fell_do_not_hide_older_ones() {
+        let store = Store::open_in_memory().unwrap();
+        let work = account("work");
+        store.upsert_account(&work).unwrap();
+        store
+            .record_ai_task(&work.id, &entry(1, AiFeature::Summary))
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO ai_task_ledger
+                 (account_id, sent_unix, feature, harness_id, locality, message_count)
+                 VALUES (?1, 2, 'future_feature', 'codex', 'remote', 1)",
+                [work.id.as_str()],
+            )
+            .unwrap();
+        let ledger = store.ai_task_ledger(&work.id, 1).unwrap();
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(ledger[0].sent_unix, 1);
+    }
+
+    #[test]
+    fn a_triage_result_captured_before_a_purge_is_dropped() {
+        use crate::triage_suggestions::{TriageCategory, TriageClassification, TriagePriority};
+        let store = Store::open_in_memory().unwrap();
+        let work = account("work");
+        store.upsert_account(&work).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages (
+                     account_id, message_id, remote_id, thread_id, references_header,
+                     from_email, subject, date_unix, snippet, folders
+                 ) VALUES (?1, 'm1', 'm1', 't1', '', 'sender@example.test', 'Notes', 100, '', 'INBOX')",
+                [work.id.as_str()],
+            )
+            .unwrap();
+        let thread = crate::ThreadId("t1".into());
+        let classification = TriageClassification {
+            category: TriageCategory::Work,
+            priority: TriagePriority::Normal,
+            needs_reply: false,
+        };
+        let before = store.triage_snapshot(&work.id, &thread).unwrap().unwrap();
+        store.purge_ai_data(&work.id).unwrap();
+        assert_eq!(
+            store
+                .record_triage_classification(&before, classification, "codex", 1)
+                .unwrap(),
+            None
+        );
+        let after = store.triage_snapshot(&work.id, &thread).unwrap().unwrap();
+        assert!(
+            store
+                .record_triage_classification(&after, classification, "codex", 2)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

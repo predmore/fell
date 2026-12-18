@@ -107,6 +107,8 @@ pub struct TriageSnapshot {
     account: AccountId,
     thread: ThreadId,
     message_set_hash: [u8; 32],
+    /// The account's AI data purge revision; a purge since capture drops the result.
+    purge: Option<[u8; 16]>,
 }
 
 /// A same-thread context and the storage snapshot it describes.
@@ -162,15 +164,15 @@ impl Store {
         account: &AccountId,
         thread: &ThreadId,
     ) -> Result<Option<TriageSnapshot>> {
-        Ok(
-            message_set_hash(self.connection(), account, thread)?.map(|message_set_hash| {
-                TriageSnapshot {
-                    account: account.clone(),
-                    thread: thread.clone(),
-                    message_set_hash,
-                }
-            }),
-        )
+        let Some(message_set_hash) = message_set_hash(self.connection(), account, thread)? else {
+            return Ok(None);
+        };
+        Ok(Some(TriageSnapshot {
+            account: account.clone(),
+            thread: thread.clone(),
+            message_set_hash,
+            purge: crate::thread_summary::purge_revision(self.connection(), account)?,
+        }))
     }
 
     /// Record classification metadata. If the message set or body fingerprints
@@ -314,6 +316,7 @@ impl Store {
         let tx = immediate_transaction(self.connection())?;
         if message_set_hash(&tx, &snapshot.account, &snapshot.thread)?
             != Some(snapshot.message_set_hash)
+            || crate::thread_summary::purge_revision(&tx, &snapshot.account)? != snapshot.purge
         {
             return Ok(None);
         }
