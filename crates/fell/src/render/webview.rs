@@ -3446,6 +3446,24 @@ mod tests {
                     );
                 }
             }
+            // The estimate agrees with WebKit wherever the heading opens the
+            // mail or follows bare text: its error is a paragraph's.
+            let error = |source: &str| {
+                let (snapshot, estimate) = heights(source);
+                estimate - snapshot
+            };
+            let reference = error("<p>Meet at the pier.</p>");
+            for source in [
+                format!("<div dir='ltr'>Plans.{heading}<p>Meet at the pier.</p></div>"),
+                format!("<blockquote>{heading}<p>Meet at the pier.</p></blockquote>"),
+                format!("<pre>{heading}</pre><p>Meet at the pier.</p>"),
+            ] {
+                assert!(
+                    (error(&source) - reference).abs() <= 1.,
+                    "{tag} {source}: {} vs {reference}",
+                    error(&source)
+                );
+            }
             // In a zero-size wrapper the heading still paints at the reader's
             // size, and the estimate reserves it. A sender's size the
             // estimate can't read is never shrunk to the reader's.

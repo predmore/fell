@@ -479,7 +479,7 @@ impl WebMail {
                      hr {{ border: 0; border-top: 1px solid #{:06x}; }}
                      :where(p, ul, ol) {{ margin-block: 0 {paragraph_gap}px; }}
                      :where(h1, h2, h3, h4, h5, h6) {{ margin-block: {paragraph_gap}px {heading_gap}px; }}
-                     :where(body > :first-child > :is(h1, h2, h3, h4, h5, h6):first-child, body > :first-child > :first-child > :is(h1, h2, h3, h4, h5, h6):first-child) {{ margin-block-start: 0; }}
+                     :where([data-fell-reader-opening]) {{ margin-block-start: 0; }}
                      :where(:is(p, ul, ol, h1, h2, h3, h4, h5, h6):last-child) {{ margin-block-end: 0; }}
                      :where([data-fell-reader-list-intro], [data-fell-reader-prose]:not(body[data-fell-collapsed] [data-fell-folded]) + :is(ul, ol)) {{ margin-block-start: {paragraph_gap}px; }}
                      :where([data-fell-reader-compact-list]) {{ padding-inline-start: {READER_LIST_INDENT}px; }}
@@ -957,6 +957,38 @@ fn hide_reader_spacer(node: ego_tree::NodeRef<'_, scraper::node::Node>, depth: u
         || !node.next_siblings().any(|sibling| reader_content(&sibling))
 }
 
+/// A heading that opens the mail: nothing but whitespace before it, in the
+/// body or the first wrapper or two around the message, as Gmail writes
+/// `<div dir="ltr">`. The reader starts it at the top, as the native reader
+/// does its first block. Text before it keeps the paragraph gap, which CSS
+/// `:first-child` can't see.
+fn opens_mail(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> bool {
+    use scraper::node::Node;
+    let mut at = node;
+    for _ in 0..3 {
+        let content_before = at.prev_siblings().any(|sibling| match sibling.value() {
+            Node::Element(element) => !stripped_element(element.name()),
+            Node::Text(text) => !text.trim().is_empty(),
+            _ => false,
+        });
+        if content_before {
+            return false;
+        }
+        let Some(parent) = at.parent() else {
+            return false;
+        };
+        if parent
+            .value()
+            .as_element()
+            .is_some_and(|parent| parent.name() == "body")
+        {
+            return true;
+        }
+        at = parent;
+    }
+    false
+}
+
 fn reader_prose_before_list(node: ego_tree::NodeRef<'_, scraper::node::Node>, depth: u32) -> bool {
     node.value().as_element().is_some_and(|element| {
         element.name() == "div"
@@ -1274,6 +1306,12 @@ fn serialize_node(
             if prepared_page && reader_prose_before_list(node, depth) {
                 out.push_str(" data-fell-reader-prose");
             }
+            if prepared_page
+                && matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                && opens_mail(node)
+            {
+                out.push_str(" data-fell-reader-opening");
+            }
             if let Some(page) = images.as_mut()
                 && matches!(name, "ul" | "ol")
             {
@@ -1348,6 +1386,7 @@ fn serialize_node(
                         | "data-fell-reader-compact-list"
                         | "data-fell-reader-bullet"
                         | "data-fell-reader-list-intro"
+                        | "data-fell-reader-opening"
                         | "data-fell-reader-list-continuation"
                         | "data-fell-reader-decimal"
                         | "data-fell-reader-root-list"
@@ -2917,10 +2956,38 @@ mod tests {
                 "{wrap}"
             );
         }
+        let page =
+            |html: &str| WebMail::prepare(html).page_with_style("light", Some(&style), |_| None);
+        assert!(page("<h2>Harbour</h2>").contains(":where([data-fell-reader-opening])"));
         assert!(
-            WebMail::prepare("<h2>Harbour</h2>")
-                .page_with_style("light", Some(&style), |_| None)
-                .contains("body > :first-child > :is(h1, h2, h3, h4, h5, h6):first-child")
+            page("<div dir='ltr'><h2>Harbour</h2></div>").contains("<h2 data-fell-reader-opening")
+        );
+        // Text before it, even bare in the wrapper, keeps the gap above.
+        for html in [
+            "<div dir='ltr'>Plans.<h2>Harbour</h2></div>",
+            "Plans.<div><h2>Harbour</h2></div>",
+            "<div><span>Plans.</span><h2>Harbour</h2></div>",
+        ] {
+            assert!(!page(html).contains("data-fell-reader-opening>"), "{html}");
+            assert!(
+                !page(html).contains("<h2 data-fell-reader-opening"),
+                "{html}"
+            );
+        }
+        assert!(
+            (estimate("<div dir='ltr'>Plans.<h2>Harbour walk</h2></div>")
+                - estimate(&format!("<div dir='ltr'>Plans.{flat}</div>"))
+                - 15.)
+                .abs()
+                < 0.01
+        );
+        // A quote that opens the mail starts at the top too.
+        assert!(
+            (estimate("<blockquote><h2>Harbour walk</h2><p>Plans.</p></blockquote>")
+                - estimate(&format!("<blockquote>{flat}<p>Plans.</p></blockquote>"))
+                - 15. * READER_HEADING_GAP_BELOW)
+                .abs()
+                < 0.01
         );
         // A heading after text in another wrapper keeps its gap.
         assert!(

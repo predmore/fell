@@ -2429,33 +2429,21 @@ impl Layout {
             Some(ReaderMargin::ParagraphGap)
         } else if paragraph {
             Some(ReaderMargin::Fixed(0.))
+        } else if node
+            .parent()
+            .and_then(|parent| parent.value().as_element())
+            .is_some_and(|parent| parent.name() == "body")
+            && node
+                .prev_siblings()
+                .all(|sibling| sibling.value().as_element().is_none())
+        {
+            // `body > :first-child` has no top margin: the mail starts at the
+            // top, as the native reader's first block does.
+            Some(ReaderMargin::Fixed(0.))
         } else if heading {
-            // A paragraph gap above, as before a paragraph, but none at the
-            // top of the mail: `body > :first-child` has no top margin.
-            // That covers a heading inside the first wrapper or two, as
-            // Gmail writes `<div dir="ltr">` around the whole message.
-            let first = |node: ego_tree::NodeRef<'_, Node>| {
-                node.prev_siblings()
-                    .all(|sibling| sibling.value().as_element().is_none())
-            };
-            let mut at = node;
-            let mut opens_body = false;
-            for _ in 0..3 {
-                let Some(parent) = at.parent() else { break };
-                if !first(at) {
-                    break;
-                }
-                if parent
-                    .value()
-                    .as_element()
-                    .is_some_and(|parent| parent.name() == "body")
-                {
-                    opens_body = true;
-                    break;
-                }
-                at = parent;
-            }
-            Some(if opens_body {
+            // A paragraph gap above, as before a paragraph, but none for a
+            // heading that opens the mail inside a wrapper or two.
+            Some(if element.attr("data-fell-reader-opening").is_some() {
                 ReaderMargin::Fixed(0.)
             } else {
                 ReaderMargin::ParagraphGap
