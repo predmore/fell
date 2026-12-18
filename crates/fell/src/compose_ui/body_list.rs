@@ -572,6 +572,14 @@ impl BodyList {
             || draft_changed
             || state.viewport != viewport;
         state.revision = snapshot.revision;
+        // GPUI drops every row's height estimate when the list's width
+        // changes, including its first layout. Restore it on the next frame,
+        // which the viewport probe requests.
+        if state.viewport.width != viewport.width {
+            self.list
+                .clone()
+                .with_uniform_item_height(ESTIMATED_ROW_HEIGHT);
+        }
         state.viewport = viewport;
         if follow {
             state.glide = None;

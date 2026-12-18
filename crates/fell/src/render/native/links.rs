@@ -110,13 +110,13 @@ pub(super) fn capture_links(paint: impl FnOnce()) -> Vec<CachedLink> {
     CAPTURE.replace(previous).unwrap_or_default()
 }
 
-/// Zero-size elements that keep Tab stops for `links` while their row is
-/// not built. Paint them where the row would paint.
-pub(super) fn tab_stops(links: &[CachedLink]) -> gpui::AnyElement {
+/// Zero-size elements that keep Tab stops for `links` while their rows are
+/// not built. Paint them where those rows would paint.
+pub(super) fn tab_stops<'a>(links: impl IntoIterator<Item = &'a CachedLink>) -> gpui::AnyElement {
     gpui::div()
         .children(
             links
-                .iter()
+                .into_iter()
                 .map(|link| gpui::div().track_focus(&link.state.handle)),
         )
         .into_any_element()
