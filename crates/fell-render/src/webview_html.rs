@@ -518,7 +518,7 @@ impl WebMail {
                      [data-fell-reader-extra-break] {{ display: none; }}
                      [data-fell-reader-spacer] {{ height: {paragraph_gap}px; margin: 0; overflow: hidden; }}
                      [data-fell-reader-spacer=\"hidden\"] {{ display: none; }}
-                     body > :first-child:where(:not([data-fell-reader-list-intro])), p:first-child {{ margin-top: 0; }}
+                     body > :first-child:where(:not([data-fell-reader-list-intro], h1, h2, h3, h4, h5, h6)), p:first-child {{ margin-top: 0; }}
                      div:has(> br:only-child:where(:not([data-fell-folded]))) {{ min-height: {paragraph_gap}px; }}",
                     text.link,
                     text.border,
@@ -965,7 +965,8 @@ fn hide_reader_spacer(node: ego_tree::NodeRef<'_, scraper::node::Node>, depth: u
 fn opens_mail(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> bool {
     use scraper::node::Node;
     let mut at = node;
-    for _ in 0..3 {
+    let mut wrappers = 0;
+    loop {
         let content_before = at.prev_siblings().any(|sibling| match sibling.value() {
             Node::Element(element) => !stripped_element(element.name()),
             Node::Text(text) => !text.trim().is_empty(),
@@ -974,19 +975,22 @@ fn opens_mail(node: ego_tree::NodeRef<'_, scraper::node::Node>) -> bool {
         if content_before {
             return false;
         }
-        let Some(parent) = at.parent() else {
+        let Some(parent) = at.parent().filter(|parent| parent.value().is_element()) else {
             return false;
         };
-        if parent
-            .value()
-            .as_element()
-            .is_some_and(|parent| parent.name() == "body")
-        {
-            return true;
+        match parent.value().as_element().map(|parent| parent.name()) {
+            Some("body") => return true,
+            // The serializer unwraps these, so they are not wrappers.
+            Some("form" | "noscript" | "object") => {}
+            _ => {
+                wrappers += 1;
+                if wrappers > 2 {
+                    return false;
+                }
+            }
         }
         at = parent;
     }
-    false
 }
 
 fn reader_prose_before_list(node: ego_tree::NodeRef<'_, scraper::node::Node>, depth: u32) -> bool {
@@ -2965,6 +2969,7 @@ mod tests {
         // Text before it, even bare in the wrapper, keeps the gap above.
         for html in [
             "<div dir='ltr'>Plans.<h2>Harbour</h2></div>",
+            "Plans.<h2>Harbour</h2>",
             "Plans.<div><h2>Harbour</h2></div>",
             "<div><span>Plans.</span><h2>Harbour</h2></div>",
         ] {
@@ -2980,6 +2985,16 @@ mod tests {
                 - 15.)
                 .abs()
                 < 0.01
+        );
+        assert!(
+            (estimate("Plans.<h2>Harbour walk</h2>") - estimate(&format!("Plans.{flat}")) - 15.)
+                .abs()
+                < 0.01
+        );
+        // The serializer unwraps a form, so it is not a wrapper.
+        assert!(
+            page("<form><div><div><h2>Harbour</h2></div></div></form>")
+                .contains("<h2 data-fell-reader-opening")
         );
         // A quote that opens the mail starts at the top too.
         assert!(

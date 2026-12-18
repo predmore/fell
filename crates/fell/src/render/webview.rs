@@ -3455,6 +3455,7 @@ mod tests {
             let reference = error("<p>Meet at the pier.</p>");
             for source in [
                 format!("<div dir='ltr'>Plans.{heading}<p>Meet at the pier.</p></div>"),
+                format!("Plans.{heading}<p>Meet at the pier.</p>"),
                 format!("<blockquote>{heading}<p>Meet at the pier.</p></blockquote>"),
                 format!("<pre>{heading}</pre><p>Meet at the pier.</p>"),
             ] {

@@ -2429,16 +2429,19 @@ impl Layout {
             Some(ReaderMargin::ParagraphGap)
         } else if paragraph {
             Some(ReaderMargin::Fixed(0.))
-        } else if node
-            .parent()
-            .and_then(|parent| parent.value().as_element())
-            .is_some_and(|parent| parent.name() == "body")
+        } else if !heading
+            && node
+                .parent()
+                .and_then(|parent| parent.value().as_element())
+                .is_some_and(|parent| parent.name() == "body")
             && node
                 .prev_siblings()
                 .all(|sibling| sibling.value().as_element().is_none())
         {
             // `body > :first-child` has no top margin: the mail starts at the
-            // top, as the native reader's first block does.
+            // top, as the native reader's first block does. A heading opens
+            // the mail only with nothing but whitespace before it, which
+            // `:first-child` can't see; the serializer marks that one.
             Some(ReaderMargin::Fixed(0.))
         } else if heading {
             // A paragraph gap above, as before a paragraph, but none for a
