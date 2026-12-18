@@ -1845,7 +1845,7 @@ const MAX_BINDING_ROWS: f32 = 9.;
 const IDENTITY_ROW_HEIGHT: f32 = 48.;
 const INDEX_FOOTER_HEIGHT: f32 = 21.;
 const SEARCH_SUMMARY_HEIGHT: f32 = 70.;
-const AI_CONFIRM_HEIGHT: f32 = 226.;
+const AI_CONFIRM_HEIGHT: f32 = 250.;
 const VALUE_TEXT_SIZE: f32 = 13.;
 const VALUE_ROW_PADDING: f32 = 10.;
 const NOTE_LINE_HEIGHT: f32 = 15.;
@@ -2293,7 +2293,11 @@ pub(super) fn card(
                         ));
                 } else if let Row::Ai(feature) = setting {
                     let row_view = ai::row_view(&view.ai, view.harnesses.as_ref(), feature);
-                    let opacity = if selected {
+                    // With nothing to run a feature, its value can't change.
+                    let runnable = !view.harnesses.as_ref().is_some_and(|harnesses| {
+                        harnesses.config.is_ok() && ai::options(Some(harnesses)).is_empty()
+                    });
+                    let opacity = if selected && runnable {
                         motion::progress(view.chevrons.as_ref(), now)
                     } else {
                         0.
@@ -2811,6 +2815,13 @@ pub(super) fn card(
                             )),
                     )
                     .child(line(ai::statement(feature, option), false).pt(px(space::MD)))
+                    .child(line(ai::destination(option.locality).into(), false).when(
+                        option.locality == fell_api::ai::Locality::Remote,
+                        |line| {
+                            line.font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme.error))
+                        },
+                    ))
                     .children(view.ai.read_note(option).map(|note| line(note, false)))
                     .child(line(ai::NEVER_SENT.into(), true))
                     .child(line(ai::KEPT_LOCALLY.into(), true)),
@@ -3458,6 +3469,7 @@ fn confirm_button(
         .when(confirm, |button| {
             button
                 .bg(rgb(theme.selection))
+                .border_color(rgb(theme.accent))
                 .text_color(rgb(theme.on_selection))
         })
         .when(live, |button| {

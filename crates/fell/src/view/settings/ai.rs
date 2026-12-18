@@ -119,22 +119,20 @@ fn what_is_sent(feature: AiFeature) -> &'static str {
 
 /// The confirmation's plain statement of where mail goes.
 pub(super) fn statement(feature: AiFeature, option: &HarnessOption) -> String {
-    let what = what_is_sent(feature);
-    match option.locality {
-        Locality::Remote => format!(
-            "Fell sends {what} to {}. It leaves this computer.",
-            option.name
-        ),
-        Locality::Local => format!(
-            "Fell sends {what} to {}, which you set up to run on this computer.",
-            option.name
-        ),
+    format!("Fell sends {} to {}.", what_is_sent(feature), option.name)
+}
+
+/// Where the text goes, shown on its own line; leaving the computer is the warning.
+pub(super) fn destination(locality: Locality) -> &'static str {
+    match locality {
+        Locality::Remote => "It leaves this computer.",
+        Locality::Local => "It stays on this computer, as you set up this harness to run.",
     }
 }
 
 pub(super) const INTRO: &str = "Each feature stays off until you turn it on here.";
 pub(super) const INTRO_NO_HARNESS: &str =
-    "No harness is installed, so nothing can be turned on yet. a opens Agents.";
+    "No harness is installed, so nothing can be turned on yet. Press a for Agents.";
 pub(super) const SEARCH: &str = "Uses the local model, so mail never leaves this computer.";
 pub(super) const NEVER_SENT: &str = "Never sent: attachment files, passwords or other credentials.";
 pub(super) const KEPT_LOCALLY: &str = "Fell keeps the results in this mailbox on this computer.";
@@ -178,7 +176,16 @@ pub(super) fn row_view(
     }
     let settings = state.features.get(&feature).cloned().unwrap_or_default();
     if !settings.enabled {
-        return view(RowState::Off, blurb(feature).into(), "Off", None);
+        // Off still says where it would send, so turning it on holds no surprise.
+        let detail = harnesses.and_then(|harnesses| {
+            let options = options(Some(harnesses));
+            let chosen = options
+                .iter()
+                .find(|option| option.id == settings.harness_override)
+                .or(options.first())?;
+            Some(off_detail(chosen.locality))
+        });
+        return view(RowState::Off, blurb(feature).into(), "Off", detail);
     }
     let Some(HarnessSettings {
         config: Ok(config),
@@ -195,7 +202,7 @@ pub(super) fn row_view(
     let Some(id) = settings.harness_override.as_deref().or(config.selected()) else {
         return view(
             RowState::Blocked,
-            "No panel harness is chosen. a opens Agents.".into(),
+            "No panel harness is chosen. Press a for Agents.".into(),
             "No harness",
             None,
         );
@@ -208,7 +215,7 @@ pub(super) fn row_view(
     else {
         return view(
             RowState::Blocked,
-            format!("{name} isn't installed. a opens Agents."),
+            format!("{name} isn't installed. Press a for Agents."),
             name,
             Some("not installed"),
         );
@@ -216,7 +223,7 @@ pub(super) fn row_view(
     if !state.readers.contains(id) {
         return view(
             RowState::Blocked,
-            format!("{name} can't read this mailbox. a opens Agents."),
+            format!("{name} can't read this mailbox. Press a for Agents."),
             name,
             Some(match locality {
                 Locality::Remote => "remote · needs Read",
@@ -224,17 +231,25 @@ pub(super) fn row_view(
             }),
         );
     }
+    // One line, so turning a feature on never moves the rows below.
     let (description, detail) = match locality {
         Locality::Remote => (
-            format!("Sends conversation text to {name}. It leaves this computer."),
+            "Conversation text leaves this computer.".to_owned(),
             "remote",
         ),
         Locality::Local => (
-            format!("Sends conversation text to {name} on this computer."),
+            "Conversation text stays on this computer.".to_owned(),
             "local",
         ),
     };
     view(RowState::On, description, name, Some(detail))
+}
+
+fn off_detail(locality: Locality) -> &'static str {
+    match locality {
+        Locality::Remote => "would be remote",
+        Locality::Local => "would be local",
+    }
 }
 
 /// The confirmation pill's second line.
@@ -440,7 +455,13 @@ impl Inbox {
         let reader = allow_read.clone();
         let reply = self.store.call(move |store| {
             if let Some(harness) = &reader {
-                let mut grant = store.agent_grant(&write, harness)?;
+                // Only Read is added; a disabled grant brings back no other scope.
+                let stored = store.agent_grant(&write, harness)?;
+                let mut grant = if stored.enabled {
+                    stored
+                } else {
+                    fell_core::AgentGrant::DISABLED
+                };
                 grant.enabled = true;
                 grant.read = true;
                 store.set_agent_grant(&write, harness, grant)?;
@@ -652,8 +673,7 @@ mod tests {
         );
         assert_eq!(
             statement,
-            "Fell sends the text of the conversation you summarize to Codex. \
-             It leaves this computer."
+            "Fell sends the text of the conversation you summarize to Codex."
         );
         // Claude Code isn't installed, so cycling skips it and wraps to the panel's.
         key(&mut app, window, KeyId::Char('l'));
@@ -687,7 +707,7 @@ mod tests {
             row(&mut app),
             RowView {
                 state: RowState::On,
-                description: "Sends conversation text to Codex. It leaves this computer.".into(),
+                description: "Conversation text leaves this computer.".into(),
                 value: "Codex".into(),
                 detail: Some("remote"),
             }
