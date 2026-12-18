@@ -21360,7 +21360,6 @@ mod tests {
         app: &mut gpui::TestAppContext,
         inbox: gpui::WindowHandle<super::Inbox>,
     ) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         // The store opens on its own thread, then reads the folder.
         let opened = |app: &mut gpui::TestAppContext| {
@@ -21382,21 +21381,13 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         // Both lanes: folder refreshes answer on the background lane.
-        let done = std::sync::Arc::new(AtomicUsize::new(0));
-        let (interactive, background) = (done.clone(), done.clone());
-        let barrier = inbox
-            .update(app, |inbox, _, _| {
-                (
-                    inbox.store.call(move |_| {
-                        interactive.fetch_add(1, Ordering::SeqCst);
-                    }),
-                    inbox.store.call_background(move |_| {
-                        background.fetch_add(1, Ordering::SeqCst);
-                    }),
-                )
-            })
+        let mut drained = inbox
+            .update(app, |inbox, _, _| inbox.store.drained())
             .unwrap();
-        while done.load(Ordering::SeqCst) < 2 {
+        while !drained
+            .iter_mut()
+            .all(|lane| matches!(lane.try_recv(), Ok(Some(())) | Err(_)))
+        {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the store never answered"
@@ -21405,7 +21396,6 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         app.run_until_parked();
-        drop(barrier);
     }
 
     pub(super) fn pending_inbox() -> (gpui::TestAppContext, gpui::WindowHandle<super::Inbox>) {
