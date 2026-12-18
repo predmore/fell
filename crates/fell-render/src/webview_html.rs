@@ -2747,6 +2747,33 @@ mod tests {
                     "{tag} at {size}px",
                 );
             }
+            // A heading in a zero-size wrapper still takes the reader's size,
+            // as WebKit paints it.
+            assert_eq!(
+                estimate(
+                    &format!("<div style='font-size:0'><h2 style='margin:0'>{words}</h2></div>"),
+                    size
+                ),
+                estimate(
+                    &format!("<div style='font-size:18px;line-height:1.25'>{words}</div>"),
+                    size,
+                ),
+                "zero-size wrapper at {size}px",
+            );
+            // A sender's size the estimate can't read is never taken for the
+            // reader's: `inherit` from a 30 px parent reserves at least that.
+            assert!(
+                estimate(
+                    &format!(
+                        "<div style='font-size:30px'><h2 style='margin:0;font-size:inherit'>{words}</h2></div>"
+                    ),
+                    size
+                ) >= estimate(
+                    &format!("<div style='font-size:30px;line-height:1.25'>{words}</div>"),
+                    size,
+                ),
+                "inherit at {size}px",
+            );
             // The sender's own heading size still wins.
             assert_eq!(
                 estimate(

@@ -3441,6 +3441,29 @@ mod tests {
                     );
                 }
             }
+            // In a zero-size wrapper the heading still paints at the reader's
+            // size, and the estimate reserves it. A sender's size the
+            // estimate can't read is never shrunk to the reader's.
+            let base = heights("<p>Meet at the pier.</p>");
+            let plain = heights(&format!("{heading}<p>Meet at the pier.</p>"));
+            let zero = heights(&format!(
+                "<div style='font-size:0'>{heading}</div><p>Meet at the pier.</p>"
+            ));
+            assert!(
+                zero.0 > base.0 + 1. && ((zero.0 - base.0) - (zero.1 - base.1)).abs() <= 1.,
+                "{tag} in a zero-size wrapper: {zero:?} vs {base:?}"
+            );
+            for sized in ["font-size:2rem", "font-size:inherit"] {
+                let source = format!(
+                    "<div style='font-size:30px'><{tag} style='{sized}'>Harbour walk</{tag}></div>\
+                     <p>Meet at the pier.</p>"
+                );
+                let authored = heights(&source);
+                assert!(
+                    authored.1 - plain.1 >= authored.0 - plain.0 - 1.,
+                    "{tag} {sized}: {authored:?} vs {plain:?}"
+                );
+            }
             // Above folded history, the heading ends what shows and keeps
             // nothing under it, in the snapshot and the estimate.
             let quote = "<div class='gmail_quote'><div>On Monday, Jo wrote:</div>\

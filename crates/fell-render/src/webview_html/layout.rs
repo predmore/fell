@@ -1680,12 +1680,15 @@ impl Font {
             })
             .flatten()
             .map(|level| super::READER_HEADING_SIZES[level]);
-        let default = reader_heading.unwrap_or(self.size * scale);
+        // Whether the sender sizes the element, even in a value the
+        // estimate can't read (`inherit`, `rem`, `smaller`).
+        let mut sized = false;
         let mut size: Option<(bool, Option<Length>)> = None;
         let mut line: Option<(bool, &str)> = None;
         let mut family: Option<(bool, &str)> = None;
         for declaration in style {
             let important = declaration.important;
+            sized |= matches!(declaration.name.as_str(), "font-size" | "font");
             match declaration.name.as_str() {
                 "font-size" if size.is_none_or(|(important, _)| !important) || important => {
                     size = Some((important, Length::parse(&declaration.value)));
@@ -1712,10 +1715,14 @@ impl Font {
                 _ => {}
             }
         }
+        // The sender's own size wins. Otherwise the reader's absolute size
+        // applies, even inside a zero-size parent, as it does in WebKit.
+        let reader_size = reader_heading.filter(|_| !sized);
+        let default = reader_size.unwrap_or(self.size * scale);
         let relative_size = self.relative_size
             && !matches!(size, Some((_, Some(Length::Px(_)))))
-            && !(reader_heading.is_some() && size.is_none_or(|(_, size)| size.is_none()));
-        let size = if zero {
+            && reader_size.is_none();
+        let size = if zero && reader_size.is_none() {
             0.
         } else {
             let size = size
