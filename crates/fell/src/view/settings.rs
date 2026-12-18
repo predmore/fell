@@ -1037,7 +1037,7 @@ impl Inbox {
                             .filter(|_| self.window_width >= crate::present::NARROW_WIDTH)
                             .map_or_else(
                                 || super::list_width(width, None, self.theme.ui_px),
-                                |(_, drawn)| drawn,
+                                |(_, _, drawn)| drawn,
                             );
                         let share = list / width;
                         Edit::CyclePaneSplit(

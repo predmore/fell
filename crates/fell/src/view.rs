@@ -1099,9 +1099,9 @@ struct Inbox {
     split: Option<f32>,
     /// The divider moving from its last drawn share to `split`.
     split_shift: Option<(f32, Transition)>,
-    /// The automatic list's drawn width and whether three panes showed,
-    /// last frame.
-    list_drawn: Option<(bool, f32)>,
+    /// Last frame: whether the agent panel was open, whether three panes
+    /// showed, and the automatic list's drawn width.
+    list_drawn: Option<(bool, bool, f32)>,
     /// The automatic list sliding from this width as the agent panel opens
     /// or closes beside it.
     list_slide: Option<(f32, Transition)>,
@@ -3418,8 +3418,12 @@ impl Inbox {
     /// slides instead of snapping as three panes come and go; the reader
     /// is laid out at its new width and travels with the list's edge.
     fn slide_list(&mut self, three: bool, target: f32, now: Instant) -> f32 {
+        // Only opening or closing the panel slides; a resize across the
+        // three-pane width shows the new layout at once, as other resizes do.
+        let open = self.session.agent_panel.open;
         if self.split.is_none()
-            && let Some((was_three, drawn)) = self.list_drawn
+            && let Some((was_open, was_three, drawn)) = self.list_drawn
+            && was_open != open
             && was_three != three
             && drawn != target
         {
@@ -3438,7 +3442,7 @@ impl Inbox {
                 target
             }
         };
-        self.list_drawn = Some((three, drawn));
+        self.list_drawn = Some((open, three, drawn));
         drawn
     }
 
@@ -5918,6 +5922,9 @@ impl Inbox {
             self.agent.mode_picker_dismiss_key = None;
         }
         self.recipient_click = None;
+        // A key shows the panes where the list slide is going, whichever
+        // pane takes the key.
+        self.list_slide = None;
         let started = Instant::now();
         self.web_mail.key_started(started);
         let key = key_from(&event.keystroke);
@@ -8933,7 +8940,7 @@ fn shell(
     (agent_panel, agent_mark, (mail_shift, panel_dx, list_panel_dx)): (
         Option<(bool, gpui::AnyElement)>,
         gpui::AnyElement,
-        (f32, f32, f32),
+        PaneShifts,
     ),
     window: &Window,
     cx: &mut Context<Inbox>,
@@ -10829,6 +10836,10 @@ fn leaving_list_rows(
     .left_0()
     .size_full()
 }
+
+/// How far the mail panes, the agent panel and (as the list slides beside
+/// it) the panel's slot are drawn from their places.
+type PaneShifts = (f32, f32, f32);
 
 /// The list's width beside the conversation in a window `width` wide.
 fn list_width(width: f32, split: Option<f32>, ui_px: f32) -> f32 {
