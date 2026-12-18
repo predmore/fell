@@ -20,6 +20,7 @@ Fell is a native Proton Mail client. The UI never talks to the network; it reads
 | Crate | Role |
 | --- | --- |
 | `fell-core` | Accounts, backend trait, sync, local SQLite store (FTS5 and a local body-embedding index), threading, search, send-confirmation types. No UI. |
+| `fell-embed-remote` | UI-free client for a user-chosen OpenAI-compatible `/v1/embeddings` endpoint, so `fell-core` stays network-free. Normalises the endpoint URL and allows plain HTTP only to loopback or LAN addresses after a confirmation. No chat or completion client. |
 | `fell-render` | Styled document shared by received HTML and Markdown compose. Chooses native or web view. No GPUI. |
 | `fell-confirm` | Sealed `InteractiveUi` (private field, not `Default`). Required to mint a send confirmation. The GPUI app depends on it; `fell-mcp` must not. |
 | `fell` | GPUI application. Owns the Wayland inbox, compose window, keymap, command palette and agent panel. Reads mailbox data through `fell-core` and mints send confirmations. |

@@ -2056,6 +2056,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fell-embed-remote"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "fell-mcp"
 version = "0.1.0"
 dependencies = [

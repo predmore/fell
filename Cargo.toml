@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/fell-core",
+    "crates/fell-embed-remote",
     "crates/fell-agent",
     "crates/fell-api",
     "crates/fell-render",
@@ -29,6 +30,7 @@ gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
 fell-agent = { path = "crates/fell-agent", version = "0.1.0" }
 fell-api = { path = "crates/fell-api", version = "0.1.0" }
 fell-core = { path = "crates/fell-core", version = "0.1.0" }
+fell-embed-remote = { path = "crates/fell-embed-remote", version = "0.1.0" }
 fell-render = { path = "crates/fell-render", version = "0.1.0" }
 fell-confirm = { path = "crates/fell-confirm", version = "0.1.0" }
 fell-version = { path = "crates/fell-version", version = "0.1.0" }
