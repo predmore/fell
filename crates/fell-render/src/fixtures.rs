@@ -39,6 +39,11 @@ const EMBEDDED: &[Embedded] = &[
         headers: include_str!("../fixtures/native-personal-complex.headers"),
     },
     Embedded {
+        name: "native-wrapping-headings",
+        html: include_str!("../fixtures/native-wrapping-headings.html"),
+        headers: include_str!("../fixtures/native-wrapping-headings.headers"),
+    },
+    Embedded {
         name: "native-personal-reply",
         html: include_str!("../fixtures/native-personal-reply.html"),
         headers: include_str!("../fixtures/native-personal-reply.headers"),
