@@ -253,6 +253,7 @@ fn ai_runner(fixture: &Fixture) -> impl AiRunner + '_ {
             launch: fixture.launch(),
             supervisor: None,
             context_mcp: None,
+            on_start: None,
         })
     })
 }
@@ -286,6 +287,61 @@ fn headless_task_collects_one_validated_answer() {
             let prompt = blocks[1]["text"].as_str().unwrap();
             assert!(prompt.contains("Output schema: "));
             assert!(prompt.contains(r#"{"thread_id":"thread-456"}"#));
+        },
+    );
+}
+
+#[test]
+fn on_start_runs_after_launch_and_its_error_stops_the_prompt() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    isolated(
+        "on_start_runs_after_launch_and_its_error_stops_the_prompt",
+        true,
+        |root| {
+            let turns = json!({"turns": [[message("{\"summary\": \"hi\"}")]]});
+            let started = std::sync::Arc::new(AtomicUsize::new(0));
+            let runner = |fixture: &Fixture, outcome: Result<(), AiError>| {
+                let started = started.clone();
+                let launch = fixture.launch();
+                AcpRunner::new(move |_: &AiTaskSpec| {
+                    let started = started.clone();
+                    Ok(AiLaunch {
+                        launch: launch.clone(),
+                        supervisor: None,
+                        context_mcp: None,
+                        on_start: Some(Box::new(move |live| {
+                            started.fetch_add(1, Ordering::SeqCst);
+                            live.check()?;
+                            outcome
+                        })),
+                    })
+                })
+            };
+
+            let fixture = Fixture::new(root, turns.clone());
+            assert!(runner(&fixture, Ok(())).run(ai_task()).is_ok());
+            assert_eq!(started.load(Ordering::SeqCst), 1);
+            assert_eq!(fixture.records("prompt").len(), 1);
+
+            let refused = root.join("refused");
+            fs::create_dir(&refused).unwrap();
+            let fixture = Fixture::new(&refused, turns.clone());
+            assert_eq!(
+                runner(&fixture, Err(AiError::RunnerFailed)).run(ai_task()),
+                Err(AiError::RunnerFailed)
+            );
+            assert_eq!(started.load(Ordering::SeqCst), 2);
+            // The fake agent may not have written its report before shutdown.
+            assert!(!fixture.report.exists() || fixture.records("prompt").is_empty());
+
+            // A task cancelled before launch finishes never reaches on_start.
+            let cancelled = root.join("cancelled");
+            fs::create_dir(&cancelled).unwrap();
+            let fixture = Fixture::new(&cancelled, turns);
+            let task = ai_task();
+            task.cancel.cancel();
+            assert_eq!(runner(&fixture, Ok(())).run(task), Err(AiError::Cancelled));
+            assert_eq!(started.load(Ordering::SeqCst), 2);
         },
     );
 }
@@ -349,6 +405,7 @@ fn headless_mail_task_offers_only_its_scoped_fell_mcp_server() {
                         context_hash: context_hash.clone(),
                         uses_panel_harness: true,
                     }),
+                    on_start: None,
                 })
             });
             let mut wrong_feature = ai_task();
@@ -514,6 +571,7 @@ fn headless_task_errors_are_fixed_and_fail_closed() {
                     launch,
                     supervisor: None,
                     context_mcp: None,
+                    on_start: None,
                 })
             });
             assert_eq!(missing.run(ai_task()), Err(AiError::HarnessMissing));

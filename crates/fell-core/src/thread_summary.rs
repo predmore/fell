@@ -156,23 +156,28 @@ impl Store {
     /// pending writes captured before the purge.
     pub fn purge_thread_summaries(&self, account: &AccountId) -> Result<usize> {
         let tx = begin_immediate(&self.conn)?;
-        let deleted = tx.execute(
-            "DELETE FROM ai_thread_summaries WHERE account_id = ?1",
-            [account.as_str()],
-        )?;
-        tx.execute(
-            "INSERT INTO ai_summary_purge (account_id, revision)
-             SELECT id, randomblob(16) FROM accounts WHERE id = ?1
-             ON CONFLICT(account_id) DO UPDATE SET revision = excluded.revision",
-            [account.as_str()],
-        )?;
+        let deleted = purge_summaries(&tx, account)?;
         self.seal_private_files()?;
         tx.commit()?;
         Ok(deleted)
     }
 }
 
-fn purge_revision(conn: &Connection, account: &AccountId) -> Result<Option<[u8; 16]>> {
+pub(crate) fn purge_summaries(conn: &Connection, account: &AccountId) -> Result<usize> {
+    let deleted = conn.execute(
+        "DELETE FROM ai_thread_summaries WHERE account_id = ?1",
+        [account.as_str()],
+    )?;
+    conn.execute(
+        "INSERT INTO ai_summary_purge (account_id, revision)
+         SELECT id, randomblob(16) FROM accounts WHERE id = ?1
+         ON CONFLICT(account_id) DO UPDATE SET revision = excluded.revision",
+        [account.as_str()],
+    )?;
+    Ok(deleted)
+}
+
+pub(crate) fn purge_revision(conn: &Connection, account: &AccountId) -> Result<Option<[u8; 16]>> {
     Ok(conn
         .query_row(
             "SELECT revision FROM ai_summary_purge WHERE account_id = ?1",

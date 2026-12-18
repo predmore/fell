@@ -168,6 +168,7 @@ fn run_acp(
             .and_then(|exe| exe.parent().map(|dir| dir.join("fell-mcp")))
             .filter(|path| path.is_file())
             .ok_or(AiError::RunnerFailed)?;
+        let note = store.launch_note(work, &config);
         Ok(AiLaunch {
             launch,
             supervisor: Some(fell_agent::SupervisorSpec {
@@ -180,6 +181,15 @@ fn run_acp(
                 context_hash: work.context_hash.clone(),
                 uses_panel_harness: work.uses_panel_harness(),
             }),
+            // The harness is running, so the thread text goes out next.
+            on_start: Some(Box::new(move |live| {
+                block_on(note.record(live))
+                    .map_err(|_| AiError::RunnerFailed)?
+                    .map_err(|error| match error {
+                        SummaryError::Runner(error) => error,
+                        _ => AiError::RunnerFailed,
+                    })
+            })),
         })
     });
     runner.run(task)

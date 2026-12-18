@@ -15,7 +15,7 @@ use futures::future::{self, Either, FutureExt, Shared};
 use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
-pub use acp_runner::{AcpRunner, AiContextMcp, AiLaunch};
+pub use acp_runner::{AcpRunner, AiContextMcp, AiLaunch, OnStart, TaskLiveness};
 pub use fell_api::ai::AiFeature;
 pub(super) use fell_api::ai::is_text_shaping_control;
 pub(crate) use queue::TaskSlot;

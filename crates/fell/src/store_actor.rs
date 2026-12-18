@@ -21,6 +21,7 @@ use fell_agent::{
 use fell_api::ai::{CachedThreadSummary, ThreadSummaryStatus};
 use fell_core::{
     AccountId, Error as CoreError, ListKey, MessageId, Result as CoreResult, Store, ThreadId,
+    ai_ledger::AiLedgerEntry,
     ai_policy::{AiDenial, AiFeature, AiFeatureSettings, AiPolicy},
     diagnostic,
     store::context::format_context_hash,
@@ -465,6 +466,37 @@ pub(crate) struct SummaryStore {
     lane: mpsc::Sender<Job>,
 }
 
+pub(crate) struct LaunchNote {
+    lane: mpsc::Sender<Job>,
+    account: AccountId,
+    entry: AiLedgerEntry,
+}
+
+impl LaunchNote {
+    /// Writes the row unless the task was cancelled or timed out while it waited.
+    pub fn record(
+        self,
+        live: fell_agent::ai::TaskLiveness,
+    ) -> oneshot::Receiver<Result<(), SummaryError>> {
+        let Self {
+            lane,
+            account,
+            mut entry,
+        } = self;
+        send(
+            &lane,
+            move |store| {
+                live.check().map_err(SummaryError::Runner)?;
+                entry.sent_unix = crate::present::now_unix();
+                store
+                    .record_ai_task(&account, &entry)
+                    .map_err(|_| SummaryError::Storage)
+            },
+            None,
+        )
+    }
+}
+
 pub(crate) enum PreparedSummary {
     Cached(CachedThreadSummary),
     Generate(SummaryWork),
@@ -594,6 +626,22 @@ impl SummaryStore {
             },
             None,
         )
+    }
+
+    /// The ledger row for a launch, written by [`LaunchNote::record`] once
+    /// the harness has started and before the prompt goes out.
+    pub fn launch_note(&self, work: &SummaryWork, config: &Config) -> LaunchNote {
+        LaunchNote {
+            lane: self.lane.clone(),
+            account: work.input.account().clone(),
+            entry: AiLedgerEntry {
+                sent_unix: 0,
+                feature: AiFeature::Summary,
+                harness_id: work.harness_id().to_owned(),
+                locality: config.locality(work.harness_id()).unwrap_or_default(),
+                message_count: u32::try_from(work.input.context().items.len()).unwrap_or(u32::MAX),
+            },
+        }
     }
 
     pub fn record(
@@ -1136,6 +1184,95 @@ pub(crate) mod tests {
             client.summaries(),
             futures::executor::block_on(request).unwrap(),
         )
+    }
+
+    #[test]
+    fn only_a_launching_summary_is_noted_in_the_ledger() {
+        use futures::executor::block_on;
+        let config = || crate::agent_config::parse("[panel]\nharness = 'goose'\n").unwrap();
+        let (store, request) = summary_fixture(true);
+        let account = AccountId(request.account.as_str().into());
+        let ledger = |store: &SummaryStore| {
+            let account = account.clone();
+            block_on(send(
+                &store.lane,
+                move |store| store.ai_task_ledger(&account, 10).unwrap(),
+                None,
+            ))
+            .unwrap()
+        };
+        let Ok(PreparedSummary::Generate(work)) =
+            block_on(store.prepare(&request, Ok(config()))).unwrap()
+        else {
+            panic!("the fixture thread has no summary yet");
+        };
+        let messages = work.input.context().items.len() as u32;
+        assert!(messages > 0);
+
+        // Revoking read access stops the launch and leaves no row.
+        let revoke = account.clone();
+        block_on(send(
+            &store.lane,
+            move |store| {
+                store
+                    .set_agent_grant(&revoke, "goose", fell_core::AgentGrant::DISABLED)
+                    .unwrap()
+            },
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            block_on(store.authorize(&work, config())).unwrap(),
+            Err(SummaryError::ReadAccess)
+        );
+        assert!(ledger(&store).is_empty());
+
+        let grant = account.clone();
+        block_on(send(
+            &store.lane,
+            move |store| {
+                store
+                    .set_agent_grant(
+                        &grant,
+                        "goose",
+                        fell_core::AgentGrant::enabled(true, false, false),
+                    )
+                    .unwrap()
+            },
+            None,
+        ))
+        .unwrap();
+        assert_eq!(block_on(store.authorize(&work, config())).unwrap(), Ok(()));
+        // Authorizing alone records nothing: the harness may still fail to resolve.
+        assert!(ledger(&store).is_empty());
+        // A task cancelled while its row waited for the lane writes nothing.
+        let live = |cancel: &AiCancel| {
+            fell_agent::ai::TaskLiveness::new(
+                cancel.clone(),
+                Instant::now() + Duration::from_secs(60),
+            )
+        };
+        let cancelled = AiCancel::default();
+        cancelled.cancel();
+        assert_eq!(
+            block_on(store.launch_note(&work, &config()).record(live(&cancelled))).unwrap(),
+            Err(SummaryError::Runner(fell_agent::ai::AiError::Cancelled))
+        );
+        assert!(ledger(&store).is_empty());
+        assert_eq!(
+            block_on(
+                store
+                    .launch_note(&work, &config())
+                    .record(live(&AiCancel::default()))
+            )
+            .unwrap(),
+            Ok(())
+        );
+        let ledger = ledger(&store);
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(ledger[0].feature, AiFeature::Summary);
+        assert_eq!(ledger[0].harness_id, "goose");
+        assert_eq!(ledger[0].message_count, messages);
     }
 
     #[test]
