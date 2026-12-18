@@ -5039,3 +5039,38 @@ fn paragraph_objects_finish_on_a_closing_break_and_skip_empty_text() {
         }
     });
 }
+
+#[test]
+fn a_page_finds_the_line_the_top_edge_would_cut() {
+    let paragraph = "The ferry waits at the east gate while the tide turns. ".repeat(12);
+    let html = format!("<p>{paragraph}</p><p>{paragraph}</p>");
+    let scroll = ScrollHandle::new();
+    let (_app, mut window, selection) = reader_with_scroll(&html, Some(scroll.clone()));
+    scroll.set_offset(point(px(0.), px(-30.)));
+    window.update(|window, cx| window.draw(cx).clear(cx));
+    let (second, third) = {
+        let state = selection.0.borrow();
+        let leaf = state
+            .leaves
+            .iter()
+            .find(|leaf| leaf.line_count() > 3)
+            .expect("a wrapped paragraph");
+        (leaf.line_top(1), leaf.line_top(2))
+    };
+    let drawn = scroll.offset().y;
+    // Through the second line where it was drawn: its top.
+    let y = second + px(5.);
+    assert_eq!(selection.line_cut_at(y, drawn), Some((second, third)));
+    // 7px further down, the same Y still cuts the second line, which will
+    // sit 7px higher.
+    assert_eq!(
+        selection.line_cut_at(y, drawn - px(7.)),
+        Some((second - px(7.), third - px(7.)))
+    );
+    // Between two lines, nothing is cut.
+    assert_eq!(selection.line_cut_at(third, drawn), None);
+
+    // A reader drawn without a scroll has nothing to page.
+    let (_app, _window, unscrolled) = reader(&html);
+    assert_eq!(unscrolled.line_cut_at(y, px(0.)), None);
+}

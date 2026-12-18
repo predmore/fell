@@ -1062,6 +1062,8 @@ struct Inbox {
     native_scroll_adjustment: Rc<Cell<Option<gpui::Pixels>>>,
     /// Text selected in the reader.
     reader_selection: crate::render::ReaderSelection,
+    /// Where the last keyboard page put the reader (see [`PageEdge`]).
+    page_landing: Option<f32>,
     recipient_click: Option<RecipientClick>,
     reader_visual_input: reader_selection::VisualInput,
     /// The thread a `v` or `gv` from the list waits on, until its reader
@@ -1392,6 +1394,7 @@ impl Inbox {
             conv_scroll: ScrollHandle::new(),
             native_scroll_adjustment: Rc::default(),
             reader_selection: crate::render::ReaderSelection::default(),
+            page_landing: None,
             recipient_click: None,
             reader_visual_input: Default::default(),
             pending_visual: None,
@@ -3481,6 +3484,10 @@ impl Inbox {
         if let Some(glide) = &mut self.motion.conv_glide {
             glide.from += adjustment;
             glide.to += adjustment;
+        }
+        // Content above changed height, and the offset moved with it.
+        if let Some(landed) = &mut self.page_landing {
+            *landed += adjustment;
         }
     }
 
@@ -6573,8 +6580,7 @@ impl Inbox {
             self.animate_message_fold(message_before);
         }
         if step.scroll_pages != 0 || step.scroll_half_pages != 0 || step.scroll_lines != 0 {
-            self.reader_took_over(false);
-            self.nudge_conversation(step.scroll_pages, step.scroll_half_pages, step.scroll_lines);
+            self.page_conversation(step.scroll_pages, step.scroll_half_pages, step.scroll_lines);
         } else if step.reveal_search_hit {
             self.scroll_conversation();
         } else if !step.reveal_attachment
@@ -6663,7 +6669,7 @@ impl Inbox {
         {
             return cursor;
         }
-        ScrollAnchor::capture_at(&self.conv_scroll, self.conv_message_start, offset)
+        ScrollAnchor::capture_readable_at(&self.conv_scroll, self.conv_message_start, offset)
             .filter(|anchor| anchor.index < self.session.messages.len())
             .map_or(cursor, |anchor| anchor.index)
     }
@@ -6824,6 +6830,7 @@ impl Inbox {
     }
 
     fn invalidate_conversation_layout(&mut self) {
+        self.page_landing = None;
         self.message_folds = thread_structure::FoldMotion::default();
         self.native_scroll_adjustment.set(None);
         self.body_refresh = BodyRefresh::default();
@@ -7112,7 +7119,23 @@ impl Inbox {
         }
     }
 
-    fn nudge_conversation(&mut self, pages: i32, half_pages: i32, lines: i32) {
+    /// Scroll the reader for a key. A scroll that cannot go the key's way,
+    /// such as `Ctrl-d` at the end, keeps the selected message.
+    fn page_conversation(&mut self, pages: i32, half_pages: i32, lines: i32) {
+        let selected = self.message_selected();
+        self.reader_took_over(false);
+        if !self.nudge_conversation(pages, half_pages, lines) {
+            self.reveal = Reveal::Reading { selected };
+        }
+        self.page_landing = (pages != 0 || half_pages != 0).then(|| {
+            self.motion
+                .conv_glide
+                .map_or(f32::from(self.conv_scroll.offset().y), |glide| glide.to)
+        });
+    }
+
+    /// True when the reader moves the way the key asked.
+    fn nudge_conversation(&mut self, pages: i32, half_pages: i32, lines: i32) -> bool {
         let viewport = f32::from(self.conv_scroll.bounds().size.height);
         let viewport = if viewport < 1.0 { 640.0 } else { viewport };
         let pages = pages as f32 + half_pages as f32 / 2.0;
@@ -7128,29 +7151,179 @@ impl Inbox {
         let max = f32::from(self.conv_scroll.max_offset().y);
         let measured_y = f32::from(measured.y);
         let mut next_y = (measured_y - delta).clamp(-max, 0.0);
+        if pages != 0.0 && next_y < 0. {
+            next_y = self.whole_top_after_page(&item_bounds, measured_y, next_y, delta);
+        }
         let top = present::message_after_page(&item_bounds, scrollport_top, measured_y, next_y)
             .filter(|index| *index < self.session.messages.len());
-        if pages > 0.0
-            && next_y < 0.
-            && self.note_band == px(0.)
-            && self.note_pin.matches(self.session.note())
-            && let Some(index) = top
-            && !self.session.messages[index].expanded
-        {
-            // Put the first page's destination header below the band.
-            // A page into an open body keeps its offset.
-            next_y = present::offset_to_message_top(item_bounds[index].0, scrollport_top, max);
-        }
+        let onward = if delta > 0. {
+            next_y < measured_y - 0.5
+        } else {
+            next_y > measured_y + 0.5
+        };
         self.session.message_cursor = present::cursor_after_nudge(
             self.session.message_cursor,
             top,
             next_y < measured_y,
-            next_y != measured_y,
+            onward,
         );
         if self.session.focused_attachment().is_none() {
             self.session.leave_attachments();
         }
         self.glide_conversation(measured_y, next_y);
+        onward
+    }
+
+    /// Where a page lands so nothing under the subject is cut (see
+    /// [`Self::whole_offset`]). It never turns back, except at the end of
+    /// the thread: there it may stop short by the blank space below the
+    /// last message, and no more, since the last lines matter more than the
+    /// first. A cut it cannot avoid stays, and the target skips it (see
+    /// [`present::readable_at_top`]).
+    fn whole_top_after_page(
+        &self,
+        item_bounds: &[(f32, f32)],
+        measured_y: f32,
+        next_y: f32,
+        delta: f32,
+    ) -> f32 {
+        let max = f32::from(self.conv_scroll.max_offset().y);
+        let range = if delta < 0. {
+            (measured_y, 0.)
+        } else if next_y <= -max {
+            (-max, -max + self.blank_below_messages(item_bounds))
+        } else {
+            (-max, measured_y)
+        };
+        self.whole_offset(item_bounds, next_y, range)
+    }
+
+    /// The offset near `offset`, within `low..=high` and
+    /// [`WHOLE_LANDING_REACH_PX`] of it, at which the reader's top edge cuts
+    /// no folded row or line of text, then at which no message header sits
+    /// just above that edge, then at which the bottom edge cuts nothing
+    /// either, then the nearest. The landings tried put the top or
+    /// bottom of a row or line near either edge on that edge, so a
+    /// paragraph gap can take a cut the line height leaves over.
+    fn whole_offset(
+        &self,
+        item_bounds: &[(f32, f32)],
+        offset: f32,
+        (low, high): (f32, f32),
+    ) -> f32 {
+        let view = self.conv_scroll.bounds();
+        let (top, bottom) = (f32::from(view.top()), f32::from(view.bottom()));
+        let reach = WHOLE_LANDING_REACH_PX;
+        // A header just above the top edge leaves its message nameless.
+        let headers = self
+            .reader_selection
+            .headers_near(px(top), px(2. * reach), px(offset));
+        let cuts = |candidate: f32| {
+            let shift = candidate - offset;
+            let headers = headers.iter().map(|(header_top, header_bottom)| {
+                (
+                    f32::from(*header_top) + shift,
+                    f32::from(*header_bottom) + shift,
+                )
+            });
+            (
+                // A message's sender and recipient lines stay together.
+                self.cut_at(item_bounds, top, candidate).is_some()
+                    || headers.clone().any(|(header_top, header_bottom)| {
+                        header_top < top - 0.5 && header_bottom > top + 0.5
+                    }),
+                // Only one a landing in reach could still show counts.
+                headers.into_iter().any(|(header_top, header_bottom)| {
+                    header_bottom <= top + 0.5 && header_top >= top - reach
+                }),
+                self.cut_at(item_bounds, bottom, candidate).is_some(),
+            )
+        };
+        if cuts(offset) == (false, false, false) {
+            return offset;
+        }
+        let mut candidates = vec![offset];
+        for edge in [top, bottom] {
+            for (line_top, line_bottom) in self.boxes_near(item_bounds, edge, reach, offset) {
+                candidates.push(offset + edge - line_top);
+                candidates.push(offset + edge - line_bottom);
+            }
+        }
+        candidates
+            .into_iter()
+            .filter(|candidate| {
+                (candidate - offset).abs() <= reach
+                    && *candidate >= low - 0.5
+                    && *candidate <= high + 0.5
+            })
+            .map(|candidate| (cuts(candidate), (candidate - offset).abs(), candidate))
+            .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
+            .map_or(offset, |(_, _, candidate)| candidate.clamp(low, high))
+    }
+
+    /// Folded rows and lines of text within `reach` of window Y `y`, with
+    /// the reader scrolled to `offset`: their window tops and bottoms.
+    fn boxes_near(
+        &self,
+        item_bounds: &[(f32, f32)],
+        y: f32,
+        reach: f32,
+        offset: f32,
+    ) -> Vec<(f32, f32)> {
+        let mut boxes: Vec<(f32, f32)> = item_bounds
+            .iter()
+            .zip(&self.session.messages)
+            .map(|(&(top, bottom), message)| (top + offset, bottom + offset, message.expanded))
+            .filter(|&(top, bottom, expanded)| {
+                !expanded && bottom > top && bottom > y - reach && top < y + reach
+            })
+            .map(|(top, bottom, _)| (top, bottom))
+            .collect();
+        boxes.extend(
+            self.reader_selection
+                .lines_near(px(y), px(reach), px(offset))
+                .into_iter()
+                .map(|(top, bottom)| (f32::from(top), f32::from(bottom))),
+        );
+        boxes
+    }
+
+    /// The folded row or line of text that window Y `y` cuts through with
+    /// the reader scrolled to `offset`: its window top and bottom there.
+    fn cut_at(&self, item_bounds: &[(f32, f32)], y: f32, offset: f32) -> Option<(f32, f32)> {
+        item_bounds
+            .iter()
+            .zip(&self.session.messages)
+            .find_map(|(&(top, bottom), message)| {
+                let (top, bottom) = (top + offset, bottom + offset);
+                (!message.expanded && top < y - 0.5 && bottom > y + 0.5).then_some((top, bottom))
+            })
+            .or_else(|| {
+                self.reader_selection
+                    .line_cut_at(px(y), px(offset))
+                    .map(|(top, bottom)| (f32::from(top), f32::from(bottom)))
+            })
+    }
+
+    /// The empty space at the end of the conversation: its bottom padding,
+    /// and the padding and gap below an open last message.
+    fn blank_below_messages(&self, item_bounds: &[(f32, f32)]) -> f32 {
+        let Some(&(_, last)) = item_bounds.last() else {
+            return 0.;
+        };
+        let view = self.conv_scroll.bounds();
+        let end = f32::from(view.bottom() + self.conv_scroll.max_offset().y);
+        let card = if self
+            .session
+            .messages
+            .last()
+            .is_some_and(|message| message.expanded)
+        {
+            EXPANDED_CARD_BOTTOM_PX + MESSAGE_GAP_PX
+        } else {
+            0.
+        };
+        (end - last).max(0.) + card
     }
 
     fn arm_which(&mut self, cx: &mut Context<Self>) {
@@ -7948,11 +8121,8 @@ impl Render for Inbox {
             (!native_bodies.is_empty() || !web_bodies.is_empty()).then(|| BodyScrollHold {
                 native: native_bodies,
                 web: web_bodies,
-                glide_adjustment: self
-                    .motion
-                    .conv_glide
-                    .as_ref()
-                    .map(|_| self.native_scroll_adjustment.clone()),
+                glide_adjustment: (self.motion.conv_glide.is_some() || self.page_landing.is_some())
+                    .then(|| self.native_scroll_adjustment.clone()),
                 held_header,
                 column_settle: self.reader_column_settle.clone(),
                 keep_position: reader_current
@@ -8002,6 +8172,18 @@ impl Render for Inbox {
             note_details_only,
             note_expanded_in_band: !self.session.agent_notes.collapsed,
             mark_cursor,
+            page_edge: self.page_landing.map(|landed| PageEdge {
+                landed,
+                shifted: self.native_scroll_adjustment.clone(),
+                first_message: self.conv_message_start,
+                folded: self
+                    .session
+                    .messages
+                    .iter()
+                    .map(|message| !message.expanded)
+                    .collect(),
+                selection: self.reader_selection.clone(),
+            }),
             return_glide: returning.map(|(_, glide)| glide),
             card_alphas: self.motion.card_alphas(now),
             regroup: self.regroup_motion.as_ref().map(|motion| motion.frame(now)),
@@ -8701,6 +8883,8 @@ struct ListContent {
 /// What the conversation's bodies show this frame beyond the session.
 #[derive(Default)]
 struct ConvFrame {
+    /// The bottom edge after a keyboard page.
+    page_edge: Option<PageEdge>,
     message_rows: Vec<MessageRow>,
     folds: Option<thread_structure::FoldFrame>,
     picker_holds_reader: bool,
@@ -12527,6 +12711,11 @@ const CONVERSATION_PAD_PX: f32 = space::MD;
 const CONVERSATION_TOP_PX: f32 = 6.;
 const CONVERSATION_BOTTOM_PX: f32 = 28.;
 const MESSAGE_GAP_PX: f32 = 8.;
+/// Padding below an open message's last line.
+const EXPANDED_CARD_BOTTOM_PX: f32 = 10.;
+/// How far a keyboard page may land from its distance to keep the lines at
+/// the reader's edges whole: two lines, or a folded row.
+const WHOLE_LANDING_REACH_PX: f32 = 48.;
 const MESSAGE_PAD_PX: f32 = space::SM;
 const COLLAPSED_GAP_PX: f32 = 12.;
 const COLLAPSED_NARROW_GAP_PX: f32 = 8.;
@@ -14057,6 +14246,22 @@ fn conversation(
                     arrival,
                     frame.frames.clone(),
                 );
+                let body = match scroll.clone() {
+                    Some(scroll) => div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(body)
+                        .child(reader_bottom_edge(
+                            scroll,
+                            frame.page_edge.clone(),
+                            theme.background,
+                        ))
+                        .into_any_element(),
+                    None => body,
+                };
                 if let Some(opening) = opening {
                     div()
                         .relative()
@@ -14253,6 +14458,91 @@ enum BodyLanding {
     Summary(LayoutSlot),
     Attachment(LayoutSlot),
     Continuation(Continuation),
+}
+
+/// How tall the fade is where the reader meets the reply field.
+const READER_BOTTOM_FADE_PX: f32 = 14.;
+/// How far the reader moves from a keyboard page's landing while the line
+/// cut at the bottom edge fades in or out.
+const PAGE_EDGE_FADE_PX: f32 = 16.;
+
+/// Where the last keyboard page landed, and what the reader's bottom edge
+/// needs to find the folded row or line it cuts there.
+#[derive(Clone)]
+struct PageEdge {
+    landed: f32,
+    /// A shift of the offset this frame, when content above changed height.
+    shifted: Rc<Cell<Option<Pixels>>>,
+    first_message: usize,
+    folded: Rc<[bool]>,
+    selection: crate::render::ReaderSelection,
+}
+
+impl PageEdge {
+    /// The top of the folded row or line the bottom edge at window Y
+    /// `bottom` cuts, with the reader at `offset`.
+    fn cut_top(&self, scroll: &ScrollHandle, bottom: Pixels, offset: Pixels) -> Option<Pixels> {
+        let row = self.folded.iter().enumerate().find_map(|(index, folded)| {
+            let item = scroll.bounds_for_item(self.first_message + index)?;
+            let (top, end) = (item.top() + offset, item.bottom() + offset);
+            (*folded && top < bottom - px(0.5) && end > bottom + px(0.5)).then_some(top)
+        });
+        row.or_else(|| {
+            self.selection
+                .line_cut_at(bottom, offset)
+                .map(|(top, _)| top)
+        })
+    }
+}
+
+/// The reader's bottom edge. While more of the conversation is below, the
+/// last line shown fades into the pane instead of ending on a hard cut.
+/// Once a keyboard page lands, the row or line that edge still cuts is
+/// covered, so the page ends on whole lines; it fades back in as the reader
+/// moves away. Painted from the scroll offset, so wheel and touchpad
+/// scrolling keep it current without a new layout.
+fn reader_bottom_edge(
+    scroll: ScrollHandle,
+    page: Option<PageEdge>,
+    background: u32,
+) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let offset = scroll.offset().y;
+            if scroll.max_offset().y + offset <= px(1.) {
+                return;
+            }
+            let bottom = bounds.bottom();
+            if let Some(page) = &page {
+                let landed = page.landed + page.shifted.get().map_or(0., f32::from);
+                let away = (f32::from(offset) - landed).abs() / PAGE_EDGE_FADE_PX;
+                if away < 1.
+                    && let Some(top) = page.cut_top(&scroll, bottom, offset)
+                {
+                    let mut cover = gpui::Hsla::from(rgb(background));
+                    cover.a = 1. - away;
+                    window.paint_quad(gpui::fill(
+                        Bounds::from_corners(point(bounds.left(), top), bounds.bottom_right()),
+                        cover,
+                    ));
+                }
+            }
+            let fade = Bounds::from_corners(
+                point(bounds.left(), bottom - px(READER_BOTTOM_FADE_PX)),
+                bounds.bottom_right(),
+            );
+            window.paint_quad(gpui::fill(
+                fade,
+                crate::theme::scroll_fade(background, false),
+            ));
+        },
+    )
+    .absolute()
+    .left_0()
+    .right_0()
+    .top_0()
+    .bottom_0()
 }
 
 fn conversation_body(
@@ -15191,7 +15481,7 @@ fn expanded_message(
         .id(id)
         .px(px(MESSAGE_PAD_PX))
         .pt(px(card_top))
-        .pb(px(10.))
+        .pb(px(EXPANDED_CARD_BOTTOM_PX))
         .mb(px(MESSAGE_GAP_PX))
         .relative()
         .when(live.0, |card| {
@@ -16766,7 +17056,9 @@ fn fold_section(
         0.0,
         || {
             summary
-                .place(folded_line(theme, &label, folds, cx))
+                .place(crate::render::page_row(folded_line(
+                    theme, &label, folds, cx,
+                )))
                 // Keep the gap inside the measured row across renderer swaps.
                 .pb(px(FOLD_GAP_PX))
                 .into_any_element()
@@ -21969,7 +22261,8 @@ mod tests {
                 }
 
                 inbox.session.message_cursor = 1;
-                let destination = px(-80.);
+                // Leaves 60px of the first card, enough to read.
+                let destination = px(-40.);
                 for (selected, expected) in [(false, 0), (true, 1)] {
                     inbox.reveal = super::Reveal::Reading { selected };
                     inbox.conv_scroll.set_offset(point(px(0.), px(-100.)));
@@ -22006,6 +22299,146 @@ mod tests {
                 }
             })
             .unwrap();
+    }
+
+    #[test]
+    fn a_page_targets_the_first_row_readable_under_the_subject() {
+        use gpui::{AnyWindowHandle, Context, Render, ScrollHandle, Window, point, prelude::*, px};
+
+        // Message boxes in a 200px reader: open cards and 40px folded rows.
+        struct Rows(ScrollHandle, Vec<f32>);
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("reader-readable-top-test")
+                    .w(px(100.))
+                    .h(px(200.))
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.0)
+                    .children(self.1.iter().map(|height| div().flex_none().h(px(*height))))
+            }
+        }
+
+        // (heights, start offset, half pages, landing offset, target, and
+        // the message selected before the key, if any)
+        let cases = [
+            // 9 Ctrl-d stops at the end with 10px of a folded row under
+            // the subject: the target is the next row, not the sliver.
+            (vec![100., 40., 40., 150.], 0., 9, -130., 2, None),
+            // Unless the end hides no more than the open last message's
+            // blank padding: then the folded row shows whole.
+            (vec![40., 40., 40., 135.], 0., 9, -40., 1, None),
+            // An open body whose header scrolled away stays the target.
+            (vec![400., 40., 150.], 0., 1, -100., 0, None),
+            // A page that would cut a folded row shows it whole when that
+            // is nearer, going up or down, and targets it...
+            (vec![100., 40., 300.], -215., -1, -100., 1, None),
+            (vec![90., 40., 40., 300.], 0., 1, -90., 1, None),
+            // ...or takes it out of view when that is nearer.
+            (vec![70., 40., 40., 300.], 0., 1, -110., 2, None),
+            // Showing the row whole would cut one at the bottom edge, so
+            // the page lands where both edges fall between rows.
+            (vec![95., 40., 100., 40., 40., 300.], 0., 1, -75., 1, None),
+            // Ctrl-d at the end, after G selected the last message, keeps
+            // it: the reader does not move down, so neither does the target.
+            (vec![100., 40., 40., 150.], -130., 9, -130., 3, Some(3)),
+            // It may settle up by blank space to show a folded row whole,
+            // and still keeps the selected message.
+            (vec![40., 40., 40., 135.], -55., 9, -40., 3, Some(3)),
+        ];
+        for (heights, start, half_pages, landing, target, selected) in cases {
+            let (mut app, reader) = pending_inbox();
+            let scroll = ScrollHandle::new();
+            let rows: AnyWindowHandle = app
+                .add_window(|_, _| Rows(scroll.clone(), heights.clone()))
+                .into();
+            rows.update(&mut app, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            reader
+                .update(&mut app, |inbox, _, _| {
+                    let message = inbox.session.messages[0].clone();
+                    inbox.session.set_messages(
+                        heights
+                            .iter()
+                            .enumerate()
+                            .map(|(index, height)| {
+                                let mut message = message.clone();
+                                message.id = index.to_string();
+                                message.expanded = *height > 40.;
+                                message
+                            })
+                            .collect(),
+                    );
+                    inbox.session.pane = Pane::Conversation;
+                    inbox.session.message_cursor = selected.unwrap_or(0);
+                    inbox.conv_scroll = scroll.clone();
+                    inbox.conv_message_start = 0;
+                    // No text drawn: only rows decide where a page lands.
+                    inbox.reader_selection = Default::default();
+                    inbox.conv_scroll.set_offset(point(px(0.), px(start)));
+                    inbox.reveal = super::Reveal::Reading {
+                        selected: selected.is_some(),
+                    };
+                    inbox.page_conversation(0, half_pages, 0);
+                    inbox.settle_motion();
+                    assert_eq!(
+                        inbox.conv_scroll.offset().y,
+                        px(landing),
+                        "{heights:?} {half_pages}"
+                    );
+                    assert_eq!(inbox.session.message_cursor, target, "{heights:?}");
+                    assert_eq!(inbox.reader_command_cursor(), target, "{heights:?}");
+                    // Moving, folding and replying start from the target.
+                    for key in ['j', 'k', 'z', 'r'] {
+                        assert_eq!(
+                            inbox.message_cursor_for_key(KeyId::Char(key)),
+                            target,
+                            "{key}"
+                        );
+                    }
+                    let reply = inbox.session.reply_target_at(inbox.reader_command_cursor());
+                    assert_eq!(
+                        reply.map(|message| message.id.as_str()),
+                        Some(&*target.to_string())
+                    );
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn pages_in_an_open_body_land_on_whole_lines() {
+        let paragraph = "The ferry waits at the east gate while the tide turns. ".repeat(8);
+        let blocks: Vec<&str> = std::iter::repeat_n(paragraph.as_str(), 20).collect();
+        let (mut app, inbox, _) = visual_reader(&blocks);
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                inbox.motion = super::InboxMotion::new(motion::Motion::new(false));
+                window.focus(&inbox.focus, cx);
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        for keys in ["ctrl-d", "ctrl-d", "ctrl-f", "ctrl-u", "ctrl-b"] {
+            dispatch_reader_keys(&mut app, inbox, keys);
+            draw_header_reader(&mut app, inbox);
+            inbox
+                .update(&mut app, |inbox, _, _| {
+                    let scroll = &inbox.conv_scroll;
+                    let offset = scroll.offset().y;
+                    assert!(offset < gpui::px(0.), "{keys} left the top");
+                    assert_eq!(
+                        inbox
+                            .reader_selection
+                            .line_cut_at(scroll.bounds().top(), offset),
+                        None,
+                        "{keys} cut a line at {offset:?}"
+                    );
+                })
+                .unwrap();
+        }
     }
 
     #[test]

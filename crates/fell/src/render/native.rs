@@ -32,8 +32,8 @@ pub(crate) use select::{
     Find as SelectionFind, HeaderField, HeaderPart, Lead, Move as SelectionMove,
     Object as SelectionObject, OnScreen as SelectionOnScreen, ReaderSelection,
     Scope as SelectionScope, TextCtx, VisualKind, VisualStart, group as selection_group,
-    header_line, join_header_text, release as selection_release, selection_consumed_click,
-    without_selection_scope,
+    header_line, join_header_text, page_row, release as selection_release,
+    selection_consumed_click, without_selection_scope,
 };
 
 /// Decoded inline images for one message.
