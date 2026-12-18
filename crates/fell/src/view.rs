@@ -7142,12 +7142,7 @@ impl Inbox {
         let delta = pages * viewport + lines as f32 * 24.0;
         let measured = self.conv_scroll.offset();
         let scrollport_top = f32::from(self.conv_scroll.bounds().top());
-        let mut item_bounds = Vec::new();
-        let mut index = self.conv_message_start;
-        while let Some(bounds) = self.conv_scroll.bounds_for_item(index) {
-            item_bounds.push((f32::from(bounds.top()), f32::from(bounds.bottom())));
-            index += 1;
-        }
+        let item_bounds = self.conversation_item_bounds();
         let max = f32::from(self.conv_scroll.max_offset().y);
         let measured_y = f32::from(measured.y);
         let mut next_y = (measured_y - delta).clamp(-max, 0.0);
@@ -7172,6 +7167,17 @@ impl Inbox {
         }
         self.glide_conversation(measured_y, next_y);
         onward
+    }
+
+    /// Each message's box in the last layout, before the scroll offset.
+    fn conversation_item_bounds(&self) -> Vec<(f32, f32)> {
+        let mut item_bounds = Vec::new();
+        let mut index = self.conv_message_start;
+        while let Some(bounds) = self.conv_scroll.bounds_for_item(index) {
+            item_bounds.push((f32::from(bounds.top()), f32::from(bounds.bottom())));
+            index += 1;
+        }
+        item_bounds
     }
 
     /// Where a page lands so nothing under the subject is cut (see
@@ -7201,8 +7207,8 @@ impl Inbox {
     /// The offset near `offset`, within `low..=high` and
     /// [`WHOLE_LANDING_REACH_PX`] of it, at which the reader's top edge cuts
     /// no folded row or line of text, then at which no message header sits
-    /// just above that edge, then at which the bottom edge cuts nothing
-    /// either, then the nearest. The landings tried put the top or
+    /// just above that edge and no folded quote is the first thing below it,
+    /// then at which the bottom edge cuts nothing either, then the nearest. The landings tried put the top or
     /// bottom of a row or line near either edge on that edge, so a
     /// paragraph gap can take a cut the line height leaves over.
     fn whole_offset(
@@ -7218,6 +7224,33 @@ impl Inbox {
         let headers = self
             .reader_selection
             .headers_near(px(top), px(2. * reach), px(offset));
+        // So does a folded quote shown first, with its message above.
+        let near_top: Vec<(f32, f32)> = self
+            .reader_selection
+            .lines_near(px(top), px(2. * reach), px(offset))
+            .into_iter()
+            .map(|(line_top, line_bottom)| (f32::from(line_top), f32::from(line_bottom)))
+            .collect();
+        let folds: Vec<(f32, f32)> = self
+            .reader_selection
+            .page_rows_near(px(top), px(2. * reach), px(offset))
+            .into_iter()
+            .map(|(fold_top, fold_bottom)| (f32::from(fold_top), f32::from(fold_bottom)))
+            .collect();
+        let lone_fold = |shift: f32| {
+            let first = near_top
+                .iter()
+                .map(|(line_top, _)| line_top + shift)
+                .filter(|line_top| *line_top >= top - 0.5)
+                .min_by(f32::total_cmp);
+            folds.iter().any(|(fold_top, fold_bottom)| {
+                let (fold_top, fold_bottom) = (fold_top + shift, fold_bottom + shift);
+                // First under the subject, or just above it where a landing
+                // in reach could show it with the line before it.
+                first.is_some_and(|first| (fold_top - first).abs() < 0.5)
+                    || (fold_bottom <= top + 0.5 && fold_top >= top - reach)
+            })
+        };
         let cuts = |candidate: f32| {
             let shift = candidate - offset;
             let headers = headers.iter().map(|(header_top, header_bottom)| {
@@ -7235,7 +7268,7 @@ impl Inbox {
                 // Only one a landing in reach could still show counts.
                 headers.into_iter().any(|(header_top, header_bottom)| {
                     header_bottom <= top + 0.5 && header_top >= top - reach
-                }),
+                }) || lone_fold(shift),
                 self.cut_at(item_bounds, bottom, candidate).is_some(),
             )
         };
@@ -22439,6 +22472,69 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn a_page_shows_the_line_before_a_folded_quote_instead_of_the_fold_alone() {
+        use gpui::{point, px};
+
+        let paragraph = "The ferry waits at the east gate while the tide turns. ".repeat(8);
+        let blocks: Vec<&str> = std::iter::repeat_n(paragraph.as_str(), 6).collect();
+        let (mut app, inbox, _) = visual_reader(&blocks);
+        inbox
+            .update(&mut app, |inbox, window, cx| {
+                inbox.motion = super::InboxMotion::new(motion::Motion::new(false));
+                let message = inbox.session.messages.last_mut().unwrap();
+                // A folded quote between paragraphs, with text after it.
+                let after = message.body.blocks.split_off(3);
+                message
+                    .body
+                    .blocks
+                    .push(super::BodyBlock::Quote("> Earlier in the thread".into()));
+                message.body.blocks.extend(after);
+                window.focus(&inbox.focus, cx);
+                cx.notify();
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        // Scroll so the fold is the first thing under the subject.
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let scroll = &inbox.conv_scroll;
+                let (top, offset) = (scroll.bounds().top(), scroll.offset().y);
+                let folds = inbox
+                    .reader_selection
+                    .page_rows_near(top, px(10_000.), offset);
+                let [(fold_top, _)] = folds.as_slice() else {
+                    panic!("one folded quote, got {folds:?}");
+                };
+                let x = scroll.offset().x;
+                scroll.set_offset(point(x, offset + top - *fold_top));
+            })
+            .unwrap();
+        draw_header_reader(&mut app, inbox);
+        inbox
+            .update(&mut app, |inbox, _, _| {
+                let scroll = &inbox.conv_scroll;
+                let top = f32::from(scroll.bounds().top());
+                let offset = f32::from(scroll.offset().y);
+                let max = f32::from(scroll.max_offset().y);
+                let items = inbox.conversation_item_bounds();
+                let landed = inbox.whole_offset(&items, offset, (-max, 0.));
+                // It moves up to show the paragraph line before the fold, whole.
+                assert!(landed > offset, "{landed} vs {offset}");
+                assert!(landed - offset <= super::WHOLE_LANDING_REACH_PX);
+                assert_eq!(
+                    inbox.reader_selection.line_cut_at(px(top), px(landed)),
+                    None
+                );
+                let fold = inbox
+                    .reader_selection
+                    .page_rows_near(px(top), px(10_000.), px(landed))[0]
+                    .0;
+                assert!(fold > px(top + 0.5), "the fold is no longer first");
+            })
+            .unwrap();
     }
 
     #[test]

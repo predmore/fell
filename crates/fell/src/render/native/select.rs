@@ -1309,6 +1309,27 @@ impl ReaderSelection {
         self.boxes_near(y, reach, offset).1
     }
 
+    /// Rows such as a folded quote within `reach` of window Y `y`, with the
+    /// reader at `offset`: their tops and bottoms there.
+    pub(crate) fn page_rows_near(
+        &self,
+        y: Pixels,
+        reach: Pixels,
+        offset: Pixels,
+    ) -> Vec<(Pixels, Pixels)> {
+        let state = self.0.borrow();
+        let Some(drawn) = state.drawn_offset else {
+            return Vec::new();
+        };
+        let shift = offset - drawn;
+        state
+            .page_rows
+            .iter()
+            .map(|row| (row.top() + shift, row.bottom() + shift))
+            .filter(|(top, bottom)| *bottom > y - reach && *top < y + reach)
+            .collect()
+    }
+
     /// Lines and rows near `y`, and message headers near it.
     #[allow(clippy::type_complexity)]
     fn boxes_near(
