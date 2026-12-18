@@ -14209,6 +14209,15 @@ fn copy_button_colors(theme: &Theme) -> crate::render::CopyColors {
     }
 }
 
+/// How tall the focus mark beside a message is.
+const MESSAGE_MARK_PX: f32 = 16.;
+
+/// Where an open message's focus mark starts: centred on its sender line,
+/// which starts `card_top` below the card's top and is `sender_line` tall.
+fn sender_mark_top(card_top: f32, sender_line: f32) -> f32 {
+    card_top + ((sender_line - MESSAGE_MARK_PX) / 2.).max(0.)
+}
+
 fn message_cursor_mark(theme: &Theme, cursor: f32, inset: f32, top: f32) -> gpui::Div {
     let accent = rgb(theme.accent);
     div()
@@ -14227,7 +14236,7 @@ fn message_cursor_mark(theme: &Theme, cursor: f32, inset: f32, top: f32) -> gpui
                     let visible = bounds.intersect(&window.content_mask().bounds);
                     let inset = px(4.).min(visible.size.height / 2.);
                     let top = (bounds.top() + px(top)).max(visible.top() + inset);
-                    let height = px(16.).min(visible.bottom() - top);
+                    let height = px(MESSAGE_MARK_PX).min(visible.bottom() - top);
                     if height > px(0.) {
                         let mark = Bounds::new(point(bounds.left(), top), size(px(2.), height));
                         window.paint_quad(gpui::fill(mark, accent));
@@ -15173,10 +15182,15 @@ fn expanded_message(
         && session.list_label.is_none();
     let dim = theme.dimmed;
     let fill = theme.background;
+    let card_top = 10. + separator * (space::XL - 10.);
+    // The focus mark sits beside the sender line, as it does on a row.
+    let sender_line = conversation_line_style(window, theme, px(theme.ui_px))
+        .line_height_in_pixels(window.rem_size());
+    let mark_top = sender_mark_top(card_top, f32::from(sender_line));
     let card = div()
         .id(id)
         .px(px(MESSAGE_PAD_PX))
-        .pt(px(10. + separator * (space::XL - 10.)))
+        .pt(px(card_top))
         .pb(px(10.))
         .mb(px(MESSAGE_GAP_PX))
         .relative()
@@ -15390,7 +15404,12 @@ fn expanded_message(
             },
         )
         .when(cursor > 0., |card| {
-            card.child(message_cursor_mark(theme, cursor, columns.card.inset, 12.))
+            card.child(message_cursor_mark(
+                theme,
+                cursor,
+                columns.card.inset,
+                mark_top,
+            ))
         })
         .into_any_element();
     crate::render::selection_group(message.id.clone(), card).into_any_element()
@@ -27048,6 +27067,22 @@ mod tests {
         assert_eq!(key_from(&controlled("down")), None);
         assert_eq!(key_from(&controlled("up")), None);
         assert_eq!(key_from(&controlled("delete")), None);
+    }
+
+    #[test]
+    fn an_open_message_marks_its_sender_line_as_a_row_marks_its_label() {
+        // A collapsed row is 40 px with its label centred, and its mark starts
+        // 12 px down: centred too.
+        assert_eq!(
+            super::COLLAPSED_ROW_PX / 2. - super::MESSAGE_MARK_PX / 2.,
+            12.
+        );
+        // An open message after a separator starts its sender line 24 px
+        // down; the mark is centred on that line, not in the gap above it.
+        assert_eq!(super::sender_mark_top(24., 24.), 28.);
+        assert_eq!(super::sender_mark_top(10., 24.), 14.);
+        // A line shorter than the mark keeps the mark at the line's top.
+        assert_eq!(super::sender_mark_top(24., 12.), 24.);
     }
 
     #[test]

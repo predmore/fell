@@ -309,7 +309,10 @@ pub(super) fn render(
                     .child(key)
             }))
             .children(word.map(|word| {
+                // Take the segment's room: sized to its own text, the label
+                // can round a fraction short and lose its last letter.
                 div()
+                    .flex_1()
                     .min_w(px(0.))
                     .overflow_hidden()
                     .line_clamp(1)
