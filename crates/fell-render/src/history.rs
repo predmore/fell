@@ -18,6 +18,7 @@
 use std::ops::Range;
 
 use crate::document::{Block, Inline, StyledDocument};
+use crate::header_date::{HeaderDate, parse_header_date};
 
 /// What a folded section holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,13 +43,37 @@ pub struct Section {
     /// open, under the history rule, in the dimmed colour. Only on an open
     /// section.
     pub quoted: bool,
-    /// A forwarded header's display line. Its original blocks remain
+    /// A forwarded header's compact line. Its original blocks remain
     /// available for matching the source HTML in the web reader.
-    pub forwarded_from: Option<String>,
+    pub forwarded_from: Option<ForwardedFrom>,
     /// Part of a forwarded message: its header and everything after it.
     /// The reader sets the forward apart so it doesn't read as the
     /// sender's own words.
     pub forwarded: bool,
+}
+
+/// Who sent a forwarded message, and when, from its header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedFrom {
+    pub name: String,
+    /// The header's Date or Sent field as written.
+    pub date: String,
+    /// The date, when it reads with certainty. The reader shows it like
+    /// every other date, and the text as written otherwise.
+    pub when: Option<HeaderDate>,
+}
+
+impl ForwardedFrom {
+    /// "Forwarded from Vela Tarn · Nov 24, 2026, 2:40 PM", with the date
+    /// as written.
+    pub fn summary(&self) -> String {
+        self.summary_with(&self.date)
+    }
+
+    /// The compact line with the date shown as `date`.
+    pub fn summary_with(&self, date: &str) -> String {
+        format!("Forwarded from {} · {date}", self.name)
+    }
 }
 
 /// A document and its sections, in order. The sections cover every block.
@@ -92,6 +117,20 @@ impl FoldedDocument {
 
     pub fn has_folds(&self) -> bool {
         self.sections.iter().any(|section| section.fold.is_some())
+    }
+
+    /// The blocks a forward's opened header shows: its fields, without
+    /// the "Forwarded message" or "Original Message" banner above them,
+    /// which repeats what the forward's rule and compact line already say.
+    /// Other sections show all their blocks.
+    pub fn header_blocks(&self, section: &Section) -> std::ops::Range<usize> {
+        let mut blocks = section.blocks.clone();
+        if section.forwarded_from.is_some() {
+            while blocks.len() > 1 && is_forward_banner(&self.document.blocks[blocks.start]) {
+                blocks.start += 1;
+            }
+        }
+        blocks
     }
 }
 
@@ -976,6 +1015,13 @@ fn is_original_message(block: &Block) -> bool {
     block_text(block).is_some_and(|text| text.trim() == "-----Original Message-----")
 }
 
+/// A line that only announces a forward, or space around it.
+fn is_forward_banner(block: &Block) -> bool {
+    is_blank(block)
+        || is_original_message(block)
+        || block_text(block).is_some_and(|text| is_forward_line(&text))
+}
+
 fn header_field(line: &str) -> Option<(&'static str, &str)> {
     let (field, value) = line.trim().split_once(':')?;
     let field = ["From", "Date", "Sent", "To", "Cc", "Bcc", "Subject"]
@@ -1063,7 +1109,7 @@ fn mail_header(blocks: &[Block], start: usize) -> Option<MailHeader> {
     .filter(|header| content_after(&blocks[header.end..]))
 }
 
-fn forwarded_header(blocks: &[Block], start: usize) -> Option<(usize, String)> {
+fn forwarded_header(blocks: &[Block], start: usize) -> Option<(usize, ForwardedFrom)> {
     let MailHeader {
         end, from, date, ..
     } = mail_header(blocks, start)?;
@@ -1076,7 +1122,14 @@ fn forwarded_header(blocks: &[Block], start: usize) -> Option<(usize, String)> {
     } else {
         name
     };
-    Some((end, format!("Forwarded from {name} · {date}")))
+    Some((
+        end,
+        ForwardedFrom {
+            name: name.to_owned(),
+            when: parse_header_date(&date),
+            date,
+        },
+    ))
 }
 
 /// Outlook starts its plain reply history with a separator or a complete
@@ -1649,7 +1702,11 @@ mod tests {
                 "{subject}"
             );
             assert_eq!(
-                doc.sections[2].forwarded_from.as_deref(),
+                doc.sections[2]
+                    .forwarded_from
+                    .as_ref()
+                    .map(ForwardedFrom::summary)
+                    .as_deref(),
                 Some("Forwarded from Ada · Monday"),
                 "{subject}"
             );
@@ -1897,7 +1954,11 @@ mod tests {
             "Re: Offsite",
         );
         assert_eq!(
-            doc.sections[1].forwarded_from.as_deref(),
+            doc.sections[1]
+                .forwarded_from
+                .as_ref()
+                .map(ForwardedFrom::summary)
+                .as_deref(),
             Some("Forwarded from Vela Tarn · Nov 24, 2026, 2:40 PM")
         );
         let sections = texts(&doc);
@@ -1931,7 +1992,11 @@ mod tests {
         );
         let sections = texts(&doc);
         assert_eq!(
-            doc.sections[1].forwarded_from.as_deref(),
+            doc.sections[1]
+                .forwarded_from
+                .as_ref()
+                .map(ForwardedFrom::summary)
+                .as_deref(),
             Some("Forwarded from Vela Tarn · Nov 24, 2026, 2:40 PM"),
             "{sections:?}"
         );
@@ -1953,7 +2018,11 @@ mod tests {
         ));
         let sections = texts(&html);
         assert_eq!(
-            html.sections[1].forwarded_from.as_deref(),
+            html.sections[1]
+                .forwarded_from
+                .as_ref()
+                .map(ForwardedFrom::summary)
+                .as_deref(),
             Some("Forwarded from Vela Tarn · Nov 24, 2026, 2:40 PM"),
             "{sections:?}"
         );
@@ -1981,6 +2050,72 @@ mod tests {
     }
 
     #[test]
+    fn a_forward_reads_its_date_and_opens_without_its_banner() {
+        // 2026-11-24 14:40 and 2026-11-17 as wall-clock seconds.
+        let lunch = 1_795_531_200;
+        let day = 1_794_873_600;
+        let wall = |date: HeaderDate| (date.wall, date.offset);
+        for (body, date, when) in [
+            (
+                "---------- Forwarded message ---------\nFrom: Vela Tarn <orders@example.test>\nDate: Nov 24, 2026, 2:40 PM\nSubject: Lunch\nTo: Tessa\n\nLunch for 28.",
+                "Nov 24, 2026, 2:40 PM",
+                Some((lunch, None)),
+            ),
+            (
+                "Begin forwarded message:\n\nFrom: Print desk <print@example.test>\nDate: 17 November 2026 at 16:05:12 CET\nSubject: Proofs\nTo: Lena\n\nHello Lena,",
+                "17 November 2026 at 16:05:12 CET",
+                Some((day + 57_912, Some(3600))),
+            ),
+            (
+                "-----Original Message-----\nFrom: Sven Okafor <sven@example.test>\nSent: Tuesday, November 17, 2026 3:12 PM\nTo: Ruth\nSubject: FW: Chairs\n\nHello Ruth,",
+                "Tuesday, November 17, 2026 3:12 PM",
+                Some((day + 54_720, None)),
+            ),
+            (
+                "Begin forwarded message:\n\n-----Original Message-----\nFrom: Ada <ada@example.test>\nSent: Monday 9:00 AM\nTo: Jo\nSubject: Plans\n\nThe plan.",
+                "Monday 9:00 AM",
+                None,
+            ),
+        ] {
+            let doc = fold_plain_history(&format!("FYI\n\n{body}"), "Fwd: Plans");
+            let section = doc
+                .sections
+                .iter()
+                .find(|section| section.forwarded_from.is_some())
+                .unwrap_or_else(|| panic!("{:?}", texts(&doc)));
+            let from = section.forwarded_from.as_ref().unwrap();
+            assert_eq!(from.date, date);
+            assert_eq!(from.when.map(wall), when, "{date}");
+            assert_eq!(
+                from.summary_with("Nov 24"),
+                format!("Forwarded from {} · Nov 24", from.name)
+            );
+            // The opened header starts at its fields. The section keeps
+            // the banner for the web view's source mapping.
+            let header = doc.header_blocks(section);
+            let fields = StyledDocument::blocks_text(&doc.document.blocks[header]);
+            assert!(fields.starts_with("From:"), "{fields:?}");
+            assert!(
+                !StyledDocument::blocks_text(doc.blocks(section)).starts_with("From:"),
+                "{body}"
+            );
+        }
+
+        // An HTML forward with its banner and fields in one block.
+        let doc = folded(
+            r#"<p>FYI</p><div class="gmail_quote"><div>---------- Forwarded message ---------<br>From: Ada &lt;ada@example.test&gt;<br>Date: Tue, Nov 24, 2026 at 2:40 PM<br>Subject: Plans<br>To: Jo</div><p>Thursday works for me.</p></div>"#,
+        );
+        let section = &doc.sections[1];
+        let from = section.forwarded_from.as_ref().unwrap();
+        assert_eq!(from.when.map(wall), Some((lunch, None)));
+        let fields = StyledDocument::blocks_text(&doc.document.blocks[doc.header_blocks(section)]);
+        assert!(fields.starts_with("From: Ada"), "{fields:?}");
+
+        // Other sections open whole.
+        assert_eq!(doc.header_blocks(&doc.sections[0]), doc.sections[0].blocks);
+    }
+
+    #[test]
     fn gmail_and_apple_forward_wrappers_keep_body_open_and_fold_nested_history() {
         for forward in [
             r#"<div class="gmail_quote"><div>---------- Forwarded message ---------<br>From: Ada &lt;ada@example.test&gt;<br>Date: 5 Jan 2026<br>Subject: Plans<br>To: Jo</div><p>Thursday works for me.</p><div class="gmail_quote"><div>On Monday, Jo wrote:</div><blockquote>Does Thursday work?</blockquote></div></div>"#,
@@ -1989,7 +2124,11 @@ mod tests {
             let doc = folded(forward);
             let sections = texts(&doc);
             assert_eq!(
-                doc.sections[0].forwarded_from.as_deref(),
+                doc.sections[0]
+                    .forwarded_from
+                    .as_ref()
+                    .map(ForwardedFrom::summary)
+                    .as_deref(),
                 Some("Forwarded from Ada · 5 Jan 2026"),
                 "{sections:?}"
             );
@@ -2012,7 +2151,11 @@ mod tests {
         );
         assert!(!doc.has_folds());
         assert_eq!(
-            doc.sections[0].forwarded_from.as_deref(),
+            doc.sections[0]
+                .forwarded_from
+                .as_ref()
+                .map(ForwardedFrom::summary)
+                .as_deref(),
             Some("Forwarded from Ada · Monday 9:00 AM")
         );
         assert_eq!(texts(&doc)[1], (None, "The plan.".into()));
@@ -2119,7 +2262,11 @@ mod tests {
                 "{sections:?}"
             );
             assert_eq!(
-                doc.sections[2].forwarded_from.as_deref(),
+                doc.sections[2]
+                    .forwarded_from
+                    .as_ref()
+                    .map(ForwardedFrom::summary)
+                    .as_deref(),
                 Some("Forwarded from Vela Tarn · Nov 24, 2026, 2:40 PM")
             );
             assert!(sections[3].1.starts_with("Hi Tessa,"));
@@ -2153,7 +2300,8 @@ mod tests {
             assert_eq!(
                 doc.sections
                     .iter()
-                    .find_map(|section| section.forwarded_from.as_deref()),
+                    .find_map(|section| section.forwarded_from.as_ref().map(ForwardedFrom::summary))
+                    .as_deref(),
                 Some("Forwarded from Vela Tarn · Tuesday, November 24, 2026 2:40 PM"),
                 "{sections:?}"
             );

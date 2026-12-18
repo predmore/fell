@@ -8,7 +8,9 @@ use std::{
     sync::Arc,
 };
 
-use fell_render::{Block, Fold, fold_plain_history, plain_heading_ranges, plain_list_runs};
+use fell_render::{
+    Block, Fold, ForwardedFrom, fold_plain_history, plain_heading_ranges, plain_list_runs,
+};
 use gpui::SharedString;
 
 /// A message body the conversation view can paint.
@@ -36,9 +38,9 @@ pub enum BodyBlock {
     Quoted(PlainText),
     /// A short signature shown in place.
     Quiet(PlainText),
-    /// A forwarded message's compact header.
+    /// A forwarded message's compact header, and its fields when opened.
     Forward {
-        summary: SharedString,
+        from: Arc<ForwardedFrom>,
         header: PlainText,
     },
     /// A signature block. Collapsed until the reader expands it.
@@ -126,10 +128,14 @@ pub fn render_stored_body(body_text: Option<&str>, snippet: &str, subject: &str)
             if section.forwarded && forward.is_none() {
                 forward = Some(blocks.len());
             }
-            if let Some(summary) = &section.forwarded_from {
+            if let Some(from) = &section.forwarded_from {
+                let header = fell_render::Section {
+                    blocks: folded.header_blocks(section),
+                    ..section.clone()
+                };
                 blocks.push(BodyBlock::Forward {
-                    summary: crate::present::display_safe(summary).into(),
-                    header: shared(text),
+                    from: Arc::new(from.clone()),
+                    header: shared(folded.plain_section_text(&header).trim()),
                 });
                 continue;
             }
@@ -395,8 +401,8 @@ mod tests {
             for forward in [outer, rendered] {
                 assert!(
                     matches!(&forward.blocks[..],
-                        [BodyBlock::Text(intro), BodyBlock::Forward { summary, header }, BodyBlock::Text(body)]
-                        if intro.as_str() == "FYI" && summary.as_str() == "Forwarded from Ada · Mon"
+                        [BodyBlock::Text(intro), BodyBlock::Forward { from, header }, BodyBlock::Text(body)]
+                        if intro.as_str() == "FYI" && from.summary() == "Forwarded from Ada · Mon"
                             && header.contains("ada@example.test") && body.as_str() == "The plan."
                     ),
                     "{subject}: {:?}",
@@ -404,6 +410,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_opened_forward_header_leaves_out_its_banner() {
+        let body = "FYI\n\n---------- Forwarded message ---------\nFrom: Vela Tarn <orders@example.test>\nDate: Nov 24, 2026, 2:40 PM\nSubject: Lunch\nTo: Tessa\n\nLunch for 28.";
+        let rendered = render_stored_body(Some(body), "", "Fwd: Lunch");
+        let [_, BodyBlock::Forward { from, header }, _] = &rendered.blocks[..] else {
+            panic!("{:?}", rendered.blocks);
+        };
+        assert_eq!(
+            header.as_str(),
+            "From: Vela Tarn <orders@example.test>\nDate: Nov 24, 2026, 2:40 PM\nSubject: Lunch\nTo: Tessa"
+        );
+        assert_eq!(from.date, "Nov 24, 2026, 2:40 PM");
+        assert!(from.when.is_some());
     }
 
     #[test]

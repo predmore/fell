@@ -1347,6 +1347,18 @@ fn reader_date_label(now: i64, then: i64, compact: bool, parts: fn(i64) -> Parts
     }
 }
 
+/// A forward's compact line, "Forwarded from Vela Tarn · Nov 24". Its date
+/// takes the reader's calendar form when the header's date reads with
+/// certainty, so it matches the message dates around it, and stays as the
+/// sender's client wrote it otherwise.
+pub(crate) fn forward_summary(now: i64, from: &fell_render::ForwardedFrom) -> String {
+    let summary = match from.when {
+        Some(when) => from.summary_with(&reader_date(now, when.unix(local_offset))),
+        None => from.summary(),
+    };
+    display_safe(&summary)
+}
+
 /// Days since 1970-01-01 for a proleptic Gregorian date.
 fn civil_day(year: i32, month: u8, day: u8) -> i64 {
     let year = i64::from(year) - i64::from(month <= 2);
@@ -2681,6 +2693,41 @@ mod tests {
             assert_eq!(reader_date(now, then), "");
             assert_eq!(compact_reader_date(now, then), "");
         }
+    }
+
+    #[test]
+    fn a_forward_dates_itself_like_the_reader() {
+        let from = |date: &str| fell_render::ForwardedFrom {
+            name: "Vela Tarn".into(),
+            date: date.into(),
+            when: fell_render::parse_header_date(date),
+        };
+        let now = fell_render::parse_header_date("Fri, Dec 18, 2026 at 10:00 AM")
+            .unwrap()
+            .unix(local_offset);
+        for (date, shown) in [
+            ("Nov 24, 2026, 2:40 PM", "Nov 24"),
+            ("Tuesday, November 17, 2026 3:12 PM", "Nov 17"),
+            ("Tue, Dec 15, 2026 at 9:05 AM", "Tue 09:05"),
+            ("Fri, 18 Dec 2026 08:16", "08:16"),
+            ("Dec 31, 2025, 11:00 PM", "Dec 31, 2025"),
+            // Unsure dates stay as written.
+            ("Monday 9:00 AM", "Monday 9:00 AM"),
+            ("11/24/2026 2:40 PM", "11/24/2026 2:40 PM"),
+        ] {
+            assert_eq!(
+                forward_summary(now, &from(date)),
+                format!("Forwarded from Vela Tarn · {shown}"),
+                "{date}"
+            );
+        }
+        // A zoned date is the same moment in the reader's zone.
+        let zoned = from("17 November 2026 at 16:05:12 UTC");
+        let moment = zoned.when.unwrap().unix(|_| unreachable!());
+        assert_eq!(
+            forward_summary(now, &zoned),
+            format!("Forwarded from Vela Tarn · {}", reader_date(now, moment))
+        );
     }
 
     #[test]
