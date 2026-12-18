@@ -159,13 +159,13 @@ pub(super) fn row(
                     let key = (message.id.clone(), part.section.clone());
                     let displayed = frame.attachment_sizes.get(&key);
                     let size =
-                        attachments::size_label(displayed.map_or(part.size, |size| size.size));
+                        attachments::chip_size_label(displayed.map_or(part.size, |size| size.size));
                     let fading = displayed
                         .and_then(|size| size.from)
                         .zip(frame.now)
                         .filter(|((_, fade), now)| fade.running(*now))
                         .map(|((old, fade), now)| {
-                            (attachments::size_label(old), fade.progress(now))
+                            (attachments::chip_size_label(old), fade.progress(now))
                         });
                     let layers = frame
                         .attachment_metadata
