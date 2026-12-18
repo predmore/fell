@@ -1352,11 +1352,40 @@ fn reader_date_label(now: i64, then: i64, compact: bool, parts: fn(i64) -> Parts
 /// certainty, so it matches the message dates around it, and stays as the
 /// sender's client wrote it otherwise.
 pub(crate) fn forward_summary(now: i64, from: &fell_render::ForwardedFrom) -> String {
-    let summary = match from.when.map(|when| when.unix(local_offset)) {
-        Some(then) if then > 0 => from.summary_with(&reader_date(now, then)),
-        _ => from.summary(),
+    let date = match from.when {
+        Some(when) if when.offset.is_some() => {
+            let then = when.unix(local_offset);
+            (then > 0).then(|| reader_date(now, then))
+        }
+        // Gmail and Outlook write the time in the forwarder's zone without
+        // naming it, so in the reader's zone it could be hours off. Show
+        // the day as written, without the time.
+        Some(when) if when.wall > 0 => Some(reader_day(local_parts(now), utc_parts(when.wall))),
+        _ => None,
+    };
+    let summary = match date {
+        Some(date) => from.summary_with(&date),
+        None => from.summary(),
     };
     display_safe(&summary)
+}
+
+/// The calendar form's day without a time: "Today", "Tue" in the six days
+/// before, "Mar 3" this year and "Mar 3, 2025" before.
+fn reader_day(today: Parts, day: Parts) -> String {
+    let (ny, nmo, nd, _, _, _) = today;
+    let (ty, tmo, td, _, _, tw) = day;
+    if (ny, nmo, nd) == (ty, tmo, td) {
+        return "Today".into();
+    }
+    let days = civil_day(ny, nmo, nd) - civil_day(ty, tmo, td);
+    if ty == ny && (1..7).contains(&days) {
+        weekday(tw).into()
+    } else if ty == ny {
+        format!("{} {td}", month_name(tmo))
+    } else {
+        format!("{} {td}, {ty}", month_name(tmo))
+    }
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date.
@@ -2706,10 +2735,14 @@ mod tests {
             .unwrap()
             .unix(local_offset);
         for (date, shown) in [
+            // Without a zone, the day as written: its time could be hours
+            // off in the reader's zone.
             ("Nov 24, 2026, 2:40 PM", "Nov 24"),
             ("Tuesday, November 17, 2026 3:12 PM", "Nov 17"),
-            ("Tue, Dec 15, 2026 at 9:05 AM", "Tue 09:05"),
-            ("Fri, 18 Dec 2026 08:16", "08:16"),
+            ("Tue, Dec 15, 2026 at 9:05 AM", "Tue"),
+            ("Thu, Dec 10, 2026 at 11:55 PM", "Dec 10"),
+            ("Fri, 18 Dec 2026 08:16", "Today"),
+            ("Dec 18, 2026, 11:59 PM", "Today"),
             ("Dec 31, 2025, 11:00 PM", "Dec 31, 2025"),
             // Unsure dates stay as written.
             ("Monday 9:00 AM", "Monday 9:00 AM"),
@@ -2726,13 +2759,21 @@ mod tests {
                 "{date}"
             );
         }
-        // A zoned date is the same moment in the reader's zone.
-        let zoned = from("17 November 2026 at 16:05:12 UTC");
-        let moment = zoned.when.unwrap().unix(|_| unreachable!());
-        assert_eq!(
-            forward_summary(now, &zoned),
-            format!("Forwarded from Vela Tarn · {}", reader_date(now, moment))
-        );
+        // A zoned date is the same moment in the reader's zone, with its
+        // time when it's recent.
+        for date in [
+            "17 November 2026 at 16:05:12 UTC",
+            "Fri, 18 Dec 2026 08:16:00 +0000",
+            "Wed, 16 Dec 2026 23:30:00 -0800",
+        ] {
+            let zoned = from(date);
+            let moment = zoned.when.unwrap().unix(|_| unreachable!());
+            assert_eq!(
+                forward_summary(now, &zoned),
+                format!("Forwarded from Vela Tarn · {}", reader_date(now, moment)),
+                "{date}"
+            );
+        }
     }
 
     #[test]
