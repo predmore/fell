@@ -1288,7 +1288,8 @@ impl Inbox {
             | Request::ToggleAi(_)
             | Request::AiHarness { .. }
             | Request::CycleAiHarness { .. }
-            | Request::ConfirmAi => self.ai_request(request, cx),
+            | Request::ConfirmAi
+            | Request::TurnOffAi => self.ai_request(request, cx),
         }
     }
 
@@ -2011,7 +2012,10 @@ pub(super) fn card(
                         label.cursor_pointer().on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|inbox, _, _, cx| {
-                                if inbox.session.overlay == Overlay::Settings {
+                                // A confirmed AI choice holds the page until it saves.
+                                if inbox.session.overlay == Overlay::Settings
+                                    && !inbox.session.settings_nav.ai_confirm_busy
+                                {
                                     cx.stop_propagation();
                                     inbox.session.settings_nav.back();
                                     inbox.settings_view.reset_scroll();
@@ -2865,6 +2869,19 @@ pub(super) fn card(
                     .border_t_1()
                     .border_color(rgb(theme.border))
                     .child(confirm_button(theme, "Cancel", false, live, cx))
+                    // A blocked feature that is on can be turned off from here.
+                    .when(session.settings_nav.ai_confirm_on, |footer| {
+                        footer.child(account_button(
+                            theme,
+                            "turn-off-ai",
+                            "Turn off · d",
+                            KeyId::Char(nav::TURN_OFF_AI_KEY),
+                            false,
+                            false,
+                            live,
+                            cx,
+                        ))
+                    })
                     .when_some(chosen, |footer, option| {
                         footer.child(confirm_button(
                             theme,

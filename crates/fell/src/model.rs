@@ -2694,6 +2694,12 @@ impl Session {
                 ..Step::default()
             };
         }
+        // A confirmed choice is saving: it can't be cancelled half-way.
+        if matches!(self.settings_nav.page, Page::ConfirmAi { .. })
+            && self.settings_nav.ai_confirm_busy
+        {
+            return Step::default();
+        }
         if key == KeyId::Char(settings::OPEN_AGENTS_KEY)
             && matches!(
                 self.settings_nav.page,
@@ -2706,6 +2712,9 @@ impl Session {
             // Only y turns a feature on, so a stray Enter never sends mail anywhere.
             let request = match key {
                 KeyId::Char('y') => Some(Request::ConfirmAi),
+                KeyId::Char(settings::TURN_OFF_AI_KEY) if self.settings_nav.ai_confirm_on => {
+                    Some(Request::TurnOffAi)
+                }
                 KeyId::Char('n') | KeyId::Escape => {
                     self.settings_nav.back();
                     None

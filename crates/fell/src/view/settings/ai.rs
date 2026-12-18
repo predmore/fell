@@ -27,6 +27,8 @@ pub(in crate::view) struct AiState {
     /// Writes still on their way. Store calls run in order, so a read that
     /// starts after a write sees it, and a write's own answer updates its row.
     saving: usize,
+    /// Saves started so far; a read issued before one may be stale.
+    saves_started: u64,
 }
 
 /// A harness a feature can be turned on with.
@@ -383,6 +385,23 @@ impl Inbox {
                 self.settings_view.ai.choice =
                     step(&options, &self.settings_view.ai.choice, backwards);
             }
+            Request::TurnOffAi => {
+                let Page::ConfirmAi { feature } = self.session.settings_nav.page else {
+                    return;
+                };
+                let current = self.settings_view.ai.features.get(&feature).cloned();
+                if let Some(current) = current.filter(|current| current.enabled) {
+                    self.save_ai(
+                        feature,
+                        AiFeatureSettings {
+                            enabled: false,
+                            ..current
+                        },
+                        None,
+                        cx,
+                    );
+                }
+            }
             Request::ConfirmAi => {
                 let Page::ConfirmAi { feature } = self.session.settings_nav.page else {
                     return;
@@ -418,6 +437,17 @@ impl Inbox {
 
     /// The confirmation grows by a line when its harness can't read the mailbox.
     pub(super) fn sync_ai_confirm_note(&mut self) {
+        let nav = &mut self.session.settings_nav;
+        nav.ai_confirm_busy = self.settings_view.ai.saving > 0;
+        nav.ai_confirm_on = match nav.page {
+            Page::ConfirmAi { feature } => self
+                .settings_view
+                .ai
+                .features
+                .get(&feature)
+                .is_some_and(|settings| settings.enabled),
+            _ => false,
+        };
         let options = options(self.settings_view.harnesses.as_ref());
         let ai = &self.settings_view.ai;
         self.session.settings_nav.ai_confirm_note = ai
@@ -472,11 +502,17 @@ impl Inbox {
         }
         self.settings_view.ai.load_generation += 1;
         let generation = self.settings_view.ai.load_generation;
+        let saves = self.settings_view.ai.saves_started;
         let reply = self.store.ai_consent(account.clone());
         cx.spawn(async move |this, cx| {
             let reply = reply.await;
             let _ = this.update(cx, |inbox, cx| {
                 if inbox.settings_view.ai.load_generation != generation {
+                    return;
+                }
+                // A save that started after this read may have landed first.
+                if inbox.settings_view.ai.saves_started != saves {
+                    inbox.load_ai(cx);
                     return;
                 }
                 match reply {
@@ -503,6 +539,8 @@ impl Inbox {
     ) {
         let account = self.account_id.clone();
         self.settings_view.ai.saving += 1;
+        self.settings_view.ai.saves_started += 1;
+        self.sync_ai_confirm_note();
         let saved = settings.clone();
         let reply =
             self.store
@@ -525,6 +563,7 @@ impl Inbox {
                     }
                     _ => inbox.settings_notice("Could not save AI settings", true, cx),
                 }
+                inbox.sync_ai_confirm_note();
                 cx.notify();
             });
         })
@@ -763,17 +802,13 @@ mod tests {
                 feature: AiFeature::Summary
             }
         );
-        key(&mut app, window, KeyId::Char('n'));
-        window
-            .update(&mut app, |inbox, _, _| {
-                inbox.settings_view.ai.readers.insert("codex".into());
-            })
-            .unwrap();
-
-        // Turning it off needs no confirmation and keeps the chosen harness.
-        key(&mut app, window, KeyId::Enter);
-        wait_until(&mut app, window, |inbox| inbox.settings_view.ai.saving == 0);
-        assert_eq!(page(&mut app, window), Page::Section(Section::Ai));
+        // A blocked feature that is on can be turned off right here, without
+        // confirming a harness or granting Read.
+        key(&mut app, window, KeyId::Char('d'));
+        wait_until(&mut app, window, |inbox| {
+            inbox.settings_view.ai.saving == 0
+                && inbox.session.settings_nav.page == Page::Section(Section::Ai)
+        });
         assert_eq!(
             saved(&mut app, window),
             AiFeatureSettings {
@@ -781,6 +816,43 @@ mod tests {
                 harness_override: Some("codex".into()),
             }
         );
+        let codex = window
+            .update(&mut app, |inbox, _, _| {
+                inbox
+                    .store
+                    .agent_grant_for_test(inbox.account_id.clone(), "codex")
+            })
+            .unwrap();
+        // The test cleared Codex from the page's list, not from the store.
+        assert!(block_on(codex).unwrap().unwrap().read);
+    }
+
+    #[test]
+    fn a_confirmed_choice_holds_until_it_is_saved() {
+        let (mut app, window) = ai_page();
+        key(&mut app, window, KeyId::Enter);
+        // y, then n or Escape before the write answers: neither can cancel
+        // a consent that is already being saved.
+        window
+            .update(&mut app, |inbox, _, cx| {
+                for press in [KeyId::Char('y'), KeyId::Char('n'), KeyId::Escape] {
+                    let before = inbox.before_step();
+                    let step = inbox.session.on_key(press, 10);
+                    inbox.apply_step(step, before, cx);
+                    assert_eq!(
+                        inbox.session.settings_nav.page,
+                        Page::ConfirmAi {
+                            feature: AiFeature::Summary
+                        }
+                    );
+                }
+            })
+            .unwrap();
+        wait_until(&mut app, window, |inbox| {
+            inbox.settings_view.ai.saving == 0
+                && inbox.session.settings_nav.page == Page::Section(Section::Ai)
+        });
+        assert!(saved(&mut app, window).enabled);
     }
 
     #[test]
