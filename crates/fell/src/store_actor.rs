@@ -576,7 +576,6 @@ impl SummaryStore {
         let account = work.input.account().clone();
         let harness = work.harness_id().to_owned();
         let uses_panel = work.uses_panel_harness();
-        let message_count = u32::try_from(work.input.context().items.len()).unwrap_or(u32::MAX);
         send(
             &self.lane,
             move |store| {
@@ -592,21 +591,33 @@ impl SummaryStore {
                 if !grant.enabled || !grant.read {
                     return Err(SummaryError::ReadAccess);
                 }
-                // The task launches next, so the ledger notes it now.
-                let locality = config.locality(&harness).unwrap_or_default();
-                store
-                    .record_ai_task(
-                        &account,
-                        &AiLedgerEntry {
-                            sent_unix: crate::present::now_unix(),
-                            feature: AiFeature::Summary,
-                            harness_id: harness,
-                            locality,
-                            message_count,
-                        },
-                    )
-                    .map_err(|_| SummaryError::Storage)?;
                 Ok(())
+            },
+            None,
+        )
+    }
+
+    /// Note in the ledger that an authorized task is launching with its thread text.
+    /// Call it only once the harness and its tools resolved.
+    pub fn note_launch(
+        &self,
+        work: &SummaryWork,
+        config: &Config,
+    ) -> oneshot::Receiver<Result<(), SummaryError>> {
+        let account = work.input.account().clone();
+        let entry = AiLedgerEntry {
+            sent_unix: crate::present::now_unix(),
+            feature: AiFeature::Summary,
+            harness_id: work.harness_id().to_owned(),
+            locality: config.locality(work.harness_id()).unwrap_or_default(),
+            message_count: u32::try_from(work.input.context().items.len()).unwrap_or(u32::MAX),
+        };
+        send(
+            &self.lane,
+            move |store| {
+                store
+                    .record_ai_task(&account, &entry)
+                    .map_err(|_| SummaryError::Storage)
             },
             None,
         )
@@ -1155,7 +1166,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_an_authorized_summary_is_noted_in_the_ledger() {
+    fn only_a_launching_summary_is_noted_in_the_ledger() {
         use futures::executor::block_on;
         let config = || crate::agent_config::parse("[panel]\nharness = 'goose'\n").unwrap();
         let (store, request) = summary_fixture(true);
@@ -1211,6 +1222,12 @@ pub(crate) mod tests {
         ))
         .unwrap();
         assert_eq!(block_on(store.authorize(&work, config())).unwrap(), Ok(()));
+        // Authorizing alone records nothing: the harness may still fail to resolve.
+        assert!(ledger(&store).is_empty());
+        assert_eq!(
+            block_on(store.note_launch(&work, &config())).unwrap(),
+            Ok(())
+        );
         let ledger = ledger(&store);
         assert_eq!(ledger.len(), 1);
         assert_eq!(ledger[0].feature, AiFeature::Summary);
