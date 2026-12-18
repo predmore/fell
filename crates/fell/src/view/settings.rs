@@ -1029,7 +1029,17 @@ impl Inbox {
                         // Below the split-view threshold there is no divider
                         // to step from. Start at the first split width.
                         let width = self.window_width.max(crate::present::NARROW_WIDTH);
-                        let share = super::list_width(width, None, self.theme.ui_px) / width;
+                        // Step from the divider on screen: beside the agent
+                        // panel the automatic list is narrower than the
+                        // window alone would make it.
+                        let list = self
+                            .list_drawn
+                            .filter(|_| self.window_width >= crate::present::NARROW_WIDTH)
+                            .map_or_else(
+                                || super::list_width(width, None, self.theme.ui_px),
+                                |(_, drawn)| drawn,
+                            );
+                        let share = list / width;
                         Edit::CyclePaneSplit(
                             settings::automatic_split_step(share, backwards),
                             backwards,
