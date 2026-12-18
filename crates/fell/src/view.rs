@@ -7200,7 +7200,11 @@ impl Inbox {
         let range = if delta < 0. {
             (measured_y, 0.)
         } else if next_y <= -max {
-            (-max, -max + self.blank_below_messages(item_bounds))
+            // A short thread's blank can reach past the top: never above it.
+            (
+                -max,
+                (-max + self.blank_below_messages(item_bounds)).min(0.),
+            )
         } else {
             (-max, measured_y)
         };
