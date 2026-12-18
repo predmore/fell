@@ -15901,10 +15901,20 @@ fn plain_message_body(
             .iter()
             .position(|(_, kind, _)| kind.is_some())
             .filter(|_| folds.name_key);
-        // A forwarded message's rule goes on the side its header reads from.
-        let forward = body.forward.map(|at| match &body.blocks[at..] {
-            [BodyBlock::Forward { header, .. }, ..] => crate::render::is_right_to_left(header),
-            _ => false,
+        // A forwarded message's rule goes on the side its body reads from,
+        // not its header's Latin field names.
+        let forward = body.forward.map(|at| {
+            body.blocks[at..]
+                .iter()
+                .find_map(|block| match block {
+                    BodyBlock::Text(text) | BodyBlock::Quoted(text) | BodyBlock::Quiet(text)
+                        if text.chars().any(char::is_alphabetic) =>
+                    {
+                        Some(crate::render::is_right_to_left(text))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(false)
         });
         let outer = folds;
         let sections = runs
@@ -15944,6 +15954,7 @@ fn plain_message_body(
                                     |columns| columns.prose,
                                     |_, live| {
                                         div()
+                                            .pb(px(8.))
                                             .line_height(pitch)
                                             .text_color(rgb(theme.dimmed))
                                             .child(crate::render::plain_text(
@@ -16070,7 +16081,14 @@ fn plain_message_body(
                 };
                 (in_forward, element)
             });
-        forwarded_parts(theme, outer.columns, forward, sections)
+        let tail = match body.blocks.last() {
+            Some(BodyBlock::Quote(_) | BodyBlock::Signature(_) | BodyBlock::Forward { .. }) => {
+                FOLD_GAP_PX
+            }
+            Some(BodyBlock::Quoted(_)) => 16.,
+            _ => gap,
+        };
+        forwarded_parts(theme, (outer.columns, tail), forward, sections)
     };
     div().children(blocks).into_any_element()
 }
@@ -16098,12 +16116,31 @@ fn html_sections(
         .with_reader_decimal_lists(body.web.has_reader_decimal_lists())
         .with_top_level_lists(&folded.document.blocks);
     // A forward is painted natively only when the whole body is.
+    // The rule goes on the side the forwarded text reads from: its body,
+    // not the header's Latin field names.
     let forward = folded
         .sections
         .iter()
-        .position(|section| section.forwarded)
-        .filter(|_| !only_folds)
-        .map(|at| body.rtl.get(at).copied().unwrap_or(false));
+        .any(|section| section.forwarded)
+        .then(|| {
+            folded
+                .sections
+                .iter()
+                .position(|section| section.forwarded && section.forwarded_from.is_none())
+                .and_then(|at| body.rtl.get(at).copied())
+                .unwrap_or(false)
+        })
+        .filter(|_| !only_folds);
+    // The forward's rule ends with its last line, not its bottom padding.
+    let tail = folded.sections.last().map_or(0., |section| {
+        if section.fold.is_some() || section.forwarded_from.is_some() {
+            FOLD_GAP_PX
+        } else if section.quoted {
+            16.
+        } else {
+            8.
+        }
+    });
     let outer = folds;
     let first_fold = folded
         .sections
@@ -16156,7 +16193,10 @@ fn html_sections(
                     (columns.prose, columns.pane_right),
                     reveal,
                     || {
+                        // A paragraph's gap between the opened header and
+                        // the forwarded body.
                         div()
+                            .pb(px(8.))
                             .text_color(rgb(theme.dimmed))
                             .child(crate::render::blocks_column_with_headings(
                                 blocks,
@@ -16223,7 +16263,7 @@ fn html_sections(
             };
             (in_forward, element)
         });
-    forwarded_parts(theme, outer.columns, forward, sections)
+    forwarded_parts(theme, (outer.columns, tail), forward, sections)
 }
 
 /// Gather the forwarded part of a body under one rule: a forward written
@@ -16231,7 +16271,7 @@ fn html_sections(
 /// stays open and in the body colour; the rule and its indent set it apart.
 fn forwarded_parts(
     theme: &Theme,
-    columns: ReaderColumns,
+    (columns, tail): (ReaderColumns, f32),
     rtl: Option<bool>,
     sections: impl Iterator<Item = (bool, gpui::AnyElement)>,
 ) -> Vec<gpui::AnyElement> {
@@ -16260,7 +16300,7 @@ fn forwarded_parts(
                         .absolute()
                         .left(px(edge))
                         .top_0()
-                        .bottom_0()
+                        .bottom(px(tail))
                         .w(px(FORWARD_RULE_PX))
                         .bg(rgb(crate::theme::strong_border(theme))),
                 )
