@@ -5,9 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::store_actor::{AiConsent, AiFeatureSettings};
+use crate::view::AccountId;
 use fell_api::ai::{AiFeature, Locality};
-use fell_core::AccountId;
-use fell_core::ai_policy::AiFeatureSettings;
 use gpui::Context;
 
 use super::{ConfigRequest, HarnessSettings, Inbox};
@@ -99,11 +99,11 @@ pub(super) fn confirm_title(feature: AiFeature) -> &'static str {
 
 fn blurb(feature: AiFeature) -> &'static str {
     match feature {
-        AiFeature::Summary => "Summarize the open conversation in the reader.",
-        AiFeature::Ask => "Ask the agent panel about this thread.",
-        AiFeature::Triage => "Suggest a category, priority and next step.",
-        AiFeature::PlainEnglishSearch => "Turn a plain question into a search.",
-        AiFeature::DraftAssist => "Draft a reply or rewrite text in Compose.",
+        AiFeature::Summary => "Summarize the open conversation",
+        AiFeature::Ask => "Ask the agent panel about this thread",
+        AiFeature::Triage => "Suggest a category, priority and next step",
+        AiFeature::PlainEnglishSearch => "Turn a plain question into a search",
+        AiFeature::DraftAssist => "Draft a reply or rewrite text in Compose",
     }
 }
 
@@ -140,7 +140,7 @@ pub(super) const NEVER_SENT: &str = "Never sent: attachment files, passwords or 
 pub(super) const KEPT_LOCALLY: &str = "Fell keeps the results in this mailbox on this computer.";
 pub(super) const NO_HARNESS_NOTICE: &str = "No harness to run this.";
 pub(super) const NO_HARNESS: &str = "No harness is installed to run this. Press a to open Agents.";
-pub(super) const HARNESS_NOTE: &str = "The panel harness, or one just for this feature.";
+pub(super) const HARNESS_NOTE: &str = "Panel harness or one for this feature";
 
 /// How a feature row reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,17 +209,25 @@ pub(super) fn row_view(
         choices,
     }) = harnesses
     else {
-        return view(
-            RowState::Loading,
-            "Checking the harness…".into(),
-            "On",
-            None,
-        );
+        return match harnesses {
+            Some(_) => view(
+                RowState::Blocked,
+                "agents.toml has an error · Press a for Agents".into(),
+                "On",
+                None,
+            ),
+            None => view(
+                RowState::Loading,
+                "Checking the harness…".into(),
+                "On",
+                None,
+            ),
+        };
     };
     let Some(id) = settings.harness_override.as_deref().or(config.selected()) else {
         return view(
             RowState::Blocked,
-            "No panel harness is chosen. Press a for Agents.".into(),
+            "No panel harness is chosen · Press a for Agents".into(),
             "No harness",
             None,
         );
@@ -232,7 +240,7 @@ pub(super) fn row_view(
     else {
         return RowView {
             state: RowState::Blocked,
-            description: format!("{name} isn't installed. Press a for Agents."),
+            description: format!("{name} isn't installed · Press a for Agents"),
             value: "On".into(),
             detail: Some(format!("{name} · not installed")),
         };
@@ -278,8 +286,8 @@ pub(super) fn option_detail(option: &HarnessOption) -> &'static str {
 
 fn locality_detail(panel: bool, locality: Locality) -> &'static str {
     match (panel, locality) {
-        (true, Locality::Remote) => "panel harness · remote",
-        (true, Locality::Local) => "panel harness · local",
+        (true, Locality::Remote) => "panel · remote",
+        (true, Locality::Local) => "panel · local",
         (false, Locality::Remote) => "remote",
         (false, Locality::Local) => "local",
     }
@@ -394,8 +402,15 @@ impl Inbox {
             .is_some_and(|option| ai.read_note(option).is_some());
     }
 
-    /// The feature's settings, once read for the inbox's account.
+    /// The feature's settings, once read for the inbox's account and once
+    /// Fell knows which harnesses can run it.
     fn ai_settings(&self, feature: AiFeature) -> Option<AiFeatureSettings> {
+        if !matches!(
+            self.settings_view.harnesses,
+            Some(HarnessSettings { config: Ok(_), .. })
+        ) {
+            return None;
+        }
         let state = &self.settings_view.ai;
         (state.account.as_ref() == Some(&self.account_id) && state.saving == 0)
             .then(|| state.features.get(&feature).cloned().unwrap_or_default())
@@ -434,20 +449,7 @@ impl Inbox {
         }
         self.settings_view.ai.load_generation += 1;
         let generation = self.settings_view.ai.load_generation;
-        let read = account.clone();
-        let reply = self.store.call(move |store| {
-            let features = AiFeature::ALL
-                .into_iter()
-                .map(|feature| Ok((feature, store.ai_feature_settings(&read, feature)?)))
-                .collect::<fell_core::Result<HashMap<_, _>>>()?;
-            let readers = store
-                .list_agent_grants()?
-                .into_iter()
-                .filter(|agent| agent.account_id == read && agent.grant.enabled && agent.grant.read)
-                .map(|agent| agent.agent_id)
-                .collect::<HashSet<_>>();
-            fell_core::Result::Ok((features, readers))
-        });
+        let reply = self.store.ai_consent(account.clone());
         cx.spawn(async move |this, cx| {
             let reply = reply.await;
             let _ = this.update(cx, |inbox, cx| {
@@ -455,7 +457,7 @@ impl Inbox {
                     return;
                 }
                 match reply {
-                    Ok(Ok((features, readers))) => {
+                    Ok(Ok(AiConsent { features, readers })) => {
                         inbox.settings_view.ai.account = Some(account);
                         inbox.settings_view.ai.features = features;
                         inbox.settings_view.ai.readers = readers;
@@ -479,23 +481,9 @@ impl Inbox {
         let account = self.account_id.clone();
         self.settings_view.ai.saving += 1;
         let saved = settings.clone();
-        let write = account.clone();
-        let reader = allow_read.clone();
-        let reply = self.store.call(move |store| {
-            if let Some(harness) = &reader {
-                // Only Read is added; a disabled grant brings back no other scope.
-                let stored = store.agent_grant(&write, harness)?;
-                let mut grant = if stored.enabled {
-                    stored
-                } else {
-                    fell_core::AgentGrant::DISABLED
-                };
-                grant.enabled = true;
-                grant.read = true;
-                store.set_agent_grant(&write, harness, grant)?;
-            }
-            store.set_ai_feature_settings(&write, feature, &settings)
-        });
+        let reply =
+            self.store
+                .save_ai_consent(account.clone(), feature, settings, allow_read.clone());
         cx.spawn(async move |this, cx| {
             let reply = reply.await;
             let _ = this.update(cx, |inbox, cx| {
@@ -555,15 +543,8 @@ mod tests {
             .update(&mut app, |inbox, _, _| {
                 let account = crate::fixtures::fixture_account();
                 inbox.account_id = account.id.clone();
-                inbox.store.call(move |store| {
-                    store.upsert_account(&account)?;
-                    // Codex can read this mailbox; Goose can't.
-                    store.set_agent_grant(
-                        &account.id,
-                        "codex",
-                        fell_core::AgentGrant::enabled(true, false, false),
-                    )
-                })
+                // Codex can read this mailbox; Goose can't.
+                inbox.store.seed_ai_account("codex")
             })
             .unwrap();
         block_on(ready).unwrap().unwrap();
@@ -641,13 +622,15 @@ mod tests {
     fn saved(app: &mut TestAppContext, window: WindowHandle<Inbox>) -> AiFeatureSettings {
         let reply = window
             .update(app, |inbox, _, _| {
-                let account = inbox.account_id.clone();
-                inbox
-                    .store
-                    .call(move |store| store.ai_feature_settings(&account, AiFeature::Summary))
+                inbox.store.ai_consent(inbox.account_id.clone())
             })
             .unwrap();
-        block_on(reply).unwrap().unwrap()
+        block_on(reply)
+            .unwrap()
+            .unwrap()
+            .features
+            .remove(&AiFeature::Summary)
+            .unwrap_or_default()
     }
 
     #[test]
@@ -812,10 +795,9 @@ mod tests {
         // Goose couldn't read the mailbox, so confirming also allowed Read.
         let grant = window
             .update(&mut app, |inbox, _, _| {
-                let account = inbox.account_id.clone();
                 inbox
                     .store
-                    .call(move |store| store.agent_grant(&account, "goose"))
+                    .agent_grant_for_test(inbox.account_id.clone(), "goose")
             })
             .unwrap();
         let grant = block_on(grant).unwrap().unwrap();
@@ -823,6 +805,58 @@ mod tests {
         key(&mut app, window, KeyId::Enter);
         wait_until(&mut app, window, |inbox| inbox.settings_view.ai.saving == 0);
         assert!(!saved(&mut app, window).enabled);
+    }
+
+    #[test]
+    fn rows_ignore_keys_until_the_harnesses_are_known() {
+        let (mut app, window) = ai_page();
+        key(&mut app, window, KeyId::Enter);
+        key(&mut app, window, KeyId::Char('y'));
+        wait_until(&mut app, window, |inbox| {
+            inbox.settings_view.ai.saving == 0
+                && inbox.session.settings_nav.page == Page::Section(Section::Ai)
+        });
+        assert!(saved(&mut app, window).enabled);
+        // Still checking, then an agents.toml that doesn't parse: Enter must
+        // not quietly turn the feature off, nor claim there is no harness.
+        for harnesses in [
+            None,
+            Some(HarnessSettings {
+                config: agent_config::parse("[panel]\nharness = 42"),
+                choices: Vec::new(),
+            }),
+        ] {
+            let broken = harnesses.is_some();
+            window
+                .update(&mut app, |inbox, _, _| {
+                    inbox.settings_view.harnesses = harnesses
+                })
+                .unwrap();
+            for press in [KeyId::Enter, KeyId::Char('l')] {
+                key(&mut app, window, press);
+                assert_eq!(page(&mut app, window), Page::Section(Section::Ai));
+            }
+            wait_until(&mut app, window, |inbox| inbox.settings_view.ai.saving == 0);
+            assert!(saved(&mut app, window).enabled);
+            let state = window
+                .update(&mut app, |inbox, _, _| {
+                    row_view(
+                        &inbox.settings_view.ai,
+                        inbox.settings_view.harnesses.as_ref(),
+                        AiFeature::Summary,
+                    )
+                    .state
+                })
+                .unwrap();
+            assert_eq!(
+                state,
+                if broken {
+                    RowState::Blocked
+                } else {
+                    RowState::Loading
+                }
+            );
+        }
     }
 
     #[test]

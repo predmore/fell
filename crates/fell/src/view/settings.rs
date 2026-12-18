@@ -1913,7 +1913,12 @@ pub(super) fn card_height(nav: &nav::Nav, room: f32, narrow: bool, font_size: f3
         Page::ConfirmAccountRemoval { .. } => 98.,
         Page::ConfirmModel { install: true } if narrow => 445.,
         Page::ConfirmModel { .. } => 370.,
-        Page::ConfirmAi { .. } => AI_CONFIRM_HEIGHT + if nav.ai_confirm_note { 24. } else { 0. },
+        // Under 500 px the card narrows and wraps the statement and Read line.
+        Page::ConfirmAi { .. } => {
+            AI_CONFIRM_HEIGHT
+                + if nav.ai_confirm_note { 24. } else { 0. }
+                + if narrow { 44. } else { 0. }
+        }
         Page::IdentityImport => 54. + (nav.identity_candidates + 1) as f32 * IDENTITY_ROW_HEIGHT,
         Page::Bindings => unreachable!(),
     };

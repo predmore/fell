@@ -19,10 +19,12 @@ use fell_agent::{
     ai::{AiCancel, AiTaskSpec},
 };
 use fell_api::ai::{CachedThreadSummary, ThreadSummaryStatus};
+pub(crate) use fell_core::ai_policy::AiFeatureSettings;
 use fell_core::{
-    AccountId, Error as CoreError, ListKey, MessageId, Result as CoreResult, Store, ThreadId,
+    AccountId, AgentGrant, Error as CoreError, ListKey, MessageId, Result as CoreResult, Store,
+    ThreadId,
     ai_ledger::AiLedgerEntry,
-    ai_policy::{AiDenial, AiFeature, AiFeatureSettings, AiPolicy},
+    ai_policy::{AiDenial, AiFeature, AiPolicy},
     diagnostic,
     store::context::format_context_hash,
     thread_summary::{
@@ -275,6 +277,92 @@ impl StoreClient {
         async move { reply.await.unwrap_or(Err(AskHarnessError::Storage)) }
     }
 
+    /// One account's AI feature settings and the harnesses that may read it.
+    pub(crate) fn ai_consent(
+        &self,
+        account: AccountId,
+    ) -> oneshot::Receiver<CoreResult<AiConsent>> {
+        send(
+            &self.interactive,
+            move |store| {
+                let features = AiFeature::ALL
+                    .into_iter()
+                    .map(|feature| Ok((feature, store.ai_feature_settings(&account, feature)?)))
+                    .collect::<CoreResult<_>>()?;
+                let readers = store
+                    .list_agent_grants()?
+                    .into_iter()
+                    .filter(|agent| {
+                        agent.account_id == account && agent.grant.enabled && agent.grant.read
+                    })
+                    .map(|agent| agent.agent_id)
+                    .collect();
+                Ok(AiConsent { features, readers })
+            },
+            None,
+        )
+    }
+
+    /// Save one feature's consent. When the user's confirmation said so,
+    /// `allow_read` first gets Read on this account; no other scope is added.
+    pub(crate) fn save_ai_consent(
+        &self,
+        account: AccountId,
+        feature: AiFeature,
+        settings: AiFeatureSettings,
+        allow_read: Option<String>,
+    ) -> oneshot::Receiver<CoreResult<()>> {
+        send(
+            &self.interactive,
+            move |store| {
+                if let Some(harness) = &allow_read {
+                    // A disabled grant brings back no other scope.
+                    let stored = store.agent_grant(&account, harness)?;
+                    let mut grant = if stored.enabled {
+                        stored
+                    } else {
+                        AgentGrant::DISABLED
+                    };
+                    grant.enabled = true;
+                    grant.read = true;
+                    store.set_agent_grant(&account, harness, grant)?;
+                }
+                store.set_ai_feature_settings(&account, feature, &settings)
+            },
+            None,
+        )
+    }
+
+    /// The fixture account, with `reader` allowed to read it.
+    #[cfg(test)]
+    pub(crate) fn seed_ai_account(
+        &self,
+        reader: &'static str,
+    ) -> oneshot::Receiver<CoreResult<()>> {
+        send(
+            &self.interactive,
+            move |store| {
+                let account = crate::fixtures::fixture_account();
+                store.upsert_account(&account)?;
+                store.set_agent_grant(&account.id, reader, AgentGrant::enabled(true, false, false))
+            },
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn agent_grant_for_test(
+        &self,
+        account: AccountId,
+        agent: &'static str,
+    ) -> oneshot::Receiver<CoreResult<AgentGrant>> {
+        send(
+            &self.interactive,
+            move |store| store.agent_grant(&account, agent),
+            None,
+        )
+    }
+
     pub(crate) fn summaries(&self) -> SummaryStore {
         SummaryStore {
             lane: self.background_lane().clone(),
@@ -462,6 +550,14 @@ impl StoreClient {
 
 /// The summary operations accepted by the mailbox worker.
 #[derive(Clone)]
+/// One account's AI consent, as Settings › AI shows it.
+#[derive(Debug, Default)]
+pub(crate) struct AiConsent {
+    pub features: std::collections::HashMap<AiFeature, AiFeatureSettings>,
+    /// Harnesses with Read access to this account; tasks need it to read mail.
+    pub readers: std::collections::HashSet<String>,
+}
+
 pub(crate) struct SummaryStore {
     lane: mpsc::Sender<Job>,
 }
@@ -1164,11 +1260,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             store
-                .set_agent_grant(
-                    &account,
-                    "goose",
-                    fell_core::AgentGrant::enabled(true, false, false),
-                )
+                .set_agent_grant(&account, "goose", AgentGrant::enabled(true, false, false))
                 .unwrap();
             (
                 store,
@@ -1215,7 +1307,7 @@ pub(crate) mod tests {
             &store.lane,
             move |store| {
                 store
-                    .set_agent_grant(&revoke, "goose", fell_core::AgentGrant::DISABLED)
+                    .set_agent_grant(&revoke, "goose", AgentGrant::DISABLED)
                     .unwrap()
             },
             None,
@@ -1232,11 +1324,7 @@ pub(crate) mod tests {
             &store.lane,
             move |store| {
                 store
-                    .set_agent_grant(
-                        &grant,
-                        "goose",
-                        fell_core::AgentGrant::enabled(true, false, false),
-                    )
+                    .set_agent_grant(&grant, "goose", AgentGrant::enabled(true, false, false))
                     .unwrap()
             },
             None,
