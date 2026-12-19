@@ -189,6 +189,14 @@ pub(crate) fn target_key_on(
     }
 }
 
+pub(crate) fn key_by_id_on(
+    conn: &Connection,
+    account: &AccountId,
+    id: i64,
+) -> Result<EmbeddingIndexKey> {
+    read_key_id(conn, account, id)
+}
+
 pub(crate) fn key_id_on(conn: &Connection, key: &EmbeddingIndexKey) -> Result<Option<i64>> {
     key_id(conn, key)
 }

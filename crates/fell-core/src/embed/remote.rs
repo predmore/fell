@@ -358,9 +358,11 @@ impl RemoteWorker {
     ) -> Result<bool> {
         let tracked = self.accounts.get(account).expect("tracked");
         let (config, consent) = (tracked.config.clone(), tracked.consent.clone());
-        let opened = self.watching(account, &consent, stop, |cancel| {
-            source.open(account, &config, &consent, cancel)
-        });
+        let opened = self
+            .watching(account, &consent, stop, |cancel| {
+                source.open(account, &config, &consent, cancel)
+            })
+            .unwrap_or(Err(EmbedError::Retryable { retry_after: None }));
         let tracked = self.accounts.get_mut(account).expect("tracked");
         let opened = match opened {
             Ok(opened) => opened,
@@ -416,6 +418,12 @@ impl RemoteWorker {
         account: &AccountId,
         stop: &AtomicBool,
     ) -> Result<Batch> {
+        if !self.ensure_watch() {
+            if let Some(tracked) = self.accounts.get_mut(account) {
+                tracked.wait(None);
+            }
+            return Ok(Batch::Wait);
+        }
         let version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
         let tracked = self.accounts.get_mut(account).expect("tracked");
         let Some(opened) = tracked.opened.as_ref() else {
@@ -516,9 +524,11 @@ impl RemoteWorker {
                     text: &candidate.input,
                 })
                 .collect();
-            let result = self.watching(account, &consent, stop, |cancel| {
-                provider.embed_batch_until(&passages, cancel)
-            });
+            let result = self
+                .watching(account, &consent, stop, |cancel| {
+                    provider.embed_batch_until(&passages, cancel)
+                })
+                .unwrap_or(Err(EmbedError::Retryable { retry_after: None }));
             drop(passages);
             // Results that arrive after a withdrawal or a stop are dropped.
             if stop.load(Ordering::Relaxed)
@@ -614,30 +624,39 @@ impl RemoteWorker {
 
     /// Run `call` while a watcher cancels it once the account's consent
     /// changes or the indexer stops.
-    fn watching<T>(
-        &mut self,
-        account: &AccountId,
-        consent: &RemoteConsent,
-        stop: &AtomicBool,
-        call: impl FnOnce(&AtomicBool) -> T,
-    ) -> T {
+    /// Open the watcher's connection. Without it nothing is sent, since a
+    /// withdrawal could not cancel a request in flight.
+    fn ensure_watch(&mut self) -> bool {
         if self.watch.is_none() {
             self.watch = Connection::open(&self.path).ok();
             if let Some(watch) = &self.watch {
                 let _ = watch.busy_timeout(Duration::from_millis(50));
             }
         }
-        let watch = self.watch.as_mut();
+        self.watch.is_some()
+    }
+
+    /// Run `call` while a watcher cancels it once the account's consent
+    /// changes or the indexer stops. `None` without a watcher connection.
+    fn watching<T>(
+        &mut self,
+        account: &AccountId,
+        consent: &RemoteConsent,
+        stop: &AtomicBool,
+        call: impl FnOnce(&AtomicBool) -> T,
+    ) -> Option<T> {
+        if !self.ensure_watch() {
+            return None;
+        }
+        let watch = self.watch.as_mut()?;
         let cancel = AtomicBool::new(false);
         let done = AtomicBool::new(false);
         let (cancel_flag, done_flag) = (&cancel, &done);
-        thread::scope(|scope| {
-            scope.spawn(move || {
+        Some(thread::scope(|scope| {
+            let watcher = scope.spawn(move || {
                 while !done_flag.load(Ordering::Relaxed) {
-                    let withdrawn = watch.as_ref().is_some_and(|conn| {
-                        remote_consent(conn, account)
-                            .is_ok_and(|current| current.as_ref() != Some(consent))
-                    });
+                    let withdrawn = remote_consent(&*watch, account)
+                        .is_ok_and(|current| current.as_ref() != Some(consent));
                     if withdrawn || stop.load(Ordering::Relaxed) {
                         cancel_flag.store(true, Ordering::Relaxed);
                         return;
@@ -645,10 +664,10 @@ impl RemoteWorker {
                     thread::park_timeout(WATCH_INTERVAL);
                 }
             });
-            let result = call(&cancel);
-            done.store(true, Ordering::Relaxed);
-            result
-        })
+            // Release the watcher as soon as the call returns or panics.
+            let _done = Done(&done, watcher.thread().clone());
+            call(&cancel)
+        }))
     }
 
     fn end_run(&mut self, conn: &Connection, account: &AccountId, outcome: RemoteRunOutcome) {
@@ -684,6 +703,15 @@ impl RemoteWorker {
         if let Some(tracked) = self.accounts.get_mut(account) {
             tracked.opened = None;
         }
+    }
+}
+
+struct Done<'a>(&'a AtomicBool, thread::Thread);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+        self.1.unpark();
     }
 }
 
@@ -818,8 +846,12 @@ fn fall_back_without_consent(conn: &Connection) -> Result<()> {
             active_key_on(conn, &account)?.filter(|key| key.provider.kind == ProviderKind::Local);
         let target = if target_is_local {
             selected_target(conn, &account)?
-        } else {
+        } else if active.is_some() {
             active.clone()
+        } else {
+            // After a remote key took over, go back to the newest local
+            // index still stored, which may only need new mail added.
+            newest_local_key(conn, &account)?
         };
         select_on(
             conn,
@@ -827,8 +859,29 @@ fn fall_back_without_consent(conn: &Connection) -> Result<()> {
             target.as_ref().map(|key| &key.provider),
             active.as_ref().map(|key| &key.provider),
         )?;
+        if active.is_none()
+            && let Some(target) = &target
+        {
+            Store::promote_embedding_index_on(conn, target)?;
+        }
     }
     Ok(())
+}
+
+fn newest_local_key(conn: &Connection, account: &AccountId) -> Result<Option<EmbeddingIndexKey>> {
+    let id: Option<i64> = conn
+        .prepare_cached(
+            "SELECT id FROM embedding_index_keys
+             WHERE account_id = ?1 AND provider_kind = 'local' ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([account.as_str()], |row| row.get(0))
+        .map(Some)
+        .or_else(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            error => Err(error),
+        })?;
+    id.map(|id| crate::store::embedding_indexes::key_by_id_on(conn, account, id))
+        .transpose()
 }
 
 fn selected_target(conn: &Connection, account: &AccountId) -> Result<Option<EmbeddingIndexKey>> {
@@ -1214,6 +1267,62 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
         assert_eq!(source.sent().len(), sent);
         assert!((0..3).all(|i| indexed(&store, &format!("m{i}@x")).is_none()));
+    }
+
+    #[test]
+    fn withdrawing_after_a_remote_takeover_restores_the_local_index() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mail.db");
+        let source = FakeSource::new();
+        let store = mailbox(&path, &source);
+        let local = EmbeddingIndexKey {
+            account: work(),
+            provider: ProviderId {
+                kind: ProviderKind::Local,
+                model: "local-test".into(),
+                dims: 2,
+                revision: "1".into(),
+            },
+        };
+        store
+            .select_embedding_index(&work(), Some(&local.provider), None)
+            .unwrap();
+        for (i, body) in [
+            "first private body",
+            "second private body",
+            "third private body",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                store
+                    .replace_indexed_passages(
+                        &local,
+                        &MessageId::new(format!("m{i}@x")),
+                        crate::EmbeddingInput {
+                            subject: "Subject",
+                            body,
+                            hash: "h",
+                        },
+                        &[vec![1.0, 0.0]],
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(store.promote_embedding_index(&local).unwrap());
+        store
+            .grant_remote_embedding_consent(&work(), &consent(HOST, MODEL), 1)
+            .unwrap();
+        drop(store);
+        let store = reopen(&path, &source);
+        wait_until("remote takeover", || {
+            store.active_embedding_index(&work()).unwrap() == Some(key())
+        });
+        store.withdraw_remote_embedding_consent(&work()).unwrap();
+        wait_until("local index restored", || {
+            store.active_embedding_index(&work()).unwrap() == Some(local.clone())
+        });
     }
 
     #[test]

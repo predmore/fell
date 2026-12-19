@@ -15,7 +15,7 @@ pub(super) use retirement::SCHEMA as RETIREMENT_SCHEMA;
 pub(crate) use retirement::{purge_retired_embedding_page, queue_retired_indexes};
 pub(super) use selection::SCHEMA as SELECTION_SCHEMA;
 pub(crate) use selection::{
-    PROMOTION_WINDOW, SearchSelection, active_key_on, ensure_search_log, key_id_on,
+    PROMOTION_WINDOW, SearchSelection, active_key_on, ensure_search_log, key_by_id_on, key_id_on,
     search_selection, select_on, target_key_on,
 };
 pub(super) use status::ensure_progress;
