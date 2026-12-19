@@ -250,6 +250,16 @@ impl Store {
             )
             .map_err(Error::from)?
             > 0;
+        // Deleting a remote build target would drop the selection row with
+        // it. Keep a local active key selected instead.
+        tx.execute(
+            "UPDATE embedding_index_selection SET target_id = active_id
+             WHERE account_id = ?1
+               AND target_id IN (SELECT id FROM embedding_index_keys WHERE provider_kind = 'remote')
+               AND active_id IN (SELECT id FROM embedding_index_keys WHERE provider_kind = 'local')",
+            [account.as_str()],
+        )
+        .map_err(Error::from)?;
         let indexes = tx
             .execute(
                 "DELETE FROM embedding_index_keys
@@ -614,6 +624,32 @@ mod tests {
             ]
         );
         assert_eq!(store.remote_embedding_ledger(&work, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn purging_a_remote_build_keeps_the_local_search_key() {
+        let store = store_with(&["work"]);
+        let work = account("work");
+        let local = key(&work, ProviderKind::Local, "minilm");
+        let remote = key(&work, ProviderKind::Remote, "a");
+        store
+            .select_embedding_index(&work, Some(&local.provider), None)
+            .unwrap();
+        assert!(store.promote_embedding_index(&local).unwrap());
+        store
+            .select_embedding_index(&work, Some(&remote.provider), Some(&local.provider))
+            .unwrap();
+        let mut config = EmbeddingConfig::default();
+        store
+            .purge_remote_embeddings(&work, &mut config, &Memory::default())
+            .unwrap();
+        assert_eq!(
+            store.active_embedding_index(&work).unwrap(),
+            Some(local.clone())
+        );
+        let status = store.embedding_index_status(&work).unwrap().unwrap();
+        assert_eq!(status.active_key, Some(local));
+        assert_eq!(status.building_key, None);
     }
 
     #[test]
