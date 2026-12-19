@@ -1167,7 +1167,11 @@ mod tests {
         let expected = [
             BodyBlock::Text("FYI".into()),
             BodyBlock::Forward {
-                summary: "Forwarded from Ada · Mon".into(),
+                from: std::sync::Arc::new(fell_render::ForwardedFrom {
+                    name: "Ada".into(),
+                    date: "Mon".into(),
+                    when: None,
+                }),
                 header: "From: Ada <ada@example.test>\nSent: Mon\nSubject: Plans".into(),
             },
             BodyBlock::Text("The plan.".into()),

@@ -13350,7 +13350,7 @@ impl ReaderBodies {
                         | BodyBlock::Quoted(text)
                         | BodyBlock::Quiet(text)
                         | BodyBlock::Signature(text) => !text.trim().is_empty(),
-                        BodyBlock::Forward { summary, .. } => !summary.is_empty(),
+                        BodyBlock::Forward { .. } => true,
                         BodyBlock::List(blocks) => !blocks.is_empty(),
                         BodyBlock::Markdown { .. } => true,
                     });
@@ -16451,10 +16451,10 @@ fn plain_message_body(
                             &markers,
                         ))
                         .into_any_element(),
-                    None if let BodyBlock::Forward { summary, header } = &body.blocks[at] => {
+                    None if let BodyBlock::Forward { from, header } = &body.blocks[at] => {
                         fold_section(
                             theme,
-                            FoldLabel::Forwarded(summary.clone()),
+                            FoldLabel::Forwarded(present::forward_summary(now_unix(), from).into()),
                             folds,
                             (folds.columns.prose, folds.columns.pane_right),
                             reveal,
@@ -16686,8 +16686,10 @@ fn html_sections(
             };
             let columns = folds.columns;
             let rtl = body.rtl.get(at).copied().unwrap_or(false);
-            let blocks = folded.blocks(section);
-            let probes = probes.map(|probes| probes.section(section.blocks.start));
+            // A forward's opened header leaves out its banner line.
+            let shown = folded.header_blocks(section);
+            let blocks = &folded.document.blocks[shown.clone()];
+            let probes = probes.map(|probes| probes.section(shown.start));
             let layout = columns
                 .blocks(folds.fill)
                 .with_remote_images(remote_images)
@@ -16709,9 +16711,9 @@ fn html_sections(
                         probes.as_ref(),
                     ))
                     .into_any_element(),
-                None if let Some(summary) = &section.forwarded_from => fold_section(
+                None if let Some(from) = &section.forwarded_from => fold_section(
                     theme,
-                    FoldLabel::Forwarded(present::display_safe(summary).into()),
+                    FoldLabel::Forwarded(present::forward_summary(now_unix(), from).into()),
                     folds,
                     (columns.prose, columns.pane_right),
                     reveal,

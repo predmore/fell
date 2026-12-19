@@ -11,6 +11,7 @@ mod cid;
 mod corpus;
 mod document;
 mod fixtures;
+mod header_date;
 mod history;
 mod html;
 mod markdown;
@@ -30,8 +31,9 @@ pub use document::{
     StyledDocument,
 };
 pub use fixtures::{Fixture, fixture, fixtures};
+pub use header_date::{HeaderDate, parse_header_date};
 pub use history::{
-    Fold, FoldedDocument, Section, authored_html_paragraphs, authored_paragraphs,
+    Fold, FoldedDocument, ForwardedFrom, Section, authored_html_paragraphs, authored_paragraphs,
     authored_plain_paragraphs, fold_history, fold_plain_history, is_forward_line,
     is_forward_subject, is_phone_signature, is_quoted_from_line,
 };
