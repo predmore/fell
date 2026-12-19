@@ -824,6 +824,8 @@ enum AfterBatch {
     Retry,
     /// Nothing to do before this delay, such as a model or endpoint retry.
     Wait(Duration),
+    /// An empty pass on one side, and the other side waits this long.
+    IdleWithin(Duration),
 }
 
 /// What the loop does after one remote step and one local step.
@@ -833,7 +835,9 @@ fn combine(a: AfterBatch, b: AfterBatch) -> AfterBatch {
         (Progress, _) | (_, Progress) => Progress,
         (Retry, _) | (_, Retry) => Retry,
         (Wait(x), Wait(y)) => Wait(x.min(y)),
-        (Wait(x), Idle) | (Idle, Wait(x)) => Wait(x),
+        (Wait(x), Idle) | (Idle, Wait(x)) => IdleWithin(x),
+        (IdleWithin(x), Wait(y) | IdleWithin(y)) | (Wait(y), IdleWithin(x)) => IdleWithin(x.min(y)),
+        (IdleWithin(x), Idle) | (Idle, IdleWithin(x)) => IdleWithin(x),
         (Idle, Idle) => Idle,
     }
 }
@@ -846,7 +850,8 @@ fn pause_after(kind: AfterBatch, idle: Duration) -> (Duration, Duration) {
         AfterBatch::Progress => (IDLE_MIN, BATCH_YIELD),
         AfterBatch::Idle => (next_idle(idle), idle),
         AfterBatch::Retry => (idle, BUSY_RETRY),
-        AfterBatch::Wait(wait) => (idle, wait.min(idle).max(BATCH_YIELD)),
+        AfterBatch::Wait(wait) => (idle, wait.clamp(BATCH_YIELD, IDLE_MAX)),
+        AfterBatch::IdleWithin(wait) => (next_idle(idle), wait.min(idle).max(BATCH_YIELD)),
     }
 }
 

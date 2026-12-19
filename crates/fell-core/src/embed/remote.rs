@@ -245,8 +245,9 @@ impl RemoteWorker {
     /// Do one unit of remote work. Without an installed source this does
     /// nothing at all.
     pub(super) fn step(&mut self, conn: &Connection, stop: &AtomicBool) -> AfterBatch {
+        // Without a source, leave the pace to the local side.
         let Some(source) = self.slot.get() else {
-            return AfterBatch::Idle;
+            return AfterBatch::Wait(super::IDLE_MAX);
         };
         match self.step_with(conn, source.as_ref(), stop) {
             Ok(kind) => kind,
@@ -366,9 +367,12 @@ impl RemoteWorker {
         let tracked = self.accounts.get_mut(account).expect("tracked");
         let opened = match opened {
             Ok(opened) => opened,
-            Err(_) => {
+            Err(error) => {
                 set_remote_target_problem(conn, account)?;
-                tracked.wait(None);
+                tracked.wait(match error {
+                    EmbedError::Retryable { retry_after } => retry_after,
+                    _ => None,
+                });
                 return Ok(false);
             }
         };
@@ -1331,7 +1335,7 @@ mod tests {
         let mut worker = RemoteWorker::new(Path::new(":memory:"), RemoteSlot { fixed: None });
         assert!(matches!(
             worker.step(&store.conn, &AtomicBool::new(false)),
-            AfterBatch::Idle
+            AfterBatch::Wait(super::super::IDLE_MAX)
         ));
     }
 }
