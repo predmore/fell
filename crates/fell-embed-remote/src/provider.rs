@@ -200,7 +200,11 @@ impl RemoteProvider {
         self.client.endpoint.host()
     }
 
-    fn embed_chunk(&self, texts: &[&str], stop: &AtomicBool) -> Result<Vec<Vec<f32>>, EmbedError> {
+    fn embed_chunk(
+        &self,
+        texts: &[&str],
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
         self.client
             .embed_until(texts, self.dimensions, Some(self.dims), stop)
     }
@@ -230,11 +234,22 @@ impl EmbeddingProvider for RemoteProvider {
     }
 
     fn embed_batch(&self, passages: &[Passage<'_>]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.embed_batch_until(passages, &AtomicBool::new(false))
+    }
+
+    /// Stops before the next request or retry once `cancel` is set. A
+    /// request already sent runs to its timeout and its result is dropped.
+    fn embed_batch_until(
+        &self,
+        passages: &[Passage<'_>],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
+        let cancelled = || cancel.load(Ordering::Relaxed);
         let texts: Vec<&str> = passages.iter().map(|passage| passage.text).collect();
         let chunks: Vec<&[&str]> = texts.chunks(self.limits.max_batch).collect();
         match chunks.as_slice() {
             [] => return Ok(Vec::new()),
-            [only] => return self.embed_chunk(only, &AtomicBool::new(false)),
+            [only] => return self.embed_chunk(only, &cancelled),
             _ => {}
         }
         let next = AtomicUsize::new(0);
@@ -246,10 +261,11 @@ impl EmbeddingProvider for RemoteProvider {
                 scope.spawn(|| {
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= chunks.len() || failed.load(Ordering::Relaxed) {
+                        let stop = || failed.load(Ordering::Relaxed) || cancelled();
+                        if i >= chunks.len() || stop() {
                             break;
                         }
-                        let result = self.embed_chunk(chunks[i], &failed);
+                        let result = self.embed_chunk(chunks[i], &stop);
                         // Stop early only for provider-wide failures, so a
                         // timeout on one chunk cannot hide a bad key on another.
                         if let Err(EmbedError::Fatal { .. } | EmbedError::Unavailable) = result {
@@ -281,7 +297,7 @@ impl EmbeddingProvider for RemoteProvider {
     }
 
     fn embed_query(&self, query: &str) -> Result<Vec<f32>, EmbedError> {
-        self.embed_chunk(&[query], &AtomicBool::new(false))?
+        self.embed_chunk(&[query], &|| false)?
             .pop()
             .ok_or(EmbedError::Invalid)
     }
@@ -363,7 +379,7 @@ impl Client {
         dimensions: Option<u32>,
         expected: Option<usize>,
     ) -> Result<Vec<Vec<f32>>, EmbedError> {
-        self.embed_until(texts, dimensions, expected, &AtomicBool::new(false))
+        self.embed_until(texts, dimensions, expected, &|| false)
     }
 
     /// As [`Client::embed`], but gives up before another try once `stop` is
@@ -373,7 +389,7 @@ impl Client {
         texts: &[&str],
         dimensions: Option<u32>,
         expected: Option<usize>,
-        stop: &AtomicBool,
+        stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<Vec<Vec<f32>>, EmbedError> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -388,6 +404,9 @@ impl Client {
         let deadline = self.clock.now() + self.timeout * MAX_ATTEMPTS;
         let mut attempt = 0;
         loop {
+            if stop() {
+                return Err(EmbedError::Retryable { retry_after: None });
+            }
             let remaining = deadline.saturating_duration_since(self.clock.now());
             if remaining.is_zero() {
                 return Err(EmbedError::Retryable { retry_after: None });
@@ -399,16 +418,10 @@ impl Client {
             };
             let delay = retry_after.unwrap_or_else(|| backoff(attempt));
             let wake = self.clock.now().checked_add(delay);
-            if attempt >= MAX_ATTEMPTS
-                || wake.is_none_or(|wake| wake >= deadline)
-                || stop.load(Ordering::Relaxed)
-            {
+            if attempt >= MAX_ATTEMPTS || wake.is_none_or(|wake| wake >= deadline) || stop() {
                 return Err(EmbedError::Retryable { retry_after });
             }
             self.clock.sleep(delay);
-            if stop.load(Ordering::Relaxed) {
-                return Err(EmbedError::Retryable { retry_after });
-            }
         }
     }
 
