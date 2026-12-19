@@ -737,6 +737,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(crate::ai_policy::SCHEMA)?;
         conn.execute_batch(crate::ai_ledger::SCHEMA)?;
+        conn.execute_batch(crate::remote_embeddings::SCHEMA)?;
         conn.execute_batch(crate::thread_summary::SCHEMA)?;
         conn.execute_batch(correspondents::QUEUE)?;
         ensure_message_columns(&conn)?;

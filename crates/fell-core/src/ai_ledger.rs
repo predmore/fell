@@ -42,11 +42,13 @@ pub struct AiPurge {
     pub summaries: usize,
     pub triage_suggestions: usize,
     pub ledger_entries: usize,
+    /// Remote embedding runs from the account's ledger.
+    pub remote_embedding_runs: usize,
 }
 
 impl AiPurge {
     pub fn total(self) -> usize {
-        self.summaries + self.triage_suggestions + self.ledger_entries
+        self.summaries + self.triage_suggestions + self.ledger_entries + self.remote_embedding_runs
     }
 }
 
@@ -159,12 +161,17 @@ impl Store {
             "DELETE FROM ai_task_ledger WHERE account_id = ?1",
             [account.as_str()],
         )?;
+        let remote_embedding_runs = tx.execute(
+            "DELETE FROM embedding_remote_ledger WHERE account_id = ?1",
+            [account.as_str()],
+        )?;
         self.seal_private_files()?;
         tx.commit()?;
         Ok(AiPurge {
             summaries,
             triage_suggestions,
             ledger_entries,
+            remote_embedding_runs,
         })
     }
 }
@@ -380,7 +387,8 @@ mod tests {
             AiPurge {
                 summaries: 2,
                 triage_suggestions: 2,
-                ledger_entries: 2
+                ledger_entries: 2,
+                remote_embedding_runs: 0,
             }
         );
         assert_eq!(purged.total(), 6);
