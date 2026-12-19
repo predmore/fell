@@ -10,6 +10,7 @@ mod provider;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod transport;
+mod ureq_transport;
 
 pub use endpoint::{Endpoint, EndpointError, PlainHttp, is_local, is_local_ip};
 pub use provider::{
@@ -19,3 +20,4 @@ pub use provider::{
 pub use transport::{
     Clock, HttpRequest, HttpResponse, HttpTransport, SystemClock, TransportError, parse_retry_after,
 };
+pub use ureq_transport::UreqTransport;

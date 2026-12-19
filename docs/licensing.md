@@ -30,6 +30,12 @@ MiniLM is the local embedding provider. The provider interface also supports a
 user-chosen remote endpoint. The local adapter uses the same files and consent
 flow as the existing installer. Fell packages no embedding weights.
 
+The remote provider lives in `fell-embed-remote` (MIT), which talks to any
+OpenAI-compatible `/v1/embeddings` server the user chooses. It uses `ureq` and
+`rustls` with `ring` and the system trust store, the same stack as the model
+download, and no `webpki-roots`. Using a remote endpoint is a network feature
+the user turns on; Fell ships no provider, key, or default endpoint.
+
 ## Proton Mail Bridge (GPL-3.0)
 
 Backend 1 talks to [Proton Mail Bridge](https://github.com/ProtonMail/proton-bridge) over local IMAP/SMTP. Bridge is GPL-3.0. It is a **separate process**, not linked into Fell, so it does not affect Fell's MIT license. Fell never vendors, statically links, or distributes Bridge.
