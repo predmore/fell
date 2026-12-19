@@ -384,7 +384,7 @@ fn recent_failures(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn missing_page(
+pub(super) fn missing_page(
     conn: &Connection,
     index_id: i64,
     account: &AccountId,

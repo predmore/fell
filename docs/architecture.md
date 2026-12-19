@@ -119,6 +119,30 @@ and Off otherwise. The local adapter uses the pinned MiniLM files. Off mode
 loads no provider. The account policy must check consent before supplying
 the remote loader for a configured endpoint.
 
+Remote indexes are built on the same indexer thread through a
+`RemoteEmbeddingSource` that the application installs with
+`set_remote_embedding_source`. `fell-core` itself has no network code. The
+source supplies each account's remote configuration and opens providers.
+The indexer asks it to open one only for an account with a stored
+`RemoteConsent`. It then checks the provider's host, model and plain-HTTP
+use against that consent, and selects the provider's key as the build
+target. A local key that was already active stays active until the remote
+key takes over. The consent is read again before every request. While a
+request is in flight, a watcher on its own connection rereads it every
+100 ms and cancels the call when it changes or the indexer stops. Results
+that arrive after that are discarded. An account whose consent is gone
+falls back to its local key, or to keyword search. Each run of sends is
+recorded in the remote ledger as counts. The worker embeds one passage per
+message body, cut to the provider's character limit, as local keyed
+indexes do until passage ranking lands. It sends at most 32 messages per
+request and never more than the provider's batch limit. An input the
+provider rejects inside a batch is retried alone. After three rejections it
+is completed with no passages. Timeouts and rate limits back off. A
+provider-wide failure pauses the index and opens the provider again later.
+Search does not embed queries remotely yet, so a promoted remote key
+leaves search keyword-only. Without an installed source, remote keys are
+neither built nor changed.
+
 The keyed storage holds passages under an account, provider kind, model,
 dimension, and revision. One message can have passages under multiple keys
 while a new index builds. Writes replace all passages for one message and

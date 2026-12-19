@@ -61,7 +61,7 @@ pub use backend::{
 };
 pub use embed::{
     BodyEmbedder, EMBEDDING_DIMS, EMBEDDING_MODEL, EMBEDDING_VERSION, EmbedderId, Embedding,
-    LocalHashV1, embed_body,
+    LocalHashV1, OpenedRemote, RemoteEmbeddingSource, embed_body, set_remote_embedding_source,
 };
 pub use embedding_key::{ApiKey, ApiKeyError, ApiKeyRef, EnvVarName, KeyringEntry};
 pub use embedding_provider::{
