@@ -28,6 +28,7 @@ pub mod notes;
 pub mod onboarding;
 pub mod outbox;
 pub mod parts;
+pub mod remote_embeddings;
 pub mod search;
 pub mod send;
 mod smtp;
@@ -78,6 +79,9 @@ pub use outbox::{
     UnconfirmedServerMove, WriteBackStatus,
 };
 pub use parts::{CachedPart, PartCache, PartEvent, PartFetcher, PartJob, PartRequest};
+pub use remote_embeddings::{
+    RemoteConsent, RemoteEmbeddingPurge, RemoteEmbeddingRun, RemotePurgeError, RemoteRunOutcome,
+};
 pub use search::{
     SearchField, SearchHit, SearchLocation, SearchMatch, SearchMode, SearchOptions, SearchPreview,
     SearchResults,
