@@ -1163,6 +1163,9 @@ mod tests {
         ));
         *source.host.lock().unwrap() = "new.example.test".into();
         add_message(&store, "m3@x", 200, "fourth private body");
+        // Reopen so the test does not wait out the indexer's idle backoff.
+        drop(store);
+        let store = reopen(&path, &source);
         wait_until("reopen attempt", || {
             source.opens.load(Ordering::Relaxed) >= 2
         });
