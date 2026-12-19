@@ -7,7 +7,15 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# `test_support`: an in-memory transport and clock for other crates' tests.
+test-support = []
+
 [dependencies]
+fell-core.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+sha2 = { version = "0.10.9", default-features = false }
 thiserror.workspace = true
 url = "2.5"
 

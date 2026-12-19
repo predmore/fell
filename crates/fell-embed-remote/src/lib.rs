@@ -3,8 +3,19 @@
 //!
 //! `fell-core` defines the provider interface and stays network-free. This
 //! crate holds the only code that sends mail text to an embedding endpoint
-//! the user chose. It has no chat or completion client.
+//! the user chose. It has no chat or completion client and logs nothing.
 
 mod endpoint;
+mod provider;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+mod transport;
 
 pub use endpoint::{Endpoint, EndpointError, PlainHttp, is_local, is_local_ip};
+pub use provider::{
+    ConnectionReport, DEFAULT_CONCURRENCY, MAX_CONCURRENCY, PROBE_TEXT, RemoteError, RemoteOptions,
+    RemoteProvider, test_connection,
+};
+pub use transport::{
+    Clock, HttpRequest, HttpResponse, HttpTransport, SystemClock, TransportError, parse_retry_after,
+};
