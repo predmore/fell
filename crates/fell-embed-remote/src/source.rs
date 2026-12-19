@@ -110,11 +110,12 @@ impl RemoteEmbeddingSource for RemoteSource {
         } else {
             PlainHttp::Refuse
         };
-        let provider = RemoteProvider::open(
+        let provider = RemoteProvider::open_until(
             config,
             key,
             Arc::clone(&self.transport),
             (self.options)(plain_http),
+            cancel,
         )
         .map_err(|error| match error {
             RemoteError::Request { error, .. } => error,
@@ -245,6 +246,18 @@ mod tests {
                 &AtomicBool::new(false),
             )
             .unwrap();
+        // A probe that is cancelled before it starts sends nothing either.
+        let mut probing = config.clone();
+        probing.dimensions = None;
+        assert!(matches!(
+            source.open(
+                &account(),
+                &probing,
+                &consent("embed.example.test", "m", false),
+                &AtomicBool::new(true),
+            ),
+            Err(EmbedError::Retryable { .. })
+        ));
         let cancelled = opened.provider.embed_batch_until(
             &[fell_core::Passage { text: "mail" }],
             &AtomicBool::new(true),

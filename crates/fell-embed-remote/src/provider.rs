@@ -158,11 +158,25 @@ impl RemoteProvider {
         transport: Arc<dyn HttpTransport>,
         options: RemoteOptions,
     ) -> Result<Self, RemoteError> {
+        Self::open_until(config, key, transport, options, &AtomicBool::new(false))
+    }
+
+    /// As [`RemoteProvider::open`], but the dimension probe starts no new
+    /// attempt once `cancel` is set.
+    pub fn open_until(
+        config: &RemoteConfig,
+        key: Option<ApiKey>,
+        transport: Arc<dyn HttpTransport>,
+        options: RemoteOptions,
+        cancel: &AtomicBool,
+    ) -> Result<Self, RemoteError> {
         let client = Client::new(config, key, transport, &options)?;
         let dims = match config.dimensions {
             Some(dimensions) => dimensions as usize,
             None => client
-                .embed(&[PROBE_TEXT], None, None)
+                .embed_until(&[PROBE_TEXT], None, None, &|| {
+                    cancel.load(Ordering::Relaxed)
+                })
                 .map_err(|error| client.error(error))?[0]
                 .len(),
         };
