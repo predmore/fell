@@ -59,12 +59,7 @@ impl RemoteConsent {
     }
 
     fn validate(&self) -> Result<()> {
-        let host_ok = !self.host.is_empty()
-            && self.host.len() <= MAX_HOST_LEN
-            && self
-                .host
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'?' | b'#' | b'@'));
+        let host_ok = bare_host(&self.host);
         let model_ok = !self.model.trim().is_empty()
             && self.model.len() <= MAX_MODEL_LEN
             && !self.model.chars().any(char::is_control);
@@ -127,6 +122,16 @@ pub struct RemoteEmbeddingPurge {
     pub indexes: usize,
 }
 
+/// A host name or address with an optional port: no scheme, path, query,
+/// fragment or user information.
+fn bare_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= MAX_HOST_LEN
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'?' | b'#' | b'@'))
+}
+
 fn count(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
@@ -184,8 +189,11 @@ impl Store {
         account: &AccountId,
         run: &RemoteEmbeddingRun,
     ) -> Result<()> {
-        record_run(&self.conn, account, run)?;
-        self.seal_private_files()
+        let tx = begin_immediate(&self.conn)?;
+        insert_run(&tx, account, run)?;
+        self.seal_private_files()?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// The account's remote indexing runs, newest first.
@@ -300,13 +308,19 @@ pub(crate) fn remote_consent(
         .optional()?)
 }
 
-pub(crate) fn record_run(
-    conn: &rusqlite::Connection,
+/// Add a run inside the caller's write transaction. The host must be bare,
+/// so no URL, path or credential can reach the ledger.
+pub(crate) fn insert_run(
+    tx: &rusqlite::Connection,
     account: &AccountId,
     run: &RemoteEmbeddingRun,
 ) -> Result<()> {
-    let tx = begin_immediate(conn)?;
-    crate::agent::require_account(&tx, account)?;
+    if !bare_host(&run.host) {
+        return Err(Error::Invalid(
+            "remote embedding ledger rows take a host name, not a URL".into(),
+        ));
+    }
+    crate::agent::require_account(tx, account)?;
     tx.execute(
         "INSERT INTO embedding_remote_ledger
              (account_id, started_unix, ended_unix, host, messages, passages, bytes, outcome)
@@ -329,7 +343,6 @@ pub(crate) fn record_run(
          )",
         params![account.as_str(), KEEP_PER_ACCOUNT],
     )?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -494,6 +507,18 @@ mod tests {
         store
             .record_remote_embedding_run(&work, &run(20, RemoteRunOutcome::Stopped))
             .unwrap();
+        for host in [
+            "https://embed.example.test/v1",
+            "user:secret@embed.example.test",
+            "",
+        ] {
+            let mut bad = run(30, RemoteRunOutcome::Completed);
+            bad.host = host.into();
+            assert!(matches!(
+                store.record_remote_embedding_run(&work, &bad),
+                Err(Error::Invalid(_))
+            ));
+        }
         let ledger = store.remote_embedding_ledger(&work, 10).unwrap();
         assert_eq!(
             ledger,
@@ -577,6 +602,33 @@ mod tests {
             store.register_embedding_index(index).unwrap();
         }
         store
+            .conn
+            .execute(
+                "INSERT INTO messages (
+                     account_id, message_id, remote_id, thread_id, references_header,
+                     from_email, subject, date_unix, snippet, body_text, folders
+                 ) VALUES ('work', 'm1', 'm1', 't1', '', 'sender@example.test', 'Notes', 100,
+                           '', 'private body', 'INBOX')",
+                [],
+            )
+            .unwrap();
+        for index in [&local, &key(&work, ProviderKind::Remote, "a")] {
+            assert!(
+                store
+                    .replace_indexed_passages(
+                        index,
+                        &crate::MessageId::new("m1"),
+                        crate::EmbeddingInput {
+                            subject: "Notes",
+                            body: "private body",
+                            hash: "h",
+                        },
+                        &[vec![0.6, 0.8]],
+                    )
+                    .unwrap()
+            );
+        }
+        store
             .grant_remote_embedding_consent(&work, &consent("embed.example.test", "m"), 1)
             .unwrap();
         store
@@ -624,6 +676,20 @@ mod tests {
             ]
         );
         assert_eq!(store.remote_embedding_ledger(&work, 10).unwrap().len(), 1);
+        // Only the local key's passage is left.
+        let passages: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM embedding_index_passages", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(passages, 1);
+        assert!(
+            store
+                .indexed_passages(&local, &crate::MessageId::new("m1"))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
