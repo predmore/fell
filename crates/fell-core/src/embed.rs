@@ -713,7 +713,7 @@ impl LocalModelState {
         }
         let now = std::time::Instant::now();
         if let Some(at) = self.next_try.filter(|at| *at > now) {
-            return purge_or_wait((at - now).min(IDLE_MIN));
+            return purge_or_wait((at - now).min(IDLE_MAX));
         }
         if stop.load(Ordering::Relaxed) {
             return AfterBatch::Idle;
@@ -741,7 +741,7 @@ impl LocalModelState {
                     retry_ms = self.retry.as_millis() as u64
                 );
                 self.next_try = Some(std::time::Instant::now() + self.retry);
-                let wait = self.retry.min(IDLE_MIN);
+                let wait = self.retry.min(IDLE_MAX);
                 self.retry = self.retry.saturating_mul(2).min(LOAD_RETRY_MAX);
                 purge_or_wait(wait)
             }

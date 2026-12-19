@@ -454,7 +454,10 @@ impl RemoteWorker {
             } else if !changed {
                 tracked.idle_version = Some(version);
             }
-            queue_retired_indexes(conn, index_id)?;
+            // Retire older keys only after a clean, complete pass.
+            if !failed && !changed {
+                queue_retired_indexes(conn, index_id)?;
+            }
             if !changed {
                 self.end_run(conn, account, RemoteRunOutcome::Completed);
             }
@@ -659,8 +662,9 @@ impl RemoteWorker {
         Some(thread::scope(|scope| {
             let watcher = scope.spawn(move || {
                 while !done_flag.load(Ordering::Relaxed) {
-                    let withdrawn = remote_consent(&*watch, account)
-                        .is_ok_and(|current| current.as_ref() != Some(consent));
+                    // A consent that cannot be read counts as withdrawn.
+                    let withdrawn = !remote_consent(&*watch, account)
+                        .is_ok_and(|current| current.as_ref() == Some(consent));
                     if withdrawn || stop.load(Ordering::Relaxed) {
                         cancel_flag.store(true, Ordering::Relaxed);
                         return;
