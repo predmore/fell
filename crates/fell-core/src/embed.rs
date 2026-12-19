@@ -846,7 +846,7 @@ fn pause_after(kind: AfterBatch, idle: Duration) -> (Duration, Duration) {
         AfterBatch::Progress => (IDLE_MIN, BATCH_YIELD),
         AfterBatch::Idle => (next_idle(idle), idle),
         AfterBatch::Retry => (idle, BUSY_RETRY),
-        AfterBatch::Wait(wait) => (next_idle(idle), wait.min(idle).max(BATCH_YIELD)),
+        AfterBatch::Wait(wait) => (idle, wait.min(idle).max(BATCH_YIELD)),
     }
 }
 

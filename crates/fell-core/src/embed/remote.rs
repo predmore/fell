@@ -322,6 +322,10 @@ impl RemoteWorker {
                 }
             }
             if tracked.opened.is_none() && !self.open(conn, source, &account, stop)? {
+                if let Some(at) = self.accounts.get(&account).and_then(|t| t.wait_until) {
+                    let left = at.saturating_duration_since(Instant::now());
+                    wait = Some(wait.map_or(left, |wait| wait.min(left)));
+                }
                 continue;
             }
             match self.build(conn, &account, stop)? {
