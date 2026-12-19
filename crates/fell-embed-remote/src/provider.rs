@@ -303,6 +303,10 @@ impl EmbeddingProvider for RemoteProvider {
         {
             return Err(*error);
         }
+        // Chunks left unsent after a cancel are a clean stop, not bad input.
+        if cancelled() && results.iter().any(Option::is_none) {
+            return Err(EmbedError::Retryable { retry_after: None });
+        }
         let mut out = Vec::with_capacity(texts.len());
         for result in results {
             out.extend(result.ok_or(EmbedError::Invalid)??);

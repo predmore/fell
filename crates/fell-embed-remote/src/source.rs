@@ -263,6 +263,27 @@ mod tests {
             &AtomicBool::new(true),
         );
         assert!(matches!(cancelled, Err(EmbedError::Retryable { .. })));
+        // A batch over the request limit is cut into chunks; a cancel
+        // before they run is the same clean stop.
+        let texts: Vec<fell_core::Passage<'_>> = (0..40)
+            .map(|_| fell_core::Passage { text: "mail" })
+            .collect();
+        let mut small = config.clone();
+        small.max_batch = 8;
+        let chunked = source
+            .open(
+                &account(),
+                &small,
+                &consent("embed.example.test", "m", false),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(matches!(
+            chunked
+                .provider
+                .embed_batch_until(&texts, &AtomicBool::new(true)),
+            Err(EmbedError::Retryable { .. })
+        ));
         assert!(transport.requests().is_empty());
         let lan = consent("192.168.1.20:11434", "m", true);
         let mut plain = RemoteConfig::new("http://192.168.1.20:11434/v1".into(), "m".into());
