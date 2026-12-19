@@ -7,6 +7,7 @@
 
 mod endpoint;
 mod provider;
+mod source;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod transport;
@@ -17,6 +18,7 @@ pub use provider::{
     ConnectionReport, DEFAULT_CONCURRENCY, MAX_CONCURRENCY, PROBE_TEXT, RemoteError, RemoteOptions,
     RemoteProvider, test_connection,
 };
+pub use source::{RemoteSource, SharedKeyring, consented_endpoint};
 pub use transport::{
     Clock, HttpRequest, HttpResponse, HttpTransport, SystemClock, TransportError, parse_retry_after,
 };
