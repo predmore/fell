@@ -79,6 +79,20 @@ pub trait EmbeddingProvider: Send + Sync {
     /// empty batch returns an empty result without a request or model run.
     fn embed_batch(&self, passages: &[Passage<'_>]) -> Result<Vec<Vec<f32>>, EmbedError>;
 
+    /// As [`EmbeddingProvider::embed_batch`], but stops early once `cancel`
+    /// is set and then returns [`EmbedError::Retryable`]. Remote providers
+    /// check it before each request and retry; a request already sent runs
+    /// to its deadline and the caller discards its result. The default
+    /// ignores `cancel`, which suits local models that finish quickly.
+    fn embed_batch_until(
+        &self,
+        passages: &[Passage<'_>],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
+        let _ = cancel;
+        self.embed_batch(passages)
+    }
+
     /// Embed a nonblank query within the input limits in the same vector
     /// space and with the same vector guarantees as the indexed passages.
     fn embed_query(&self, query: &str) -> Result<Vec<f32>, EmbedError>;

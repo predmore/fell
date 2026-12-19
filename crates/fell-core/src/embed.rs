@@ -45,6 +45,7 @@ mod keyed;
 pub(crate) mod model_files;
 mod onnx;
 mod passages;
+mod remote;
 mod wordpiece;
 
 pub use model_files::{
@@ -52,6 +53,7 @@ pub use model_files::{
     installed_model_dir, model_dir, remove_model, verify_installed,
 };
 pub use onnx::OnnxEmbedder;
+pub use remote::{OpenedRemote, RemoteEmbeddingSource, set_remote_embedding_source};
 
 /// Placeholder model id. This is a lexical feature hash, not a semantic model.
 ///
@@ -158,6 +160,8 @@ impl LocalHashV1 {
 pub(crate) struct EmbedderSource {
     models_root: Option<std::path::PathBuf>,
     model: &'static LocalModel,
+    /// Where the indexer finds the application's remote source.
+    remote: remote::RemoteSlot,
     /// Tests: use this embedder instead of anything on disk.
     #[cfg(test)]
     fixed: Option<fn() -> SendEmbedder>,
@@ -175,6 +179,7 @@ impl EmbedderSource {
         Self {
             models_root: default_models_dir(),
             model: &MINILM_L6_V2_INT8,
+            remote: remote::RemoteSlot::from_env(),
             #[cfg(test)]
             fixed: TEST_FIXED.with(Cell::get),
         }
@@ -279,6 +284,7 @@ pub(crate) fn testing_model_source(source: Option<(std::path::PathBuf, &'static 
         *cell.borrow_mut() = source.map(|(root, model)| EmbedderSource {
             models_root: Some(root),
             model,
+            remote: remote::RemoteSlot::from_env(),
             fixed: None,
         });
     });
@@ -650,32 +656,80 @@ fn index_loop(path: &Path, stop: &Arc<AtomicBool>, pause: &AtomicBool, source: &
             Err(_) => sleep_unless_stopped(BUSY_RETRY, stop),
         }
     };
+    let mut local = LocalModelState {
+        embedder: None,
+        retry: LOAD_RETRY_MIN,
+        next_try: None,
+    };
+    let mut remote = remote::RemoteWorker::new(path, source.remote.clone());
+    let mut scan = Scan::default();
+    let mut keyed = keyed::Worker::default();
+    let mut idle = IDLE_MIN;
+    while wait_until_unpaused(stop, pause) {
+        // Remote work does not wait for the local model, and the other way round.
+        let remote_kind = remote.step(&conn, stop);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let local_kind = local.step(&conn, source, stop, |embedder| {
+            index_batches(&conn, &mut keyed, &mut scan, embedder, stop)
+        });
+        let (next_idle_wait, delay) = pause_after(combine(remote_kind, local_kind), idle);
+        idle = next_idle_wait;
+        sleep_unless_stopped(delay, stop);
+    }
+    remote.finish(&conn);
+}
+
+/// The local model on the indexer thread: loaded once it is wanted.
+struct LocalModelState {
+    embedder: Option<SendEmbedder>,
+    retry: Duration,
+    next_try: Option<std::time::Instant>,
+}
+
+impl LocalModelState {
     // Hashing and building the model take a few hundred milliseconds. This
     // runs here, on the indexer thread, after the lock is ours. Files that are
     // there and verify but do not load (a read error, or tract rejecting the
     // graph) are not a reason to rewrite the index with the placeholder: the
     // rows stay as they are and the load is tried again.
-    let mut retry = LOAD_RETRY_MIN;
-    let embedder = loop {
-        if stop.load(Ordering::Relaxed) {
-            return;
+    fn step(
+        &mut self,
+        conn: &Connection,
+        source: &EmbedderSource,
+        stop: &AtomicBool,
+        index: impl FnOnce(&dyn BodyEmbedder) -> AfterBatch,
+    ) -> AfterBatch {
+        if let Some(embedder) = &self.embedder {
+            return index(embedder.as_ref());
         }
-        if !keyed::wants_local_model(&conn).unwrap_or(false) {
-            let delay = match purge_retired_embedding_page(&conn) {
-                Ok(true) => BATCH_YIELD,
-                _ => IDLE_MIN,
-            };
-            sleep_unless_stopped(delay, stop);
-            continue;
+        let purge_or_wait = |wait: Duration| match purge_retired_embedding_page(conn) {
+            Ok(true) => AfterBatch::Wait(BATCH_YIELD),
+            _ => AfterBatch::Wait(wait),
+        };
+        if !keyed::wants_local_model(conn).unwrap_or(false) {
+            return purge_or_wait(IDLE_MIN);
+        }
+        let now = std::time::Instant::now();
+        if let Some(at) = self.next_try.filter(|at| *at > now) {
+            return purge_or_wait((at - now).min(IDLE_MAX));
+        }
+        if stop.load(Ordering::Relaxed) {
+            return AfterBatch::Idle;
         }
         // Attribute a load error only to the targets present when it started.
-        let load_targets = keyed::targets_without_load_error(&conn).unwrap_or_default();
+        let load_targets = keyed::targets_without_load_error(conn).unwrap_or_default();
         match source.load() {
-            Ok(embedder) => break embedder,
+            Ok(embedder) => {
+                let kind = index(embedder.as_ref());
+                self.embedder = Some(embedder);
+                kind
+            }
             Err(_) => {
                 for index_id in load_targets {
                     let _ = set_build_problem(
-                        &conn,
+                        conn,
                         index_id,
                         Some(EmbeddingIndexProblem::ModelLoadFailed),
                     );
@@ -684,21 +738,14 @@ fn index_loop(path: &Path, stop: &Arc<AtomicBool>, pause: &AtomicBool, source: &
                 crate::diagnostic!(
                     WARN,
                     "Could not load the local embedding model; retrying",
-                    retry_ms = retry.as_millis() as u64
+                    retry_ms = self.retry.as_millis() as u64
                 );
-                retire_while_waiting_for_model(&conn, retry, stop);
-                retry = retry.saturating_mul(2).min(LOAD_RETRY_MAX);
+                self.next_try = Some(std::time::Instant::now() + self.retry);
+                let wait = self.retry.min(IDLE_MAX);
+                self.retry = self.retry.saturating_mul(2).min(LOAD_RETRY_MAX);
+                purge_or_wait(wait)
             }
         }
-    };
-    let mut scan = Scan::default();
-    let mut keyed = keyed::Worker::default();
-    let mut idle = IDLE_MIN;
-    while wait_until_unpaused(stop, pause) {
-        let kind = index_batches(&conn, &mut keyed, &mut scan, embedder.as_ref(), stop);
-        let (next_idle_wait, delay) = pause_after(kind, idle);
-        idle = next_idle_wait;
-        sleep_unless_stopped(delay, stop);
     }
 }
 
@@ -741,17 +788,6 @@ fn index_batches(
     }
 }
 
-fn retire_while_waiting_for_model(conn: &Connection, delay: Duration, stop: &AtomicBool) {
-    let started = std::time::Instant::now();
-    while started.elapsed() < delay
-        && !stop.load(Ordering::Relaxed)
-        && matches!(purge_retired_embedding_page(conn), Ok(true))
-    {
-        sleep_unless_stopped(BATCH_YIELD, stop);
-    }
-    sleep_unless_stopped(delay.saturating_sub(started.elapsed()), stop);
-}
-
 fn wait_until_unpaused(stop: &AtomicBool, pause: &AtomicBool) -> bool {
     while pause.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
         #[cfg(test)]
@@ -786,6 +822,24 @@ enum AfterBatch {
     Progress,
     Idle,
     Retry,
+    /// Nothing to do before this delay, such as a model or endpoint retry.
+    Wait(Duration),
+    /// An empty pass on one side, and the other side waits this long.
+    IdleWithin(Duration),
+}
+
+/// What the loop does after one remote step and one local step.
+fn combine(a: AfterBatch, b: AfterBatch) -> AfterBatch {
+    use AfterBatch::*;
+    match (a, b) {
+        (Progress, _) | (_, Progress) => Progress,
+        (Retry, _) | (_, Retry) => Retry,
+        (Wait(x), Wait(y)) => Wait(x.min(y)),
+        (Wait(x), Idle) | (Idle, Wait(x)) => IdleWithin(x),
+        (IdleWithin(x), Wait(y) | IdleWithin(y)) | (Wait(y), IdleWithin(x)) => IdleWithin(x.min(y)),
+        (IdleWithin(x), Idle) | (Idle, IdleWithin(x)) => IdleWithin(x),
+        (Idle, Idle) => Idle,
+    }
 }
 
 /// `(next idle wait, delay before the next batch)`.
@@ -796,6 +850,8 @@ fn pause_after(kind: AfterBatch, idle: Duration) -> (Duration, Duration) {
         AfterBatch::Progress => (IDLE_MIN, BATCH_YIELD),
         AfterBatch::Idle => (next_idle(idle), idle),
         AfterBatch::Retry => (idle, BUSY_RETRY),
+        AfterBatch::Wait(wait) => (idle, wait.clamp(BATCH_YIELD, IDLE_MAX)),
+        AfterBatch::IdleWithin(wait) => (next_idle(idle), wait.min(idle).max(BATCH_YIELD)),
     }
 }
 
@@ -3010,6 +3066,7 @@ mod tests {
         let source = EmbedderSource {
             models_root: Some(root.clone()),
             model: &MINILM_L6_V2_INT8,
+            remote: remote::RemoteSlot::from_env(),
             fixed: None,
         };
         assert_eq!(source.load().unwrap().id(), LocalHashV1.id());
@@ -3020,6 +3077,7 @@ mod tests {
         let none = EmbedderSource {
             models_root: None,
             model: &MINILM_L6_V2_INT8,
+            remote: remote::RemoteSlot::from_env(),
             fixed: None,
         };
         assert_eq!(none.load().unwrap().id(), LocalHashV1.id());
@@ -3036,6 +3094,7 @@ mod tests {
         let source = EmbedderSource {
             models_root: Some(root.clone()),
             model,
+            remote: remote::RemoteSlot::from_env(),
             fixed: None,
         };
         assert_eq!(source.load().unwrap().id(), TINY_ID);
@@ -3098,6 +3157,7 @@ mod tests {
         let source = EmbedderSource {
             models_root: Some(root.clone()),
             model,
+            remote: remote::RemoteSlot::from_env(),
             fixed: None,
         };
         assert!(matches!(source.load(), Err(ModelError::Load(_))));

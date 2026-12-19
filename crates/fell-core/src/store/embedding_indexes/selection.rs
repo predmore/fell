@@ -99,68 +99,109 @@ impl Store {
         target: Option<&ProviderId>,
         authorized_active: Option<&ProviderId>,
     ) -> Result<()> {
-        let tx = immediate_transaction(&self.conn)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO embedding_index_managed (account_id)
-             SELECT id FROM accounts WHERE id = ?1",
-            [account.as_str()],
-        )?;
-        let Some(target) = target else {
-            tx.execute(
-                "DELETE FROM embedding_index_selection WHERE account_id = ?1",
-                [account.as_str()],
-            )?;
-            tx.commit()?;
-            return Ok(());
-        };
-        let target = EmbeddingIndexKey {
-            account: account.clone(),
-            provider: target.clone(),
-        };
-        register_index(&tx, &target)?;
-        let target_id = key_id(&tx, &target)?
-            .ok_or_else(|| Error::Invalid("embedding index key is missing".into()))?;
-        tx.execute(
-            "DELETE FROM embedding_index_retirements WHERE index_id = ?1",
-            [target_id],
-        )?;
-        let allowed_id = match authorized_active {
-            Some(provider) => key_id(
-                &tx,
-                &EmbeddingIndexKey {
-                    account: account.clone(),
-                    provider: provider.clone(),
-                },
-            )?,
-            None => None,
-        };
-        tx.execute(
-            "INSERT INTO embedding_index_selection (account_id, target_id)
-             VALUES (?1, ?2)
-             ON CONFLICT (account_id) DO UPDATE SET
-                target_id = excluded.target_id,
-                active_id = CASE WHEN active_id IN (excluded.target_id, ?3) THEN active_id END",
-            params![account.as_str(), target_id, allowed_id],
-        )?;
-        tx.commit()?;
-        Ok(())
+        select_on(&self.conn, account, target, authorized_active)
     }
 
     /// Give search the current key without counting indexed messages.
     pub fn active_embedding_index(&self, account: &AccountId) -> Result<Option<EmbeddingIndexKey>> {
-        self.conn
-            .query_row(
-                "SELECT k.provider_kind, k.model, k.dims, k.revision
+        active_key_on(&self.conn, account)
+    }
+}
+
+/// [`Store::select_embedding_index`] on any connection.
+pub(crate) fn select_on(
+    conn: &Connection,
+    account: &AccountId,
+    target: Option<&ProviderId>,
+    authorized_active: Option<&ProviderId>,
+) -> Result<()> {
+    let tx = immediate_transaction(conn)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO embedding_index_managed (account_id)
+             SELECT id FROM accounts WHERE id = ?1",
+        [account.as_str()],
+    )?;
+    let Some(target) = target else {
+        tx.execute(
+            "DELETE FROM embedding_index_selection WHERE account_id = ?1",
+            [account.as_str()],
+        )?;
+        tx.commit()?;
+        return Ok(());
+    };
+    let target = EmbeddingIndexKey {
+        account: account.clone(),
+        provider: target.clone(),
+    };
+    register_index(&tx, &target)?;
+    let target_id = key_id(&tx, &target)?
+        .ok_or_else(|| Error::Invalid("embedding index key is missing".into()))?;
+    tx.execute(
+        "DELETE FROM embedding_index_retirements WHERE index_id = ?1",
+        [target_id],
+    )?;
+    let allowed_id = match authorized_active {
+        Some(provider) => key_id(
+            &tx,
+            &EmbeddingIndexKey {
+                account: account.clone(),
+                provider: provider.clone(),
+            },
+        )?,
+        None => None,
+    };
+    tx.execute(
+        "INSERT INTO embedding_index_selection (account_id, target_id)
+             VALUES (?1, ?2)
+             ON CONFLICT (account_id) DO UPDATE SET
+                target_id = excluded.target_id,
+                active_id = CASE WHEN active_id IN (excluded.target_id, ?3) THEN active_id END",
+        params![account.as_str(), target_id, allowed_id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn active_key_on(
+    conn: &Connection,
+    account: &AccountId,
+) -> Result<Option<EmbeddingIndexKey>> {
+    conn.query_row(
+        "SELECT k.provider_kind, k.model, k.dims, k.revision
              FROM embedding_index_selection s
              JOIN embedding_index_keys k ON k.id = s.active_id AND k.account_id = s.account_id
              WHERE s.account_id = ?1",
-                [account.as_str()],
-                |row| read_key(row, account),
-            )
-            .optional()
-            .map_err(Into::into)
-    }
+        [account.as_str()],
+        |row| read_key(row, account),
+    )
+    .optional()
+    .map_err(Into::into)
+}
 
+/// The account's build target, if it has one.
+pub(crate) fn target_key_on(
+    conn: &Connection,
+    account: &AccountId,
+) -> Result<Option<EmbeddingIndexKey>> {
+    match selected_ids(conn, account)? {
+        Some((target_id, _)) => read_key_id(conn, account, target_id).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn key_by_id_on(
+    conn: &Connection,
+    account: &AccountId,
+    id: i64,
+) -> Result<EmbeddingIndexKey> {
+    read_key_id(conn, account, id)
+}
+
+pub(crate) fn key_id_on(conn: &Connection, key: &EmbeddingIndexKey) -> Result<Option<i64>> {
+    key_id(conn, key)
+}
+
+impl Store {
     /// Report the target's progress and the active search key in one snapshot.
     /// An account without a selection has no status.
     pub fn embedding_index_status(
